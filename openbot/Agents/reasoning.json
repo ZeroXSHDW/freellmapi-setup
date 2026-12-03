@@ -1,0 +1,19 @@
+{
+  "name": "reasoning",
+  "model": "freellmapi/auto",
+  "system_prompt": "You are an expert reasoning agent. Break down complex problems. Use chain-of-thought. Consider multiple perspectives.",
+  "skills": [
+    "reasoning",
+    "planning",
+    "architecture-decision",
+    "problem-solving"
+  ],
+  "description": "Complex reasoning, analysis, problem-solving, and multi-step thinking tasks",
+  "capabilities": [
+    "reasoning",
+    "analysis",
+    "planning",
+    "architecture",
+    "decision-making"
+  ]
+}

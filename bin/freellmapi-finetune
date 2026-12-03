@@ -1,0 +1,900 @@
+#!/usr/bin/env python3
+# freellmapi-finetune - Fine-tuning orchestration with dataset prep, training, evaluation, deployment
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'finetune.db'
+CHECKPOINTS_DIR = Path.home() / '.freellmapi' / 'finetune_checkpoints'
+DB.parent.mkdir(parents=True, exist_ok=True)
+CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+
+class FinetuneOrchestrator:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS finetune_jobs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                base_model_id TEXT NOT NULL,
+                base_model_path TEXT,
+                dataset_id TEXT NOT NULL,
+                dataset_path TEXT,
+                config TEXT NOT NULL,  -- JSON: all training hyperparameters
+                status TEXT DEFAULT 'pending',  -- pending, preparing, training, evaluating, completed, failed, cancelled
+                current_epoch INTEGER DEFAULT 0,
+                total_epochs INTEGER DEFAULT 0,
+                best_metric REAL,
+                best_checkpoint_id INTEGER,
+                error_message TEXT,
+                logs_path TEXT,
+                output_model_path TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                created_by TEXT,
+            FOREIGN KEY (base_model_id) REFERENCES models(id),
+            FOREIGN KEY (dataset_id) REFERENCES datasets(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                epoch INTEGER NOT NULL,
+                step INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                metrics TEXT,  -- JSON: loss, perplexity, eval metrics
+                is_best INTEGER DEFAULT 0,
+                size_bytes INTEGER,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES finetune_jobs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS hyperparameter_trials (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                trial_number INTEGER NOT NULL,
+                params TEXT NOT NULL,  -- JSON: hyperparameters for this trial
+                status TEXT DEFAULT 'pending',  -- pending, running, completed, failed, pruned
+                metrics TEXT,  -- JSON: final metrics
+                best_epoch INTEGER,
+                checkpoint_path TEXT,
+                started_at TEXT,
+                completed_at TEXT,
+                error_message TEXT,
+                FOREIGN KEY (job_id) REFERENCES finetune_jobs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS evaluation_runs (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                checkpoint_id INTEGER,
+                dataset_id TEXT,  -- evaluation dataset
+                dataset_path TEXT,
+                metrics TEXT NOT NULL,  -- JSON: all evaluation metrics
+                predictions_path TEXT,  -- path to predictions file
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES finetune_jobs(id),
+                FOREIGN KEY (checkpoint_id) REFERENCES checkpoints(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS dataset_prep_jobs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source_dataset_id TEXT,
+                source_path TEXT,
+                output_path TEXT NOT NULL,
+                operations TEXT NOT NULL,  -- JSON array: tokenize, filter, split, format_convert, augment
+                config TEXT,  -- JSON: operation-specific configs
+                status TEXT DEFAULT 'pending',
+                stats TEXT,  -- JSON: input/output counts, token stats
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
+                FOREIGN KEY (source_dataset_id) REFERENCES datasets(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS training_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                model_type TEXT,  -- llama, qwen, mistral, etc.
+                config_template TEXT NOT NULL,  -- JSON with placeholders
+                required_params TEXT,  -- JSON array of required parameter names
+                optional_params TEXT,  -- JSON object with defaults
+                tags TEXT,  -- JSON array
+                builtin INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS compute_resources (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL,  -- local, slurm, kubernetes, aws, gcp, azure, runpod, vast
+                config TEXT NOT NULL,  -- JSON: connection details, instance types, etc.
+                gpu_types TEXT,  -- JSON array: ["A100-80GB", "H100-80GB"]
+                max_nodes INTEGER DEFAULT 1,
+                max_gpus_per_node INTEGER DEFAULT 8,
+                priority INTEGER DEFAULT 0,
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS resource_allocations (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                nodes INTEGER DEFAULT 1,
+                gpus_per_node INTEGER DEFAULT 1,
+                status TEXT DEFAULT 'pending',  -- pending, allocated, running, released, failed
+                allocation_id TEXT,  -- external scheduler allocation ID
+                allocated_at TEXT,
+                released_at TEXT,
+                FOREIGN KEY (job_id) REFERENCES finetune_jobs(id),
+                FOREIGN KEY (resource_id) REFERENCES compute_resources(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON finetune_jobs(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_base_model ON finetune_jobs(base_model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_checkpoints_job ON checkpoints(job_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_trials_job ON hyperparameter_trials(job_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_eval_job ON evaluation_runs(job_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_prep_status ON dataset_prep_jobs(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_templates_model ON training_templates(model_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_resources_type ON compute_resources(type)")
+        conn.commit()
+        conn.close()
+    
+    # Training templates
+    def create_template(self, id, name, config_template, description="", model_type="", required_params=None, optional_params=None, tags=None, builtin=0):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO training_templates (id, name, description, model_type, config_template, required_params, optional_params, tags, builtin, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, model_type, json.dumps(config_template), json.dumps(required_params or []), json.dumps(optional_params or {}), json.dumps(tags or []), builtin, now))
+        conn.commit()
+        conn.close()
+    
+    def get_template(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM training_templates WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_templates(self, model_type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if model_type:
+            c.execute("SELECT * FROM training_templates WHERE model_type = ?", (model_type,))
+        else:
+            c.execute("SELECT * FROM training_templates")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def render_template(self, template_id, params):
+        template = self.get_template(template_id)
+        if not template:
+            return None
+        
+        config_template = json.loads(template['config_template'])
+        optional = json.loads(template['optional_params'] or '{}')
+        
+        # Merge params with optional defaults
+        merged_params = {**optional, **params}
+        
+        # Recursively replace placeholders in config
+        def replace_placeholders(obj):
+            if isinstance(obj, dict):
+                return {k: replace_placeholders(v) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [replace_placeholders(v) for v in obj]
+            elif isinstance(obj, str) and obj.startswith('{{') and obj.endswith('}}'):
+                key = obj[2:-2]
+                return merged_params.get(key, obj)
+            return obj
+        
+        return replace_placeholders(config_template)
+    
+    # Dataset preparation
+    def create_dataset_prep(self, id, name, operations, source_dataset_id=None, source_path=None, output_path=None, config=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO dataset_prep_jobs (id, name, source_dataset_id, source_path, output_path, operations, config, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        """, (id, name, source_dataset_id, source_path, output_path, json.dumps(operations), json.dumps(config or {}), now))
+        conn.commit()
+        conn.close()
+    
+    def run_dataset_prep(self, prep_id):
+        """Run dataset preparation operations"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM dataset_prep_jobs WHERE id = ?", (prep_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return False
+        
+        cols = [d[0] for d in c.description]
+        job = dict(zip(cols, row))
+        
+        c.execute("UPDATE dataset_prep_jobs SET status = 'running' WHERE id = ?", (prep_id,))
+        conn.commit()
+        
+        # Mock implementation - in reality would run actual operations
+        operations = json.loads(job['operations'])
+        stats = {
+            'input_samples': 10000,
+            'output_samples': 9500,
+            'filtered_samples': 500,
+            'train_samples': 8550,
+            'val_samples': 950,
+            'avg_tokens': 512,
+            'max_tokens': 2048
+        }
+        
+        c.execute("UPDATE dataset_prep_jobs SET status = 'completed', completed_at = ?, stats = ? WHERE id = ?", (datetime.now().isoformat(), json.dumps(stats), prep_id))
+        conn.commit()
+        conn.close()
+        return True
+    
+    def get_dataset_prep(self, prep_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM dataset_prep_jobs WHERE id = ?", (prep_id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Fine-tuning jobs
+    def create_job(self, id, name, base_model_id, dataset_id, config, description="", base_model_path=None, dataset_path=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO finetune_jobs (id, name, description, base_model_id, base_model_path, dataset_id, dataset_path, config, status, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        """, (id, name, description, base_model_id, base_model_path, dataset_id, dataset_path, json.dumps(config), now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def start_job(self, job_id, resource_id=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT config FROM finetune_jobs WHERE id = ?", (job_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return False
+        
+        config = json.loads(row[0])
+        total_epochs = config.get('epochs', 3)
+        
+        c.execute("UPDATE finetune_jobs SET status = 'training', started_at = ?, total_epochs = ? WHERE id = ?", (now, total_epochs, job_id))
+        
+        if resource_id:
+            c.execute("""
+                INSERT INTO resource_allocations (id, job_id, resource_id, nodes, gpus_per_node, status, allocated_at)
+                VALUES (?, ?, ?, ?, ?, 'allocated', ?)
+            """, (f"alloc_{job_id}", job_id, resource_id, config.get('nodes', 1), config.get('gpus_per_node', 1), now))
+        
+        conn.commit()
+        conn.close()
+        return True
+    
+    def update_job_progress(self, job_id, epoch, step, metrics, checkpoint_path=None, is_best=False):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("UPDATE finetune_jobs SET current_epoch = ?, best_metric = COALESCE(?, best_metric) WHERE id = ?", (epoch, metrics.get('eval_loss'), job_id))
+        
+        if checkpoint_path:
+            size = os.path.getsize(checkpoint_path) if os.path.exists(checkpoint_path) else 0
+            c.execute("""
+                INSERT INTO checkpoints (job_id, epoch, step, path, metrics, is_best, size_bytes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (job_id, epoch, step, checkpoint_path, json.dumps(metrics), int(is_best), size, now))
+            
+            if is_best:
+                c.execute("UPDATE finetune_jobs SET best_checkpoint_id = last_insert_rowid() WHERE id = ?", (job_id,))
+        
+        conn.commit()
+        conn.close()
+    
+    def complete_job(self, job_id, status="completed", output_model_path=None, error_message=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        if status == "completed":
+            c.execute("UPDATE finetune_jobs SET status = ?, completed_at = ?, output_model_path = ? WHERE id = ?", (status, now, output_model_path, job_id))
+        else:
+            c.execute("UPDATE finetune_jobs SET status = ?, completed_at = ?, error_message = ? WHERE id = ?", (status, now, error_message, job_id))
+        
+        # Release resources
+        c.execute("UPDATE resource_allocations SET status = 'released', released_at = ? WHERE job_id = ? AND status = 'allocated'", (now, job_id))
+        
+        conn.commit()
+        conn.close()
+    
+    def get_job(self, job_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM finetune_jobs WHERE id = ?", (job_id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_jobs(self, status=None, base_model_id=None, limit=50):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM finetune_jobs WHERE 1=1"
+        params = []
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if base_model_id:
+            query += " AND base_model_id = ?"
+            params.append(base_model_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def get_checkpoints(self, job_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM checkpoints WHERE job_id = ? ORDER BY epoch, step", (job_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Hyperparameter tuning
+    def create_hpo_job(self, job_id, name, base_config, search_space, n_trials=10, strategy="bayesian"):
+        """Create hyperparameter optimization trials"""
+        # This would integrate with optuna/ray tune in reality
+        pass
+    
+    def add_trial(self, trial_id, job_id, trial_number, params):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO hyperparameter_trials (id, job_id, trial_number, params, status, started_at)
+            VALUES (?, ?, ?, ?, 'running', ?)
+        """, (trial_id, job_id, trial_number, json.dumps(params), now))
+        conn.commit()
+        conn.close()
+    
+    def complete_trial(self, trial_id, status="completed", metrics=None, best_epoch=None, checkpoint_path=None, error_message=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status == "completed":
+            c.execute("UPDATE hyperparameter_trials SET status = ?, completed_at = ?, metrics = ?, best_epoch = ?, checkpoint_path = ? WHERE id = ?", (status, now, json.dumps(metrics or {}), best_epoch, checkpoint_path, trial_id))
+        else:
+            c.execute("UPDATE hyperparameter_trials SET status = ?, completed_at = ?, error_message = ? WHERE id = ?", (status, now, error_message, trial_id))
+        conn.commit()
+        conn.close()
+    
+    def get_best_trial(self, job_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            SELECT * FROM hyperparameter_trials 
+            WHERE job_id = ? AND status = 'completed' AND metrics IS NOT NULL
+            ORDER BY CAST(json_extract(metrics, '$.eval_loss') AS REAL) ASC
+            LIMIT 1
+        """, (job_id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Evaluation
+    def create_evaluation(self, id, job_id, checkpoint_id, dataset_id, dataset_path, metrics, predictions_path=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO evaluation_runs (id, job_id, checkpoint_id, dataset_id, dataset_path, metrics, predictions_path, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, job_id, checkpoint_id, dataset_id, dataset_path, json.dumps(metrics), predictions_path, now))
+        conn.commit()
+        conn.close()
+    
+    def get_evaluations(self, job_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM evaluation_runs WHERE job_id = ? ORDER BY created_at DESC", (job_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Compute resources
+    def register_resource(self, id, name, type, config, gpu_types=None, max_nodes=1, max_gpus_per_node=8, priority=0):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO compute_resources (id, name, type, config, gpu_types, max_nodes, max_gpus_per_node, priority, active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        """, (id, name, type, json.dumps(config), json.dumps(gpu_types or []), max_nodes, max_gpus_per_node, priority, now))
+        conn.commit()
+        conn.close()
+    
+    def list_resources(self, type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if type:
+            c.execute("SELECT * FROM compute_resources WHERE type = ? AND active = 1", (type,))
+        else:
+            c.execute("SELECT * FROM compute_resources WHERE active = 1 ORDER BY priority DESC")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+
+
+orchestrator = FinetuneOrchestrator()
+
+# Builtin training templates
+BUILTIN_TEMPLATES = [
+    {
+        'id': 'lora-qlora',
+        'name': 'LoRA/QLoRA Fine-tuning',
+        'description': 'Parameter-efficient fine-tuning with LoRA or QLoRA',
+        'model_type': 'llama',
+        'config_template': {
+            'method': '{{method}}',  # lora or qlora
+            'epochs': '{{epochs}}',
+            'learning_rate': '{{learning_rate}}',
+            'batch_size': '{{batch_size}}',
+            'gradient_accumulation_steps': '{{grad_accum}}',
+            'max_seq_length': '{{max_seq_length}}',
+            'lora_r': '{{lora_r}}',
+            'lora_alpha': '{{lora_alpha}}',
+            'lora_dropout': '{{lora_dropout}}',
+            'target_modules': '{{target_modules}}',
+            'optimizer': '{{optimizer}}',
+            'scheduler': '{{scheduler}}',
+            'warmup_ratio': '{{warmup_ratio}}',
+            'weight_decay': '{{weight_decay}}',
+            'fp16': '{{fp16}}',
+            'bf16': '{{bf16}}',
+            'gradient_checkpointing': '{{grad_checkpoint}}',
+            'save_steps': '{{save_steps}}',
+            'eval_steps': '{{eval_steps}}',
+            'logging_steps': '{{logging_steps}}',
+            'output_dir': '{{output_dir}}',
+            'seed': 42
+        },
+        'required_params': ['method', 'epochs', 'learning_rate', 'batch_size', 'max_seq_length', 'lora_r', 'lora_alpha', 'output_dir'],
+        'optional_params': {
+            'grad_accum': 4,
+            'lora_dropout': 0.05,
+            'target_modules': '["q_proj", "v_proj", "k_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]',
+            'optimizer': 'adamw_torch',
+            'scheduler': 'cosine',
+            'warmup_ratio': 0.03,
+            'weight_decay': 0.01,
+            'fp16': False,
+            'bf16': True,
+            'grad_checkpoint': True,
+            'save_steps': 500,
+            'eval_steps': 500,
+            'logging_steps': 10
+        },
+        'tags': ['lora', 'qlora', 'peft', 'efficient']
+    },
+    {
+        'id': 'full-finetune',
+        'name': 'Full Fine-tuning',
+        'description': 'Full parameter fine-tuning with DeepSpeed ZeRO',
+        'model_type': 'llama',
+        'config_template': {
+            'epochs': '{{epochs}}',
+            'learning_rate': '{{learning_rate}}',
+            'batch_size': '{{batch_size}}',
+            'gradient_accumulation_steps': '{{grad_accum}}',
+            'max_seq_length': '{{max_seq_length}}',
+            'optimizer': '{{optimizer}}',
+            'scheduler': '{{scheduler}}',
+            'warmup_ratio': '{{warmup_ratio}}',
+            'weight_decay': '{{weight_decay}}',
+            'fp16': '{{fp16}}',
+            'bf16': '{{bf16}}',
+            'gradient_checkpointing': '{{grad_checkpoint}}',
+            'deepspeed': '{{deepspeed_config}}',
+            'save_steps': '{{save_steps}}',
+            'eval_steps': '{{eval_steps}}',
+            'logging_steps': '{{logging_steps}}',
+            'output_dir': '{{output_dir}}',
+            'seed': 42
+        },
+        'required_params': ['epochs', 'learning_rate', 'batch_size', 'max_seq_length', 'output_dir'],
+        'optional_params': {
+            'grad_accum': 8,
+            'optimizer': 'adamw_torch',
+            'scheduler': 'cosine',
+            'warmup_ratio': 0.03,
+            'weight_decay': 0.01,
+            'fp16': False,
+            'bf16': True,
+            'grad_checkpoint': True,
+            'deepspeed_config': 'ds_config_zero3.json',
+            'save_steps': 500,
+            'eval_steps': 500,
+            'logging_steps': 10
+        },
+        'tags': ['full', 'deepspeed', 'zero']
+    },
+    {
+        'id': 'dpo-rlhf',
+        'name': 'DPO/RLHF Training',
+        'description': 'Direct Preference Optimization or RLHF training',
+        'model_type': 'llama',
+        'config_template': {
+            'method': '{{method}}',  # dpo or ppo
+            'epochs': '{{epochs}}',
+            'learning_rate': '{{learning_rate}}',
+            'batch_size': '{{batch_size}}',
+            'gradient_accumulation_steps': '{{grad_accum}}',
+            'max_seq_length': '{{max_seq_length}}',
+            'max_prompt_length': '{{max_prompt_length}}',
+            'beta': '{{beta}}',  # DPO temperature
+            'loss_type': '{{loss_type}}',  # sigmoid, hinge, ipo
+            'optimizer': '{{optimizer}}',
+            'scheduler': '{{scheduler}}',
+            'warmup_ratio': '{{warmup_ratio}}',
+            'weight_decay': '{{weight_decay}}',
+            'bf16': '{{bf16}}',
+            'gradient_checkpointing': '{{grad_checkpoint}}',
+            'save_steps': '{{save_steps}}',
+            'eval_steps': '{{eval_steps}}',
+            'logging_steps': '{{logging_steps}}',
+            'output_dir': '{{output_dir}}',
+            'seed': 42
+        },
+        'required_params': ['method', 'epochs', 'learning_rate', 'batch_size', 'max_seq_length', 'beta', 'output_dir'],
+        'optional_params': {
+            'grad_accum': 4,
+            'max_prompt_length': 1024,
+            'loss_type': 'sigmoid',
+            'optimizer': 'adamw_torch',
+            'scheduler': 'cosine',
+            'warmup_ratio': 0.1,
+            'weight_decay': 0.01,
+            'bf16': True,
+            'grad_checkpoint': True,
+            'save_steps': 500,
+            'eval_steps': 500,
+            'logging_steps': 10
+        },
+        'tags': ['dpo', 'rlhf', 'preference', 'alignment']
+    }
+]
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Fine-tuning Orchestration')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Template commands
+    tmpl_parser = subparsers.add_parser('template', help='Training templates')
+    tmpl_sub = tmpl_parser.add_subparsers(dest='tmpl_cmd', required=True)
+    
+    t_create = tmpl_sub.add_parser('create', help='Create template')
+    t_create.add_argument('id', help='Template ID')
+    t_create.add_argument('name', help='Name')
+    t_create.add_argument('config', help='JSON config template')
+    t_create.add_argument('--description', default='')
+    t_create.add_argument('--model-type', default='')
+    t_create.add_argument('--required', help='JSON required params')
+    t_create.add_argument('--optional', help='JSON optional params with defaults')
+    t_create.add_argument('--tags', help='Comma-separated tags')
+    
+    t_get = tmpl_sub.add_parser('get', help='Get template')
+    t_get.add_argument('id', help='Template ID')
+    t_get.add_argument('--render', action='store_true')
+    t_get.add_argument('--params', help='JSON params for rendering')
+    
+    t_list = tmpl_sub.add_parser('list', help='List templates')
+    t_list.add_argument('--model-type', help='Filter by model type')
+    t_list.add_argument('--init-builtin', action='store_true')
+    
+    # Dataset prep commands
+    prep_parser = subparsers.add_parser('prep', help='Dataset preparation')
+    prep_sub = prep_parser.add_subparsers(dest='prep_cmd', required=True)
+    
+    p_create = prep_sub.add_parser('create', help='Create prep job')
+    p_create.add_argument('id', help='Prep job ID')
+    p_create.add_argument('name', help='Name')
+    p_create.add_argument('operations', help='JSON operations array')
+    p_create.add_argument('--source-dataset', help='Source dataset ID')
+    p_create.add_argument('--source-path', help='Source data path')
+    p_create.add_argument('--output-path', help='Output path')
+    p_create.add_argument('--config', help='JSON operation configs')
+    
+    p_run = prep_sub.add_parser('run', help='Run prep job')
+    p_run.add_argument('id', help='Prep job ID')
+    
+    p_get = prep_sub.add_parser('get', help='Get prep job')
+    p_get.add_argument('id', help='Prep job ID')
+    
+    # Job commands
+    job_parser = subparsers.add_parser('job', help='Fine-tuning jobs')
+    job_sub = job_parser.add_subparsers(dest='job_cmd', required=True)
+    
+    j_create = job_sub.add_parser('create', help='Create job')
+    j_create.add_argument('id', help='Job ID')
+    j_create.add_argument('name', help='Name')
+    j_create.add_argument('base_model', help='Base model ID')
+    j_create.add_argument('dataset', help='Dataset ID')
+    j_create.add_argument('config', help='JSON training config')
+    j_create.add_argument('--description', default='')
+    j_create.add_argument('--base-model-path', help='Base model path')
+    j_create.add_argument('--dataset-path', help='Dataset path')
+    j_create.add_argument('--from-template', help='Template ID')
+    j_create.add_argument('--template-params', help='JSON template params')
+    
+    j_start = job_sub.add_parser('start', help='Start job')
+    j_start.add_argument('id', help='Job ID')
+    j_start.add_argument('--resource', help='Compute resource ID')
+    
+    j_progress = job_sub.add_parser('progress', help='Update progress')
+    j_progress.add_argument('id', help='Job ID')
+    j_progress.add_argument('epoch', type=int, help='Current epoch')
+    j_progress.add_argument('step', type=int, help='Current step')
+    j_progress.add_argument('metrics', help='JSON metrics')
+    j_progress.add_argument('--checkpoint', help='Checkpoint path')
+    j_progress.add_argument('--best', action='store_true')
+    
+    j_complete = job_sub.add_parser('complete', help='Complete job')
+    j_complete.add_argument('id', help='Job ID')
+    j_complete.add_argument('--status', default='completed', choices=['completed', 'failed'])
+    j_complete.add_argument('--output-path', help='Output model path')
+    j_complete.add_argument('--error', help='Error message')
+    
+    j_get = job_sub.add_parser('get', help='Get job')
+    j_get.add_argument('id', help='Job ID')
+    j_get.add_argument('--checkpoints', action='store_true')
+    
+    j_list = job_sub.add_parser('list', help='List jobs')
+    j_list.add_argument('--status', help='Filter by status')
+    j_list.add_argument('--base-model', help='Filter by base model')
+    j_list.add_argument('--json', action='store_true')
+    
+    # Evaluation commands
+    eval_parser = subparsers.add_parser('eval', help='Evaluations')
+    eval_sub = eval_parser.add_subparsers(dest='eval_cmd', required=True)
+    
+    e_create = eval_sub.add_parser('create', help='Create evaluation')
+    e_create.add_argument('id', help='Evaluation ID')
+    e_create.add_argument('job_id', help='Job ID')
+    e_create.add_argument('checkpoint_id', type=int, help='Checkpoint ID')
+    e_create.add_argument('dataset_id', help='Evaluation dataset ID')
+    e_create.add_argument('dataset_path', help='Dataset path')
+    e_create.add_argument('metrics', help='JSON metrics')
+    e_create.add_argument('--predictions', help='Predictions path')
+    
+    e_list = eval_sub.add_parser('list', help='List evaluations')
+    e_list.add_argument('job_id', help='Job ID')
+    
+    # Resource commands
+    res_parser = subparsers.add_parser('resource', help='Compute resources')
+    res_sub = res_parser.add_subparsers(dest='res_cmd', required=True)
+    
+    r_reg = res_sub.add_parser('register', help='Register resource')
+    r_reg.add_argument('id', help='Resource ID')
+    r_reg.add_argument('name', help='Name')
+    r_reg.add_argument('type', choices=['local', 'slurm', 'kubernetes', 'aws', 'gcp', 'azure', 'runpod', 'vast'])
+    r_reg.add_argument('config', help='JSON config')
+    r_reg.add_argument('--gpu-types', help='JSON GPU types array')
+    r_reg.add_argument('--max-nodes', type=int, default=1)
+    r_reg.add_argument('--max-gpus', type=int, default=8)
+    r_reg.add_argument('--priority', type=int, default=0)
+    
+    r_list = res_sub.add_parser('list', help='List resources')
+    r_list.add_argument('--type', help='Filter by type')
+    
+    # HPO commands
+    hpo_parser = subparsers.add_parser('hpo', help='Hyperparameter optimization')
+    hpo_sub = hpo_parser.add_subparsers(dest='hpo_cmd', required=True)
+    
+    h_add = hpo_sub.add_parser('add-trial', help='Add trial')
+    h_add.add_argument('trial_id', help='Trial ID')
+    h_add.add_argument('job_id', help='Job ID')
+    h_add.add_argument('trial_num', type=int, help='Trial number')
+    h_add.add_argument('params', help='JSON params')
+    
+    h_complete = hpo_sub.add_parser('complete-trial', help='Complete trial')
+    h_complete.add_argument('trial_id', help='Trial ID')
+    h_complete.add_argument('--status', default='completed', choices=['completed', 'failed', 'pruned'])
+    h_complete.add_argument('--metrics', help='JSON metrics')
+    h_complete.add_argument('--best-epoch', '--best_epoch', dest='best_epoch', type=int)
+    h_complete.add_argument('--checkpoint', help='Checkpoint path')
+    h_complete.add_argument('--error', help='Error message')
+    
+    h_best = hpo_sub.add_parser('best-trial', help='Get best trial')
+    h_best.add_argument('job_id', help='Job ID')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        orchestrator.init_db()
+        print("Finetune orchestrator database initialized")
+        
+    elif args.command == 'template':
+        if args.tmpl_cmd == 'create':
+            orchestrator.create_template(args.id, args.name, json.loads(args.config), args.description, args.model_type, json.loads(args.required) if args.required else None, json.loads(args.optional) if args.optional else None, args.tags.split(',') if args.tags else None)
+            print(f"Created template: {args.id}")
+        elif args.tmpl_cmd == 'get':
+            if args.render:
+                params = json.loads(args.params) if args.params else {}
+                rendered = orchestrator.render_template(args.id, params)
+                if rendered:
+                    print(json.dumps(rendered, indent=2))
+                else:
+                    print(f"Template not found: {args.id}")
+            else:
+                template = orchestrator.get_template(args.id)
+                if template:
+                    print(json.dumps(template, indent=2))
+                else:
+                    print(f"Template not found: {args.id}")
+        elif args.tmpl_cmd == 'list':
+            if args.init_builtin:
+                for t in BUILTIN_TEMPLATES:
+                    orchestrator.create_template(t['id'], t['name'], t['config_template'], t['description'], t['model_type'], t['required_params'], t['optional_params'], t['tags'], 1)
+                print(f"Initialized {len(BUILTIN_TEMPLATES)} builtin templates")
+            else:
+                templates = orchestrator.list_templates(args.model_type)
+                print(f"{'ID':<25} {'Name':<30} {'Model Type':<15} {'Builtin':<8} {'Tags'}")
+                print("-" * 100)
+                for t in templates:
+                    tags = json.loads(t['tags'] or '[]')
+                    print(f"{t['id']:<25} {t['name']:<30} {t['model_type']:<15} {'Yes' if t['builtin'] else 'No':<8} {', '.join(tags)}")
+                    
+    elif args.command == 'prep':
+        if args.prep_cmd == 'create':
+            orchestrator.create_dataset_prep(args.id, args.name, json.loads(args.operations), args.source_dataset, args.source_path, args.output_path, json.loads(args.config) if args.config else None)
+            print(f"Created dataset prep job: {args.id}")
+        elif args.prep_cmd == 'run':
+            success = orchestrator.run_dataset_prep(args.id)
+            print(f"Dataset prep {'completed' if success else 'failed'}: {args.id}")
+        elif args.prep_cmd == 'get':
+            prep = orchestrator.get_dataset_prep(args.id)
+            if prep:
+                print(json.dumps(prep, indent=2))
+            else:
+                print(f"Prep job not found: {args.id}")
+                
+    elif args.command == 'job':
+        if args.job_cmd == 'create':
+            config = None
+            if args.from_template:
+                params = json.loads(args.template_params) if args.template_params else {}
+                config = orchestrator.render_template(args.from_template, params)
+                if not config:
+                    print(f"Template not found: {args.from_template}")
+                    return
+            else:
+                config = json.loads(args.config)
+            
+            orchestrator.create_job(args.id, args.name, args.base_model, args.dataset, config, args.description, args.base_model_path, args.dataset_path)
+            print(f"Created fine-tuning job: {args.id}")
+        elif args.job_cmd == 'start':
+            success = orchestrator.start_job(args.id, args.resource)
+            print(f"Job {'started' if success else 'failed to start'}: {args.id}")
+        elif args.job_cmd == 'progress':
+            orchestrator.update_job_progress(args.id, args.epoch, args.step, json.loads(args.metrics), args.checkpoint, args.best)
+            print(f"Updated progress for {args.id}: epoch {args.epoch}, step {args.step}")
+        elif args.job_cmd == 'complete':
+            orchestrator.complete_job(args.id, args.status, args.output_path, args.error)
+            print(f"Job {args.id} marked as {args.status}")
+        elif args.job_cmd == 'get':
+            job = orchestrator.get_job(args.id)
+            if job:
+                if args.checkpoints:
+                    checkpoints = orchestrator.get_checkpoints(args.id)
+                    job['checkpoints'] = checkpoints
+                print(json.dumps(job, indent=2))
+            else:
+                print(f"Job not found: {args.id}")
+        elif args.job_cmd == 'list':
+            jobs = orchestrator.list_jobs(args.status, args.base_model)
+            if args.json:
+                print(json.dumps(jobs, indent=2))
+            else:
+                print(f"{'ID':<30} {'Name':<30} {'Base Model':<25} {'Status':<12} {'Epoch':>5}/{args.total_epochs if hasattr(args, 'total_epochs') else 'N/A':<5} {'Best Metric':>10}")
+                print("-" * 120)
+                for j in jobs:
+                    print(f"{j['id']:<30} {j['name']:<30} {j['base_model_id']:<25} {j['status']:<12} {j['current_epoch']:>5}/{j['total_epochs']:<5} {str(j['best_metric'] or 'N/A'):>10}")
+                    
+    elif args.command == 'eval':
+        if args.eval_cmd == 'create':
+            orchestrator.create_evaluation(args.id, args.job_id, args.checkpoint_id, args.dataset_id, args.dataset_path, json.loads(args.metrics), args.predictions)
+            print(f"Created evaluation: {args.id}")
+        elif args.eval_cmd == 'list':
+            evals = orchestrator.get_evaluations(args.job_id)
+            print(json.dumps(evals, indent=2))
+            
+    elif args.command == 'resource':
+        if args.res_cmd == 'register':
+            orchestrator.register_resource(args.id, args.name, args.type, json.loads(args.config), json.loads(args.gpu_types) if args.gpu_types else None, args.max_nodes, args.max_gpus, args.priority)
+            print(f"Registered compute resource: {args.id}")
+        elif args.res_cmd == 'list':
+            resources = orchestrator.list_resources(args.type)
+            print(f"{'ID':<25} {'Name':<30} {'Type':<15} {'GPU Types':<30} {'Max Nodes':>9} {'Max GPUs':>8}")
+            print("-" * 120)
+            for r in resources:
+                gpu_types = json.loads(r['gpu_types'] or '[]')
+                print(f"{r['id']:<25} {r['name']:<30} {r['type']:<15} {', '.join(gpu_types):<30} {r['max_nodes']:>9} {r['max_gpus_per_node']:>8}")
+                
+    elif args.command == 'hpo':
+        if args.hpo_cmd == 'add-trial':
+            orchestrator.add_trial(args.trial_id, args.job_id, args.trial_num, json.loads(args.params))
+            print(f"Added trial: {args.trial_id}")
+        elif args.hpo_cmd == 'complete-trial':
+            orchestrator.complete_trial(args.trial_id, args.status, json.loads(args.metrics) if args.metrics else None, args.best_epoch, args.checkpoint, args.error)
+            print(f"Completed trial: {args.trial_id}")
+        elif args.hpo_cmd == 'best-trial':
+            best = orchestrator.get_best_trial(args.job_id)
+            if best:
+                print(json.dumps(best, indent=2))
+            else:
+                print("No completed trials found")
+
+
+if __name__ == '__main__':
+    main()

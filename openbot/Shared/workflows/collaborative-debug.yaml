@@ -1,0 +1,167 @@
+name: collaborative-debug
+description: Collaborative debugging with hypothesis generation, verification, and fix
+version: "1.0"
+timeout: 3600
+
+params:
+  - name: error
+    required: true
+    description: Error message or symptom
+  - name: code_context
+    required: false
+    default: ""
+    description: Relevant code files or context
+  - name: logs
+    required: false
+    default: ""
+    description: Log output or stack traces
+  - name: environment
+    required: false
+    default: "production"
+    description: Environment where error occurs
+  - name: max_iterations
+    required: false
+    default: "5"
+    description: Max debug iterations
+
+steps:
+  # Phase 1: Initial Analysis
+  - id: initial_analysis
+    agent: analyst
+    prompt: |
+      Analyze this error:
+      Error: {{error}}
+      Code Context: {{code_context}}
+      Logs: {{logs}}
+      Environment: {{environment}}
+      
+      Provide: error classification, affected components, initial hypotheses (3-5), required information.
+    output: initial_analysis
+    checkpoint: true
+
+  # Phase 2: Hypothesis Generation (parallel)
+  - id: hypothesis_generation
+    parallel:
+      - id: hypothesis_code
+        agent: coder
+        prompt: |
+          Generate code-level hypotheses for:
+          {{initial_analysis}}
+          
+          Focus: logic errors, edge cases, race conditions, memory issues, API misuse.
+          Format each hypothesis as: {id, description, likelihood, verification_method, fix_approach}
+        output: code_hypotheses
+      
+      - id: hypothesis_infra
+        agent: architect
+        prompt: |
+          Generate infrastructure hypotheses for:
+          {{initial_analysis}}
+          
+          Focus: deployment, config, networking, resources, dependencies, version mismatches.
+          Format each hypothesis as: {id, description, likelihood, verification_method, fix_approach}
+        output: infra_hypotheses
+      
+      - id: hypothesis_data
+        agent: analyst
+        prompt: |
+          Generate data-related hypotheses for:
+          {{initial_analysis}}
+          
+          Focus: data corruption, schema mismatch, migration issues, cache inconsistency, race conditions.
+          Format each hypothesis as: {id, description, likelihood, verification_method, fix_approach}
+        output: data_hypotheses
+
+  # Phase 3: Hypothesis Verification Loop
+  - id: combine_hypotheses
+    agent: planner
+    prompt: |
+      Combine and prioritize all hypotheses:
+      Code: {{code_hypotheses}}
+      Infra: {{infra_hypotheses}}
+      Data: {{data_hypotheses}}
+      
+      Output: prioritized list with verification plan for top {{max_iterations}} hypotheses.
+    output: verification_plan
+    checkpoint: true
+
+  # Phase 4: Iterative Verification (foreach loop)
+  - id: verify_hypothesis
+    foreach: "{{verification_plan}}"
+    as: "hypothesis"
+    prompt: |
+      Verify hypothesis {{hypothesis.id}}: {{hypothesis.description}}
+      
+      Verification method: {{hypothesis.verification_method}}
+      Context: Error={{error}}, Code={{code_context}}, Logs={{logs}}
+      
+      Execute verification steps, report: confirmed/refuted, evidence, root cause if confirmed.
+      If confirmed, provide exact fix.
+    output: verification_results
+    continue_on_error: true
+    when: "{{hypothesis.likelihood}} > 0.3"
+
+  # Phase 5: Root Cause Analysis
+  - id: root_cause_analysis
+    agent: reasoner
+    prompt: |
+      Analyze verification results to determine root cause:
+      {{verification_results}}
+      
+      Apply: 5 Whys, fishbone diagram, fault tree analysis.
+      Output: definitive root cause, contributing factors, why it wasn't caught earlier.
+    output: root_cause
+
+  # Phase 6: Fix Development
+  - id: develop_fix
+    agent: coder
+    prompt: |
+      Develop fix for root cause:
+      {{root_cause}}
+      Context: {{code_context}}
+      
+      Provide: minimal fix, tests to prevent regression, deployment steps, rollback plan.
+    output: fix_proposal
+    checkpoint: true
+
+  # Phase 7: Fix Verification
+  - id: verify_fix
+    agent: tester
+    prompt: |
+      Create verification tests for the fix:
+      Fix: {{fix_proposal}}
+      Original Error: {{error}}
+      
+      Include: unit test for root cause, integration test, regression test, chaos test.
+    output: verification_tests
+
+  - id: run_verification
+    agent: executor
+    prompt: |
+      Run verification tests:
+      {{verification_tests}}
+      
+      Execute in test environment, capture results, confirm fix works.
+    output: verification_results_final
+    continue_on_error: true
+
+  # Phase 8: Post-Mortem
+  - id: post_mortem
+    agent: documenter
+    prompt: |
+      Create incident post-mortem:
+      Error: {{error}}
+      Root Cause: {{root_cause}}
+      Fix: {{fix_proposal}}
+      Verification: {{verification_results_final}}
+      Timeline: (from all steps)
+      
+      Format: Incident summary, timeline, root cause, impact, resolution, action items, prevention.
+    output: post_mortem
+    checkpoint: true
+
+outputs:
+  - root_cause
+  - fix_proposal
+  - verification_results_final
+  - post_mortem

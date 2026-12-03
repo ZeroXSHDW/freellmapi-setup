@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# freellmapi-cost-forecast - Cost forecasting based on usage patterns
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+import statistics
+
+DB = "/tmp/freeapi.db"
+
+MODEL_COSTS = {
+    'gpt-4o': {'input': 2.50, 'output': 10.00},
+    'gpt-4o-mini': {'input': 0.15, 'output': 0.60},
+    'gemini-2.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.8-flash': {'input': 0.00, 'output': 0.00},
+    'nemotron-3.5-lightning': {'input': 0.00, 'output': 0.00},
+    'qwen3.8-27b': {'input': 0.00, 'output': 0.00},
+    'llama-3.3-70b': {'input': 0.00, 'output': 0.00},
+    'glm-5.3': {'input': 0.00, 'output': 0.00},
+    'gpt-oss-20b': {'input': 0.00, 'output': 0.00},
+    'gpt-oss-120b': {'input': 0.00, 'output': 0.00},
+    'mistral-small-3.2-24b': {'input': 0.00, 'output': 0.00},
+}
+
+def estimate_cost(model, input_tokens=0, output_tokens=0):
+    costs = MODEL_COSTS.get(model, {'input': 0, 'output': 0})
+    return (input_tokens * costs['input'] + output_tokens * costs['output']) / 1_000_000
+
+def get_usage_history(days=30):
+    """Get daily usage history"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(days=days)
+    
+    c.execute("""
+        SELECT 
+            date(created_at) as day,
+            requested_model,
+            COUNT(*) as requests,
+            SUM(input_tokens) as input_tokens,
+            SUM(output_tokens) as output_tokens,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success
+        FROM requests 
+        WHERE created_at > ? AND requested_model IS NOT NULL
+        GROUP BY day, requested_model
+        ORDER BY day, requested_model
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    history = {}
+    for day, model, requests, in_tok, out_tok, success in rows:
+        if day not in history:
+            history[day] = {'models': {}, 'total_requests': 0, 'total_cost': 0}
+        
+        cost = estimate_cost(model, in_tok or 0, out_tok or 0)
+        history[day]['models'][model] = {
+            'requests': requests,
+            'success': success,
+            'input_tokens': in_tok or 0,
+            'output_tokens': out_tok or 0,
+            'cost': cost
+        }
+        history[day]['total_requests'] += requests
+        history[day]['total_cost'] += cost
+    
+    return history
+
+def forecast_costs(days_ahead=30, history_days=30):
+    """Forecast future costs based on historical patterns"""
+    history = get_usage_history(history_days)
+    
+    if not history:
+        return {"error": "No historical data available"}
+    
+    # Calculate daily averages
+    daily_costs = [day['total_cost'] for day in history.values()]
+    daily_requests = [day['total_requests'] for day in history.values()]
+    
+    avg_daily_cost = statistics.mean(daily_costs) if daily_costs else 0
+    avg_daily_requests = statistics.mean(daily_requests) if daily_requests else 0
+    
+    # Calculate trend (simple linear regression)
+    if len(daily_costs) >= 7:
+        x = list(range(len(daily_costs)))
+        y = daily_costs
+        n = len(x)
+        sum_x = sum(x)
+        sum_y = sum(y)
+        sum_xy = sum(x[i] * y[i] for i in range(n))
+        sum_x2 = sum(x[i] ** 2 for i in range(n))
+        
+        slope = (n * sum_xy - sum_x * sum_y) / (n * sum_x2 - sum_x ** 2) if (n * sum_x2 - sum_x ** 2) != 0 else 0
+        intercept = (sum_y - slope * sum_x) / n
+    else:
+        slope = 0
+        intercept = avg_daily_cost
+    
+    # Forecast
+    forecast = []
+    for i in range(1, days_ahead + 1):
+        day_cost = max(0, slope * (len(daily_costs) + i) + intercept)
+        forecast.append({
+            'day': (datetime.now() + timedelta(days=i)).strftime('%Y-%m-%d'),
+            'predicted_cost': round(day_cost, 4),
+            'predicted_requests': round(avg_daily_requests)
+        })
+    
+    total_forecast = sum(f['predicted_cost'] for f in forecast)
+    
+    # Model breakdown forecast
+    model_costs = {}
+    for day_data in history.values():
+        for model, mdata in day_data['models'].items():
+            if model not in model_costs:
+                model_costs[model] = []
+            model_costs[model].append(mdata['cost'])
+    
+    model_forecast = {}
+    for model, costs in model_costs.items():
+        avg = statistics.mean(costs)
+        model_forecast[model] = round(avg * days_ahead, 4)
+    
+    return {
+        'period_days': days_ahead,
+        'history_days': history_days,
+        'avg_daily_cost': round(avg_daily_cost, 4),
+        'avg_daily_requests': round(avg_daily_requests, 1),
+        'trend_slope': round(slope, 6),
+        'total_forecast': round(total_forecast, 4),
+        'daily_forecast': forecast[:7],  # Show first week
+        'model_forecast': model_forecast
+    }
+
+def forecast_budget_impact(budget_monthly=100, days_ahead=30):
+    """Check if forecasted costs will exceed budget"""
+    forecast = forecast_costs(days_ahead)
+    
+    if 'error' in forecast:
+        return forecast
+    
+    # Get current month spend
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    month_start = datetime.now().replace(day=1).isoformat()
+    c.execute("""
+        SELECT SUM(input_tokens), SUM(output_tokens), requested_model
+        FROM requests 
+        WHERE created_at > ? AND status='success' AND requested_model IS NOT NULL
+        GROUP BY requested_model
+    """, (month_start,))
+    rows = c.fetchall()
+    conn.close()
+    
+    current_spend = 0
+    for in_tok, out_tok, model in rows:
+        current_spend += estimate_cost(model, in_tok or 0, out_tok or 0)
+    
+    projected_total = current_spend + forecast['total_forecast']
+    budget_remaining = budget_monthly - current_spend
+    will_exceed = projected_total > budget_monthly
+    
+    return {
+        'current_spend': round(current_spend, 4),
+        'budget': budget_monthly,
+        'projected_total': round(projected_total, 4),
+        'budget_remaining': round(budget_remaining, 4),
+        'will_exceed': will_exceed,
+        'days_remaining_in_month': (datetime.now().replace(day=1) + timedelta(days=32)).replace(day=1) - datetime.now(),
+        'forecast': forecast
+    }
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Cost forecasting')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    forecast_parser = subparsers.add_parser('forecast', help='Forecast future costs')
+    forecast_parser.add_argument('--days', type=int, default=30, help='Days ahead to forecast')
+    forecast_parser.add_argument('--history', type=int, default=30, help='Days of history to use')
+    
+    budget_parser = subparsers.add_parser('budget', help='Check budget impact')
+    budget_parser.add_argument('--monthly', type=float, default=100, help='Monthly budget')
+    budget_parser.add_argument('--days', type=int, default=30, help='Days ahead to forecast')
+    
+    subparsers.add_parser('history', help='Show usage history')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'forecast':
+        result = forecast_costs(args.days, args.history)
+        
+        if 'error' in result:
+            print(result['error'])
+            return
+        
+        print(f"=== Cost Forecast ({args.days} days) ===")
+        print(f"History: {result['history_days']} days")
+        print(f"Avg daily cost: ${result['avg_daily_cost']:.4f}")
+        print(f"Avg daily requests: {result['avg_daily_requests']:.1f}")
+        print(f"Trend: {'Increasing' if result['trend_slope'] > 0 else 'Decreasing' if result['trend_slope'] < 0 else 'Stable'} (${result['trend_slope']:.6f}/day)")
+        print(f"Total forecast: ${result['total_forecast']:.4f}")
+        print()
+        
+        print("Next 7 days:")
+        for f in result['daily_forecast']:
+            print(f"  {f['day']}: ${f['predicted_cost']:.4f} ({f['predicted_requests']} reqs)")
+        
+        if result['model_forecast']:
+            print("\nBy Model:")
+            for model, cost in sorted(result['model_forecast'].items(), key=lambda x: -x[1]):
+                print(f"  {model}: ${cost:.4f}")
+                
+    elif args.command == 'budget':
+        result = forecast_budget_impact(args.monthly, args.days)
+        
+        if 'error' in result:
+            print(result['error'])
+            return
+        
+        print(f"=== Budget Impact Analysis ===")
+        print(f"Monthly budget: ${args.monthly:.2f}")
+        print(f"Current spend: ${result['current_spend']:.4f}")
+        print(f"Projected total: ${result['projected_total']:.4f}")
+        print(f"Budget remaining: ${result['budget_remaining']:.4f}")
+        
+        if result['will_exceed']:
+            print(f"⚠️  WILL EXCEED BUDGET by ${result['projected_total'] - args.monthly:.4f}")
+        else:
+            print(f"✅ Within budget (${args.monthly - result['projected_total']:.4f} margin)")
+            
+    elif args.command == 'history':
+        history = get_usage_history(30)
+        
+        print("=== Daily Usage History (30 days) ===")
+        for day in sorted(history.keys(), reverse=True)[:14]:
+            d = history[day]
+            print(f"  {day}: ${d['total_cost']:.4f} ({d['total_requests']} reqs)")
+            for model, mdata in d['models'].items():
+                print(f"    {model}: ${mdata['cost']:.4f} ({mdata['requests']} reqs)")
+
+if __name__ == '__main__':
+    main()

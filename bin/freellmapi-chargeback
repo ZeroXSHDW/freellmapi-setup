@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+# freellmapi-chargeback - Cost attribution, chargeback, and showback
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = Path.home() / '.freellmapi' / 'chargeback.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class ChargebackManager:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS cost_centers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                display_name TEXT,
+                parent_id TEXT,
+                type TEXT NOT NULL,  -- team, project, department, organization
+                budget_usd REAL,
+                budget_period TEXT,  -- monthly, quarterly, yearly
+                currency TEXT DEFAULT 'USD',
+                contact_email TEXT,
+                metadata TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (parent_id) REFERENCES cost_centers(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS cost_center_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cost_center_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                role TEXT DEFAULT 'member',  -- owner, admin, member, viewer
+                joined_at TEXT NOT NULL,
+                FOREIGN KEY (cost_center_id) REFERENCES cost_centers(id),
+                UNIQUE(cost_center_id, user_id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS usage_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cost_center_id TEXT NOT NULL,
+                user_id TEXT,
+                model_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0,
+                total_tokens INTEGER DEFAULT 0,
+                cost_usd REAL NOT NULL,
+                request_count INTEGER DEFAULT 1,
+                latency_ms REAL,
+                timestamp TEXT NOT NULL,
+                labels TEXT,  -- JSON for additional dimensions
+                FOREIGN KEY (cost_center_id) REFERENCES cost_centers(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pricing_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                model_pattern TEXT NOT NULL,  -- regex or exact match
+                provider TEXT,
+                input_price_per_1k REAL DEFAULT 0,
+                output_price_per_1k REAL DEFAULT 0,
+                request_price REAL DEFAULT 0,
+                currency TEXT DEFAULT 'USD',
+                effective_from TEXT NOT NULL,
+                effective_to TEXT,
+                priority INTEGER DEFAULT 0,
+                active INTEGER DEFAULT 1
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS budgets (
+                id TEXT PRIMARY KEY,
+                cost_center_id TEXT NOT NULL,
+                amount_usd REAL NOT NULL,
+                period TEXT NOT NULL,  -- monthly, quarterly, yearly
+                period_start TEXT NOT NULL,
+                period_end TEXT NOT NULL,
+                alert_threshold REAL DEFAULT 0.8,  -- 80%
+                hard_limit INTEGER DEFAULT 0,
+                rollover INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (cost_center_id) REFERENCES cost_centers(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS invoices (
+                id TEXT PRIMARY KEY,
+                cost_center_id TEXT NOT NULL,
+                period_start TEXT NOT NULL,
+                period_end TEXT NOT NULL,
+                subtotal_usd REAL NOT NULL,
+                tax_usd REAL DEFAULT 0,
+                total_usd REAL NOT NULL,
+                status TEXT DEFAULT 'draft',  -- draft, issued, paid, overdue
+                issued_at TEXT,
+                due_at TEXT,
+                paid_at TEXT,
+                metadata TEXT,
+                FOREIGN KEY (cost_center_id) REFERENCES cost_centers(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS allocation_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                source_center_id TEXT,  -- if null, applies to all
+                target_center_id TEXT NOT NULL,
+                allocation_method TEXT NOT NULL,  -- proportional, fixed, percentage
+                allocation_value REAL NOT NULL,  -- percentage or fixed amount
+                filters TEXT,  -- JSON: model, provider, user, labels
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (source_center_id) REFERENCES cost_centers(id),
+                FOREIGN KEY (target_center_id) REFERENCES cost_centers(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_usage_center ON usage_records(cost_center_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_records(user_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_records(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_usage_time ON usage_records(timestamp)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_budgets_center ON budgets(cost_center_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_invoices_center ON invoices(cost_center_id)")
+        conn.commit()
+        conn.close()
+    
+    def create_cost_center(self, id, name, type, display_name=None, parent_id=None, budget_usd=None, budget_period='monthly', contact_email=None, metadata=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO cost_centers 
+            (id, name, display_name, parent_id, type, budget_usd, budget_period, contact_email, metadata, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, display_name or name, parent_id, type, budget_usd, budget_period, contact_email, json.dumps(metadata or {}), now, now))
+        conn.commit()
+        conn.close()
+    
+    def add_member(self, cost_center_id, user_id, role='member'):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO cost_center_members (cost_center_id, user_id, role, joined_at)
+            VALUES (?, ?, ?, ?)
+        """, (cost_center_id, user_id, role, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def record_usage(self, cost_center_id, model_id, provider, input_tokens=0, output_tokens=0, cost_usd=0, request_count=1, latency_ms=None, user_id=None, labels=None):
+        total_tokens = input_tokens + output_tokens
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO usage_records (cost_center_id, user_id, model_id, provider, input_tokens, output_tokens, total_tokens, cost_usd, request_count, latency_ms, timestamp, labels)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (cost_center_id, user_id, model_id, provider, input_tokens, output_tokens, total_tokens, cost_usd, request_count, latency_ms, datetime.now().isoformat(), json.dumps(labels or {})))
+        conn.commit()
+        conn.close()
+    
+    def auto_price_usage(self, cost_center_id, model_id, provider, input_tokens=0, output_tokens=0, request_count=1, latency_ms=None, user_id=None, labels=None):
+        """Automatically calculate cost based on pricing rules"""
+        cost = self._calculate_cost(model_id, provider, input_tokens, output_tokens, request_count)
+        self.record_usage(cost_center_id, model_id, provider, input_tokens, output_tokens, cost, request_count, latency_ms, user_id, labels)
+        return cost
+    
+    def _calculate_cost(self, model_id, provider, input_tokens, output_tokens, request_count):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        # Try exact match first
+        c.execute("""
+            SELECT input_price_per_1k, output_price_per_1k, request_price
+            FROM pricing_rules
+            WHERE active = 1 AND model_pattern = ? AND (provider = ? OR provider IS NULL)
+            AND (effective_to IS NULL OR effective_to >= ?)
+            ORDER BY priority DESC LIMIT 1
+        """, (model_id, provider, datetime.now().date().isoformat()))
+        
+        row = c.fetchone()
+        if not row:
+            # Try regex match
+            c.execute("""
+                SELECT input_price_per_1k, output_price_per_1k, request_price, model_pattern
+                FROM pricing_rules
+                WHERE active = 1 AND (provider = ? OR provider IS NULL)
+                AND (effective_to IS NULL OR effective_to >= ?)
+                ORDER BY priority DESC
+            """, (provider, datetime.now().date().isoformat()))
+            
+            import re
+            for r in c.fetchall():
+                if re.search(r[3], model_id):
+                    row = r[:3]
+                    break
+        
+        conn.close()
+        
+        if row:
+            input_price, output_price, request_price = row
+            cost = (input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price) + (request_count * request_price)
+            return round(cost, 6)
+        
+        return 0.0
+    
+    def add_pricing_rule(self, id, name, model_pattern, provider=None, input_price_per_1k=0, output_price_per_1k=0, request_price=0, priority=0):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO pricing_rules (id, name, model_pattern, provider, input_price_per_1k, output_price_per_1k, request_price, effective_from, priority, active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+        """, (id, name, model_pattern, provider, input_price_per_1k, output_price_per_1k, request_price, datetime.now().date().isoformat(), priority))
+        conn.commit()
+        conn.close()
+    
+    def create_budget(self, id, cost_center_id, amount_usd, period, period_start, period_end, alert_threshold=0.8, hard_limit=0, rollover=0):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO budgets (id, cost_center_id, amount_usd, period, period_start, period_end, alert_threshold, hard_limit, rollover, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, cost_center_id, amount_usd, period, period_start, period_end, alert_threshold, hard_limit, rollover, datetime.now().isoformat(), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def check_budget(self, cost_center_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("""
+            SELECT * FROM budgets WHERE cost_center_id = ? 
+            AND period_start <= ? AND period_end >= ?
+            ORDER BY created_at DESC LIMIT 1
+        """, (cost_center_id, datetime.now().date().isoformat(), datetime.now().date().isoformat()))
+        
+        budget_row = c.fetchone()
+        if not budget_row:
+            conn.close()
+            return {'error': 'No active budget'}
+        
+        budget = {
+            'id': budget_row[0], 'cost_center_id': budget_row[1], 'amount_usd': budget_row[2],
+            'period': budget_row[3], 'period_start': budget_row[4], 'period_end': budget_row[5],
+            'alert_threshold': budget_row[6], 'hard_limit': bool(budget_row[7]), 'rollover': bool(budget_row[8])
+        }
+        
+        # Calculate current spend
+        c.execute("""
+            SELECT SUM(cost_usd), SUM(input_tokens), SUM(output_tokens), SUM(request_count)
+            FROM usage_records
+            WHERE cost_center_id = ? AND timestamp >= ? AND timestamp <= ?
+        """, (cost_center_id, budget['period_start'], budget['period_end']))
+        
+        usage_row = c.fetchone()
+        conn.close()
+        
+        spent = usage_row[0] or 0
+        input_tokens = usage_row[1] or 0
+        output_tokens = usage_row[2] or 0
+        requests = usage_row[3] or 0
+        
+        utilization = spent / budget['amount_usd'] if budget['amount_usd'] > 0 else 0
+        remaining = budget['amount_usd'] - spent
+        alert_triggered = utilization >= budget['alert_threshold']
+        hard_limit_exceeded = budget['hard_limit'] and spent >= budget['amount_usd']
+        
+        return {
+            'budget': budget,
+            'spent_usd': round(spent, 4),
+            'remaining_usd': round(remaining, 4),
+            'utilization_pct': round(utilization * 100, 2),
+            'input_tokens': input_tokens,
+            'output_tokens': output_tokens,
+            'requests': requests,
+            'alert_triggered': alert_triggered,
+            'hard_limit_exceeded': hard_limit_exceeded,
+            'status': 'exceeded' if hard_limit_exceeded else ('alert' if alert_triggered else 'ok')
+        }
+    
+    def generate_invoice(self, cost_center_id, period_start, period_end, tax_rate=0.0):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("""
+            SELECT SUM(cost_usd), SUM(input_tokens), SUM(output_tokens), SUM(request_count),
+                   model_id, provider
+            FROM usage_records
+            WHERE cost_center_id = ? AND timestamp >= ? AND timestamp <= ?
+            GROUP BY model_id, provider
+        """, (cost_center_id, period_start, period_end))
+        
+        line_items = c.fetchall()
+        
+        subtotal = sum(row[0] for row in line_items) if line_items else 0
+        tax = subtotal * tax_rate
+        total = subtotal + tax
+        
+        invoice_id = f"inv_{cost_center_id}_{period_start}_{period_end}"
+        
+        c.execute("""
+            INSERT OR REPLACE INTO invoices (id, cost_center_id, period_start, period_end, subtotal_usd, tax_usd, total_usd, status, issued_at, metadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?)
+        """, (invoice_id, cost_center_id, period_start, period_end, subtotal, tax, total, datetime.now().isoformat(), json.dumps({'line_items': [
+            {'model_id': row[4], 'provider': row[5], 'cost_usd': row[0], 'input_tokens': row[1], 'output_tokens': row[2], 'requests': row[3]}
+            for row in line_items
+        ]})))
+        
+        conn.commit()
+        conn.close()
+        
+        return {
+            'id': invoice_id, 'cost_center_id': cost_center_id,
+            'period_start': period_start, 'period_end': period_end,
+            'subtotal_usd': round(subtotal, 4), 'tax_usd': round(tax, 4), 'total_usd': round(total, 4),
+            'line_items': [
+                {'model_id': row[4], 'provider': row[5], 'cost_usd': row[0], 'input_tokens': row[1], 'output_tokens': row[2], 'requests': row[3]}
+                for row in line_items
+            ]
+        }
+    
+    def add_allocation_rule(self, id, name, target_center_id, allocation_method, allocation_value, source_center_id=None, description="", filters=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO allocation_rules (id, name, description, source_center_id, target_center_id, allocation_method, allocation_value, filters, active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, description, source_center_id, target_center_id, allocation_method, allocation_value, json.dumps(filters or {}), datetime.now().isoformat(), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def run_allocations(self, period_start, period_end):
+        """Run allocation rules for a period"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("SELECT * FROM allocation_rules WHERE active = 1")
+        rules = c.fetchall()
+        
+        for rule in rules:
+            rule_id, name, desc, source_id, target_id, method, value, filters_json, active, created, updated = rule
+            filters = json.loads(filters_json) if filters_json else {}
+            
+            # Build query for source costs
+            query = """
+                SELECT SUM(cost_usd), cost_center_id
+                FROM usage_records
+                WHERE timestamp >= ? AND timestamp <= ?
+            """
+            params = [period_start, period_end]
+            
+            if source_id:
+                query += " AND cost_center_id = ?"
+                params.append(source_id)
+            else:
+                # All centers except target
+                query += " AND cost_center_id != ?"
+                params.append(target_id)
+            
+            # Apply filters
+            if filters.get('model_id'):
+                query += " AND model_id LIKE ?"
+                params.append(filters['model_id'])
+            if filters.get('provider'):
+                query += " AND provider = ?"
+                params.append(filters['provider'])
+            if filters.get('user_id'):
+                query += " AND user_id = ?"
+                params.append(filters['user_id'])
+            
+            query += " GROUP BY cost_center_id"
+            
+            c.execute(query, params)
+            source_costs = c.fetchall()
+            
+            total_source = sum(row[0] for row in source_costs)
+            
+            if method == 'proportional':
+                for row in source_costs:
+                    source_cost, source_center = row
+                    allocation = (source_cost / total_source * value) if total_source > 0 else 0
+                    self._create_allocation_entry(target_id, source_center, allocation, period_start, period_end, rule_id)
+            elif method == 'percentage':
+                for row in source_costs:
+                    source_cost, source_center = row
+                    allocation = source_cost * (value / 100)
+                    self._create_allocation_entry(target_id, source_center, allocation, period_start, period_end, rule_id)
+            elif method == 'fixed':
+                allocation = value / len(source_costs) if source_costs else 0
+                for row in source_costs:
+                    _, source_center = row
+                    self._create_allocation_entry(target_id, source_center, allocation, period_start, period_end, rule_id)
+        
+        conn.commit()
+        conn.close()
+    
+    def _create_allocation_entry(self, target_center, source_center, amount, period_start, period_end, rule_id):
+        # Record as negative cost in source, positive in target
+        self.record_usage(target_center, 'allocation', 'system', cost_usd=amount, labels={'allocation_from': source_center, 'rule_id': rule_id})
+        self.record_usage(source_center, 'allocation', 'system', cost_usd=-amount, labels={'allocation_to': target_center, 'rule_id': rule_id})
+    
+    def get_cost_report(self, cost_center_id, period_start, period_end, group_by='model'):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        if group_by == 'model':
+            c.execute("""
+                SELECT model_id, provider, SUM(cost_usd) as total_cost, SUM(input_tokens) as input_tokens, 
+                       SUM(output_tokens) as output_tokens, SUM(request_count) as requests
+                FROM usage_records
+                WHERE cost_center_id = ? AND timestamp >= ? AND timestamp <= ?
+                GROUP BY model_id, provider
+                ORDER BY total_cost DESC
+            """, (cost_center_id, period_start, period_end))
+        elif group_by == 'user':
+            c.execute("""
+                SELECT user_id, SUM(cost_usd) as total_cost, SUM(input_tokens) as input_tokens,
+                       SUM(output_tokens) as output_tokens, SUM(request_count) as requests
+                FROM usage_records
+                WHERE cost_center_id = ? AND timestamp >= ? AND timestamp <= ?
+                GROUP BY user_id
+                ORDER BY total_cost DESC
+            """, (cost_center_id, period_start, period_end))
+        elif group_by == 'daily':
+            c.execute("""
+                SELECT date(timestamp) as day, SUM(cost_usd) as total_cost, SUM(input_tokens) as input_tokens,
+                       SUM(output_tokens) as output_tokens, SUM(request_count) as requests
+                FROM usage_records
+                WHERE cost_center_id = ? AND timestamp >= ? AND timestamp <= ?
+                GROUP BY day
+                ORDER BY day
+            """, (cost_center_id, period_start, period_end))
+        else:
+            c.execute("SELECT SUM(cost_usd), SUM(input_tokens), SUM(output_tokens), SUM(request_count) FROM usage_records WHERE cost_center_id = ? AND timestamp >= ? AND timestamp <= ?", (cost_center_id, period_start, period_end))
+            row = c.fetchone()
+            conn.close()
+            return {'total_cost': row[0] or 0, 'input_tokens': row[1] or 0, 'output_tokens': row[2] or 0, 'requests': row[3] or 0}
+        
+        rows = c.fetchall()
+        conn.close()
+        
+        if group_by == 'model':
+            return [
+                {'model_id': r[0], 'provider': r[1], 'cost_usd': r[2], 'input_tokens': r[3], 'output_tokens': r[4], 'requests': r[5]}
+                for r in rows
+            ]
+        elif group_by == 'user':
+            return [
+                {'user_id': r[0], 'cost_usd': r[1], 'input_tokens': r[2], 'output_tokens': r[3], 'requests': r[4]}
+                for r in rows
+            ]
+        elif group_by == 'daily':
+            return [
+                {'day': r[0], 'cost_usd': r[1], 'input_tokens': r[2], 'output_tokens': r[3], 'requests': r[4]}
+                for r in rows
+            ]
+    
+    def get_hierarchy_report(self, period_start, period_end):
+        """Get cost report across cost center hierarchy"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("SELECT id, name, parent_id, type FROM cost_centers ORDER BY type, name")
+        centers = c.fetchall()
+        
+        # Build tree
+        center_map = {c[0]: {'id': c[0], 'name': c[1], 'parent_id': c[2], 'type': c[3], 'children': [], 'cost': 0} for c in centers}
+        roots = []
+        
+        for center in centers:
+            cid, name, parent_id, ctype = center
+            if parent_id and parent_id in center_map:
+                center_map[parent_id]['children'].append(cid)
+            elif not parent_id:
+                roots.append(cid)
+        
+        # Calculate costs bottom-up
+        def calc_cost(cid):
+            c.execute("SELECT SUM(cost_usd) FROM usage_records WHERE cost_center_id = ? AND timestamp >= ? AND timestamp <= ?", (cid, period_start, period_end))
+            direct_cost = c.fetchone()[0] or 0
+            
+            child_cost = sum(calc_cost(child) for child in center_map[cid]['children'])
+            total = direct_cost + child_cost
+            center_map[cid]['cost'] = total
+            center_map[cid]['direct_cost'] = direct_cost
+            return total
+        
+        for root in roots:
+            calc_cost(root)
+        
+        conn.close()
+        return center_map
+
+
+manager = ChargebackManager()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Chargeback/Showback cost attribution')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    cc_parser = subparsers.add_parser('cost-center', help='Manage cost centers')
+    cc_sub = cc_parser.add_subparsers(dest='cc_cmd', required=True)
+    
+    cc_create = cc_sub.add_parser('create', help='Create cost center')
+    cc_create.add_argument('id', help='Cost center ID')
+    cc_create.add_argument('name', help='Name')
+    cc_create.add_argument('type', choices=['team', 'project', 'department', 'organization'])
+    cc_create.add_argument('--display-name', help='Display name')
+    cc_create.add_argument('--parent', help='Parent cost center ID')
+    cc_create.add_argument('--budget', type=float, help='Budget USD')
+    cc_create.add_argument('--period', default='monthly', choices=['monthly', 'quarterly', 'yearly'])
+    cc_create.add_argument('--contact', help='Contact email')
+    
+    cc_list = cc_sub.add_parser('list', help='List cost centers')
+    cc_list.add_argument('--type', help='Filter by type')
+    cc_list.add_argument('--json', action='store_true')
+    
+    cc_member = cc_sub.add_parser('member', help='Manage members')
+    cc_member.add_argument('cost_center_id', help='Cost center ID')
+    cc_member.add_argument('user_id', help='User ID')
+    cc_member.add_argument('--role', default='member', choices=['owner', 'admin', 'member', 'viewer'])
+    
+    usage_parser = subparsers.add_parser('usage', help='Record usage')
+    usage_parser.add_argument('cost_center_id', help='Cost center ID')
+    usage_parser.add_argument('model_id', help='Model ID')
+    usage_parser.add_argument('provider', help='Provider')
+    usage_parser.add_argument('--input-tokens', type=int, default=0)
+    usage_parser.add_argument('--output-tokens', type=int, default=0)
+    usage_parser.add_argument('--cost', type=float, default=0)
+    usage_parser.add_argument('--requests', type=int, default=1)
+    usage_parser.add_argument('--latency', type=float)
+    usage_parser.add_argument('--user-id', help='User ID')
+    usage_parser.add_argument('--labels', help='JSON labels')
+    
+    auto_parser = subparsers.add_parser('auto-price', help='Auto-price usage')
+    auto_parser.add_argument('cost_center_id', help='Cost center ID')
+    auto_parser.add_argument('model_id', help='Model ID')
+    auto_parser.add_argument('provider', help='Provider')
+    auto_parser.add_argument('--input-tokens', type=int, default=0)
+    auto_parser.add_argument('--output-tokens', type=int, default=0)
+    auto_parser.add_argument('--requests', type=int, default=1)
+    auto_parser.add_argument('--latency', type=float)
+    auto_parser.add_argument('--user-id', help='User ID')
+    auto_parser.add_argument('--labels', help='JSON labels')
+    
+    pricing_parser = subparsers.add_parser('pricing', help='Manage pricing rules')
+    pricing_sub = pricing_parser.add_subparsers(dest='pricing_cmd', required=True)
+    pricing_add = pricing_sub.add_parser('add', help='Add pricing rule')
+    pricing_add.add_argument('id', help='Rule ID')
+    pricing_add.add_argument('name', help='Rule name')
+    pricing_add.add_argument('model_pattern', help='Model pattern (exact or regex)')
+    pricing_add.add_argument('--provider', help='Provider')
+    pricing_add.add_argument('--input-price', type=float, default=0)
+    pricing_add.add_argument('--output-price', type=float, default=0)
+    pricing_add.add_argument('--request-price', type=float, default=0)
+    pricing_add.add_argument('--priority', type=int, default=0)
+    
+    pricing_list = pricing_sub.add_parser('list', help='List pricing rules')
+    pricing_list.add_argument('--json', action='store_true')
+    
+    budget_parser = subparsers.add_parser('budget', help='Manage budgets')
+    budget_sub = budget_parser.add_subparsers(dest='budget_cmd', required=True)
+    budget_create = budget_sub.add_parser('create', help='Create budget')
+    budget_create.add_argument('id', help='Budget ID')
+    budget_create.add_argument('cost_center_id', help='Cost center ID')
+    budget_create.add_argument('amount', type=float, help='Budget amount USD')
+    budget_create.add_argument('period', choices=['monthly', 'quarterly', 'yearly'])
+    budget_create.add_argument('start', help='Period start (YYYY-MM-DD)')
+    budget_create.add_argument('end', help='Period end (YYYY-MM-DD)')
+    budget_create.add_argument('--threshold', type=float, default=0.8)
+    budget_create.add_argument('--hard-limit', action='store_true')
+    budget_create.add_argument('--rollover', action='store_true')
+    
+    budget_check = budget_sub.add_parser('check', help='Check budget')
+    budget_check.add_argument('cost_center_id', help='Cost center ID')
+    budget_check.add_argument('--json', action='store_true')
+    
+    report_parser = subparsers.add_parser('report', help='Generate cost report')
+    report_parser.add_argument('cost_center_id', help='Cost center ID')
+    report_parser.add_argument('start', help='Period start (YYYY-MM-DD)')
+    report_parser.add_argument('end', help='Period end (YYYY-MM-DD)')
+    report_parser.add_argument('--group-by', default='model', choices=['model', 'user', 'daily', 'total'])
+    report_parser.add_argument('--json', action='store_true')
+    
+    hierarchy_parser = subparsers.add_parser('hierarchy', help='Hierarchy cost report')
+    hierarchy_parser.add_argument('start', help='Period start (YYYY-MM-DD)')
+    hierarchy_parser.add_argument('end', help='Period end (YYYY-MM-DD)')
+    hierarchy_parser.add_argument('--json', action='store_true')
+    
+    invoice_parser = subparsers.add_parser('invoice', help='Generate invoice')
+    invoice_parser.add_argument('cost_center_id', help='Cost center ID')
+    invoice_parser.add_argument('start', help='Period start (YYYY-MM-DD)')
+    invoice_parser.add_argument('end', help='Period end (YYYY-MM-DD)')
+    invoice_parser.add_argument('--tax', type=float, default=0)
+    invoice_parser.add_argument('--json', action='store_true')
+    
+    allocation_parser = subparsers.add_parser('allocation', help='Manage allocations')
+    allocation_sub = allocation_parser.add_subparsers(dest='alloc_cmd', required=True)
+    alloc_add = allocation_sub.add_parser('add', help='Add allocation rule')
+    alloc_add.add_argument('id', help='Rule ID')
+    alloc_add.add_argument('name', help='Rule name')
+    alloc_add.add_argument('target', help='Target cost center ID')
+    alloc_add.add_argument('method', choices=['proportional', 'percentage', 'fixed'])
+    alloc_add.add_argument('value', type=float, help='Percentage or fixed amount')
+    alloc_add.add_argument('--source', help='Source cost center ID (optional)')
+    alloc_add.add_argument('--description', default='')
+    alloc_add.add_argument('--filters', help='JSON filters')
+    
+    alloc_run = allocation_sub.add_parser('run', help='Run allocations')
+    alloc_run.add_argument('start', help='Period start (YYYY-MM-DD)')
+    alloc_run.add_argument('end', help='Period end (YYYY-MM-DD)')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        manager.init_db()
+        print("Chargeback database initialized")
+        
+    elif args.command == 'cost-center':
+        if args.cc_cmd == 'create':
+            manager.create_cost_center(args.id, args.name, args.type, args.display_name, args.parent, args.budget, args.period, args.contact)
+            print(f"Created cost center: {args.id}")
+        elif args.cc_cmd == 'list':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            if args.type:
+                c.execute("SELECT id, name, display_name, parent_id, type, budget_usd, budget_period FROM cost_centers WHERE type = ?", (args.type,))
+            else:
+                c.execute("SELECT id, name, display_name, parent_id, type, budget_usd, budget_period FROM cost_centers")
+            rows = c.fetchall()
+            conn.close()
+            
+            if args.json:
+                print(json.dumps([{'id': r[0], 'name': r[1], 'display_name': r[2], 'parent_id': r[3], 'type': r[4], 'budget_usd': r[5], 'budget_period': r[6]} for r in rows], indent=2))
+            else:
+                print(f"{'ID':<25} {'Name':<25} {'Type':<15} {'Parent':<25} {'Budget':>10}")
+                print("-" * 100)
+                for r in rows:
+                    print(f"{r[0]:<25} {r[1]:<25} {r[4]:<15} {r[3] or '':<25} ${r[5] or 0:>10,.2f}")
+        elif args.cc_cmd == 'member':
+            manager.add_member(args.cost_center_id, args.user_id, args.role)
+            print(f"Added {args.user_id} to {args.cost_center_id} as {args.role}")
+            
+    elif args.command == 'usage':
+        labels = json.loads(args.labels) if args.labels else {}
+        manager.record_usage(args.cost_center_id, args.model_id, args.provider, args.input_tokens, args.output_tokens, args.cost, args.requests, args.latency, args.user_id, labels)
+        print(f"Recorded usage: {args.cost_usd} for {args.model_id}")
+        
+    elif args.command == 'auto-price':
+        labels = json.loads(args.labels) if args.labels else {}
+        cost = manager.auto_price_usage(args.cost_center_id, args.model_id, args.provider, args.input_tokens, args.output_tokens, args.requests, args.latency, args.user_id, labels)
+        print(f"Auto-priced: ${cost:.6f} for {args.model_id}")
+        
+    elif args.command == 'pricing':
+        if args.pricing_cmd == 'add':
+            manager.add_pricing_rule(args.id, args.name, args.model_pattern, args.provider, args.input_price, args.output_price, args.request_price, args.priority)
+            print(f"Added pricing rule: {args.id}")
+        elif args.pricing_cmd == 'list':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("SELECT id, name, model_pattern, provider, input_price_per_1k, output_price_per_1k, request_price, priority FROM pricing_rules WHERE active = 1")
+            rows = c.fetchall()
+            conn.close()
+            
+            if args.json:
+                print(json.dumps([{'id': r[0], 'name': r[1], 'model_pattern': r[2], 'provider': r[3], 'input_price_per_1k': r[4], 'output_price_per_1k': r[5], 'request_price': r[6], 'priority': r[7]} for r in rows], indent=2))
+            else:
+                print(f"{'ID':<25} {'Name':<25} {'Pattern':<30} {'Provider':<15} {'In/1k':>8} {'Out/1k':>8} {'Req':>8} {'Pri':>4}")
+                print("-" * 130)
+                for r in rows:
+                    print(f"{r[0]:<25} {r[1]:<25} {r[2]:<30} {r[3] or '':<15} ${r[4]:>7.4f} ${r[5]:>7.4f} ${r[6]:>7.4f} {r[7]:>4}")
+                    
+    elif args.command == 'budget':
+        if args.budget_cmd == 'create':
+            manager.create_budget(args.id, args.cost_center_id, args.amount, args.period, args.start, args.end, args.threshold, args.hard_limit, args.rollover)
+            print(f"Created budget: {args.id} for {args.cost_center_id}")
+        elif args.budget_cmd == 'check':
+            result = manager.check_budget(args.cost_center_id)
+            if 'error' in result:
+                print(result['error'])
+            elif args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                b = result['budget']
+                print(f"Budget Check: {args.cost_center_id}")
+                print(f"  Budget: ${b['amount_usd']:,.2f} ({b['period']})")
+                print(f"  Spent: ${result['spent_usd']:,.4f}")
+                print(f"  Remaining: ${result['remaining_usd']:,.4f}")
+                print(f"  Utilization: {result['utilization_pct']:.1f}%")
+                print(f"  Requests: {result['requests']}")
+                print(f"  Tokens: {result['input_tokens'] + result['output_tokens']:,}")
+                print(f"  Status: {result['status'].upper()}")
+                if result['alert_triggered']:
+                    print(f"  ⚠️  ALERT: Threshold {b['alert_threshold']*100:.0f}% exceeded")
+                if result['hard_limit_exceeded']:
+                    print(f"  🚫 HARD LIMIT EXCEEDED")
+                    
+    elif args.command == 'report':
+        report = manager.get_cost_report(args.cost_center_id, args.start, args.end, args.group_by)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"Cost Report: {args.cost_center_id} ({args.start} to {args.end})")
+            print(f"Grouped by: {args.group_by}")
+            print()
+            
+            if args.group_by == 'model':
+                print(f"{'Model':<35} {'Provider':<15} {'Cost':>12} {'In Tokens':>12} {'Out Tokens':>12} {'Requests':>10}")
+                print("-" * 100)
+                for r in report:
+                    print(f"{r['model_id']:<35} {r['provider']:<15} ${r['cost_usd']:>11.4f} {r['input_tokens']:>12,} {r['output_tokens']:>12,} {r['requests']:>10,}")
+            elif args.group_by == 'user':
+                print(f"{'User':<30} {'Cost':>12} {'In Tokens':>12} {'Out Tokens':>12} {'Requests':>10}")
+                print("-" * 80)
+                for r in report:
+                    print(f"{r['user_id']:<30} ${r['cost_usd']:>11.4f} {r['input_tokens']:>12,} {r['output_tokens']:>12,} {r['requests']:>10,}")
+            elif args.group_by == 'daily':
+                print(f"{'Day':<12} {'Cost':>12} {'In Tokens':>12} {'Out Tokens':>12} {'Requests':>10}")
+                print("-" * 60)
+                for r in report:
+                    print(f"{r['day']:<12} ${r['cost_usd']:>11.4f} {r['input_tokens']:>12,} {r['output_tokens']:>12,} {r['requests']:>10,}")
+            else:
+                print(f"Total Cost: ${report['total_cost']:.4f}")
+                print(f"Input Tokens: {report['input_tokens']:,}")
+                print(f"Output Tokens: {report['output_tokens']:,}")
+                print(f"Requests: {report['requests']:,}")
+                
+    elif args.command == 'hierarchy':
+        report = manager.get_hierarchy_report(args.start, args.end)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"Hierarchy Cost Report ({args.start} to {args.end})")
+            
+            def print_tree(cid, indent=0):
+                c = report[cid]
+                prefix = "  " * indent
+                print(f"{prefix}{'├─' if indent > 0 else ''} {c['name']} ({c['type']}): ${c['cost']:,.4f} (direct: ${c['direct_cost']:,.4f})")
+                for child_id in c['children']:
+                    print_tree(child_id, indent + 1)
+            
+            for root_id in [k for k, v in report.items() if not v['parent_id']]:
+                print_tree(root_id)
+                
+    elif args.command == 'invoice':
+        invoice = manager.generate_invoice(args.cost_center_id, args.start, args.end, args.tax)
+        if args.json:
+            print(json.dumps(invoice, indent=2))
+        else:
+            print(f"Invoice: {invoice['id']}")
+            print(f"  Cost Center: {args.cost_center_id}")
+            print(f"  Period: {args.start} to {args.end}")
+            print(f"  Subtotal: ${invoice['subtotal_usd']:,.4f}")
+            print(f"  Tax: ${invoice['tax_usd']:,.4f}")
+            print(f"  Total: ${invoice['total_usd']:,.4f}")
+            print(f"  Line Items: {len(invoice['line_items'])}")
+            
+    elif args.command == 'allocation':
+        if args.alloc_cmd == 'add':
+            manager.add_allocation_rule(args.id, args.name, args.target, args.method, args.value, args.source, args.description, json.loads(args.filters) if args.filters else None)
+            print(f"Added allocation rule: {args.id}")
+        elif args.alloc_cmd == 'run':
+            manager.run_allocations(args.start, args.end)
+            print(f"Ran allocations for {args.start} to {args.end}")
+
+
+if __name__ == '__main__':
+    main()

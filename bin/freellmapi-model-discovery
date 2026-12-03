@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+# freellmapi-model-discovery - Auto-discover and register models from providers
+import json
+import os
+import sqlite3
+import sys
+import urllib.request
+import time
+
+DB = "/tmp/freeapi.db"
+GATEWAY_URL = "http://localhost:3001"
+API_KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+# Known free tier providers from request logs
+FREE_PROVIDERS = {
+    'gemini', 'nemotron', 'qwen', 'llama', 'glm', 'gpt-oss', 'mistral',
+    'electronhub', 'cloudflare', 'groq', 'ovh', 'blaze', 'router9',
+    'pollinations', 'huggingface', 'together', 'replicate', 'deepinfra'
+}
+
+def fetch_gateway_models():
+    """Fetch models from gateway"""
+    try:
+        req = urllib.request.Request(
+            f"{GATEWAY_URL}/v1/models",
+            headers={"Authorization": f"Bearer {API_KEY}"}
+        )
+        resp = urllib.request.urlopen(req, timeout=30)
+        return json.loads(resp.read())
+    except Exception as e:
+        print(f"Error fetching models: {e}", file=sys.stderr)
+        return None
+
+def get_provider_stats():
+    """Get provider stats from request logs"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("""
+        SELECT platform, requested_model, status, COUNT(*) as cnt
+        FROM requests 
+        WHERE created_at > datetime('now', '-7 days')
+        AND platform IS NOT NULL
+        GROUP BY platform, requested_model, status
+    """)
+    rows = c.fetchall()
+    conn.close()
+    
+    provider_models = {}
+    for platform, model, status, cnt in rows:
+        if platform not in provider_models:
+            provider_models[platform] = {}
+        if model not in provider_models[platform]:
+            provider_models[platform][model] = {'success': 0, 'failed': 0, 'total': 0}
+        provider_models[platform][model]['total'] += cnt
+        if status == 'success':
+            provider_models[platform][model]['success'] += cnt
+        else:
+            provider_models[platform][model]['failed'] += cnt
+    
+    return provider_models
+
+def analyze_model_coverage():
+    """Analyze model coverage by provider and capability"""
+    data = fetch_gateway_models()
+    if not data:
+        return
+    
+    models = data.get('data', [])
+    provider_stats = get_provider_stats()
+    
+    # Group by provider from request logs
+    by_provider = {}
+    for m in models:
+        if not m.get('available'):
+            continue
+        model_id = m.get('id')
+        
+        # Find which providers have served this model successfully
+        providers_for_model = []
+        for provider, models_dict in provider_stats.items():
+            if model_id in models_dict and models_dict[model_id]['success'] > 0:
+                providers_for_model.append(provider)
+        
+        if not providers_for_model:
+            providers_for_model = ['unknown']
+        
+        for provider in providers_for_model:
+            if provider not in by_provider:
+                by_provider[provider] = {'total': 0, 'available': 0, 'tools': 0, 'models': []}
+            by_provider[provider]['total'] += 1
+            by_provider[provider]['available'] += 1
+            has_tools = 'tools' in (m.get('supported_parameters') or [])
+            if has_tools:
+                by_provider[provider]['tools'] += 1
+            by_provider[provider]['models'].append({
+                'id': model_id,
+                'tools': has_tools,
+            })
+    
+    print("\n=== Model Coverage by Provider (from request logs) ===")
+    print(f"{'Provider':<20} {'Models':>6} {'Tools':>6} {'Free':>5}")
+    print("-" * 45)
+    for provider, stats in sorted(by_provider.items(), key=lambda x: -x[1]['available']):
+        is_free = provider.lower() in FREE_PROVIDERS
+        print(f"{provider:<20} {stats['available']:>6} {stats['tools']:>6} {'Yes' if is_free else 'No':>5}")
+    
+    # Show unavailable models
+    print("\n=== Unavailable Models ===")
+    unavailable = [m for m in models if not m.get('available')]
+    for m in unavailable[:20]:
+        reason = m.get('unavailable_reason', 'unknown')
+        print(f"  {m.get('id')}: {reason}")
+    if len(unavailable) > 20:
+        print(f"  ... and {len(unavailable) - 20} more")
+
+def recommend_fallbacks():
+    """Recommend fallback models for each capability"""
+    data = fetch_gateway_models()
+    if not data:
+        return
+    
+    models = data.get('data', [])
+    available = [m for m in models if m.get('available')]
+    provider_stats = get_provider_stats()
+    
+    # Filter to models that have been successfully served
+    served_models = []
+    for m in available:
+        model_id = m.get('id')
+        for provider, models_dict in provider_stats.items():
+            if model_id in models_dict and models_dict[model_id]['success'] > 0:
+                m['_provider'] = provider
+                m['_success_rate'] = models_dict[model_id]['success'] / models_dict[model_id]['total'] * 100
+                m['_avg_latency'] = models_dict[model_id].get('avg_latency', 0)
+                served_models.append(m)
+                break
+    
+    if not served_models:
+        print("No served models found in request logs")
+        return
+    
+    # Categorize
+    tools_models = [m for m in served_models if 'tools' in (m.get('supported_parameters') or [])]
+    
+    # Free tier models
+    free_models = [m for m in served_models if m.get('_provider', '').lower() in FREE_PROVIDERS]
+    
+    # Fast models (low latency)
+    fast_models = sorted([m for m in served_models if m.get('_avg_latency', 0) > 0], 
+                        key=lambda x: x.get('_avg_latency', 999999))
+    
+    print("\n=== Recommended Fallbacks (based on actual usage) ===")
+    print(f"\nTools-capable ({len(tools_models)}):")
+    for m in sorted(tools_models, key=lambda x: -x.get('_success_rate', 0))[:15]:
+        print(f"  {m.get('id')} (provider: {m.get('_provider')}, success: {m.get('_success_rate', 0):.0f}%)")
+    
+    print(f"\nFree tier ({len(free_models)}):")
+    for m in sorted(free_models, key=lambda x: -x.get('_success_rate', 0))[:15]:
+        print(f"  {m.get('id')} (provider: {m.get('_provider')}, success: {m.get('_success_rate', 0):.0f}%)")
+    
+    print(f"\nFastest (lowest latency):")
+    for m in fast_models[:10]:
+        print(f"  {m.get('id')} (provider: {m.get('_provider')}, latency: {m.get('_avg_latency', 0):.0f}ms, success: {m.get('_success_rate', 0):.0f}%)")
+
+def sync_to_routing():
+    """Generate routing-prefs.json from current model availability and usage"""
+    data = fetch_gateway_models()
+    if not data:
+        return
+    
+    models = data.get('data', [])
+    available = [m for m in models if m.get('available')]
+    provider_stats = get_provider_stats()
+    
+    # Build routing preferences based on actual availability and performance
+    routing = {
+        "fast": [],
+        "reasoning": [],
+        "coding": [],
+        "vision": [],
+        "free": []
+    }
+    
+    # Known model categories
+    REASONING_MODELS = ['nemotron', 'qwen3', 'llama-3.3-70b', 'glm-5', 'gpt-4', 'claude-sonnet', 'o1', 'o3']
+    CODING_MODELS = ['qwen', 'nemotron', 'gpt-4', 'claude-sonnet', 'llama-3.3-70b', 'deepseek-coder']
+    FAST_MODELS = ['flash', 'haiku', 'mini', 'oss-20b', 'glm-5.3', 'mistral-small']
+    
+    for m in available:
+        model_id = m.get('id', '').lower()
+        has_tools = 'tools' in (m.get('supported_parameters') or [])
+        
+        # Find successful provider
+        provider = None
+        success_rate = 0
+        for p, models_dict in provider_stats.items():
+            if m.get('id') in models_dict and models_dict[m.get('id')]['success'] > 0:
+                provider = p
+                success_rate = models_dict[m.get('id')]['success'] / models_dict[m.get('id')]['total'] * 100
+                break
+        
+        is_free = provider and provider.lower() in FREE_PROVIDERS
+        
+        # Categorize by known patterns
+        if any(kw in model_id for kw in REASONING_MODELS) and has_tools:
+            routing['reasoning'].append(m.get('id'))
+            routing['coding'].append(m.get('id'))
+        elif any(kw in model_id for kw in CODING_MODELS) and has_tools:
+            routing['coding'].append(m.get('id'))
+        elif any(kw in model_id for kw in FAST_MODELS):
+            routing['fast'].append(m.get('id'))
+        elif has_tools:
+            routing['fast'].append(m.get('id'))
+        else:
+            routing['fast'].append(m.get('id'))
+        
+        if is_free:
+            routing['free'].append(m.get('id'))
+    
+    # Deduplicate while preserving order
+    for k in routing:
+        seen = set()
+        routing[k] = [x for x in routing[k] if not (x in seen or seen.add(x))]
+    
+    output_path = os.path.expanduser('~/freellmapi/routing-prefs.auto.json')
+    with open(output_path, 'w') as f:
+        json.dump(routing, f, indent=2)
+    
+    print(f"\n=== Auto-generated Routing Preferences ===")
+    print(f"Saved to: {output_path}")
+    for k, v in routing.items():
+        print(f"  {k}: {len(v)} models")
+        for model in v[:5]:
+            print(f"    {model}")
+        if len(v) > 5:
+            print(f"    ... and {len(v) - 5} more")
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='freellmapi model discovery and analysis')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    subparsers.add_parser('analyze', help='Analyze model coverage')
+    subparsers.add_parser('recommend', help='Recommend fallback models')
+    subparsers.add_parser('sync-routing', help='Generate routing prefs from available models')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'analyze':
+        analyze_model_coverage()
+    elif args.command == 'recommend':
+        recommend_fallbacks()
+    elif args.command == 'sync-routing':
+        sync_to_routing()
+
+if __name__ == '__main__':
+    main()

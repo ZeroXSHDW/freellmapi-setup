@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# freellmapi-load-test - Load testing framework
+import json
+import os
+import sys
+import time
+import urllib.request
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from statistics import mean, stdev
+
+GATEWAY = "http://localhost:3001"
+KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+def make_request(model, prompt, request_id):
+    """Make a single request"""
+    url = f"{GATEWAY}/v1/chat/completions"
+    data = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 50,
+        "temperature": 0.7
+    }
+    
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode(),
+        headers={
+            'Authorization': f'Bearer {KEY}',
+            'Content-Type': 'application/json'
+        }
+    )
+    
+    start = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            elapsed = (time.time() - start) * 1000
+            result = json.loads(resp.read().decode())
+            return {
+                'id': request_id,
+                'success': True,
+                'latency_ms': elapsed,
+                'status_code': 200,
+                'tokens': result.get('usage', {}).get('total_tokens', 0)
+            }
+    except urllib.error.HTTPError as e:
+        elapsed = (time.time() - start) * 1000
+        return {
+            'id': request_id,
+            'success': False,
+            'latency_ms': elapsed,
+            'status_code': e.code,
+            'error': e.read().decode()[:200]
+        }
+    except Exception as e:
+        return {
+            'id': request_id,
+            'success': False,
+            'latency_ms': 0,
+            'status_code': 0,
+            'error': str(e)[:200]
+        }
+
+def run_load_test(model, prompt, concurrent, total_requests, ramp_up_seconds=0):
+    """Run load test with specified concurrency"""
+    print(f"Starting load test: {total_requests} requests, {concurrent} concurrent")
+    print(f"Model: {model}")
+    print(f"Ramp-up: {ramp_up_seconds}s")
+    print()
+    
+    results = []
+    start_time = time.time()
+    
+    with ThreadPoolExecutor(max_workers=concurrent) as executor:
+        futures = []
+        
+        for i in range(total_requests):
+            # Stagger starts for ramp-up
+            if ramp_up_seconds > 0 and i > 0:
+                delay = (i / total_requests) * ramp_up_seconds
+                time.sleep(delay / total_requests * concurrent)
+            
+            future = executor.submit(make_request, model, prompt, i)
+            futures.append(future)
+        
+        # Collect results as they complete
+        for future in as_completed(futures):
+            result = future.result()
+            results.append(result)
+            
+            # Progress indicator
+            completed = len(results)
+            if completed % 10 == 0 or completed == total_requests:
+                elapsed = time.time() - start_time
+                rate = completed / elapsed if elapsed > 0 else 0
+                status = "✅" if result['success'] else "❌"
+                print(f"  {status} Request {completed}/{total_requests} - {result['latency_ms']:.0f}ms - Rate: {rate:.1f} req/s")
+    
+    total_time = time.time() - start_time
+    return results, total_time
+
+def analyze_results(results, total_time):
+    """Analyze load test results"""
+    if not results:
+        return {}
+    
+    successful = [r for r in results if r['success']]
+    failed = [r for r in results if not r['success']]
+    
+    latencies = [r['latency_ms'] for r in successful]
+    tokens = [r.get('tokens', 0) for r in successful]
+    
+    # Error breakdown
+    errors = {}
+    for r in failed:
+        err = r.get('error', 'unknown')[:50]
+        errors[err] = errors.get(err, 0) + 1
+    
+    # Percentiles
+    sorted_lat = sorted(latencies)
+    def percentile(p):
+        if not sorted_lat:
+            return 0
+        idx = int(len(sorted_lat) * p)
+        return sorted_lat[min(idx, len(sorted_lat) - 1)]
+    
+    return {
+        'total_requests': len(results),
+        'successful': len(successful),
+        'failed': len(failed),
+        'success_rate': len(successful) * 100.0 / len(results),
+        'total_time_seconds': total_time,
+        'requests_per_second': len(results) / total_time if total_time > 0 else 0,
+        'avg_latency_ms': mean(latencies) if latencies else 0,
+        'stdev_latency_ms': stdev(latencies) if len(latencies) > 1 else 0,
+        'p50_latency_ms': percentile(0.50),
+        'p90_latency_ms': percentile(0.90),
+        'p95_latency_ms': percentile(0.95),
+        'p99_latency_ms': percentile(0.99),
+        'min_latency_ms': min(latencies) if latencies else 0,
+        'max_latency_ms': max(latencies) if latencies else 0,
+        'total_tokens': sum(tokens),
+        'avg_tokens': mean(tokens) if tokens else 0,
+        'errors': errors
+    }
+
+def print_report(analysis):
+    """Print formatted load test report"""
+    print("\n" + "=" * 60)
+    print("LOAD TEST REPORT")
+    print("=" * 60)
+    print(f"Total Requests:     {analysis['total_requests']}")
+    print(f"Successful:         {analysis['successful']} ({analysis['success_rate']:.1f}%)")
+    print(f"Failed:             {analysis['failed']}")
+    print(f"Total Time:         {analysis['total_time_seconds']:.2f}s")
+    print(f"Throughput:         {analysis['requests_per_second']:.2f} req/s")
+    print()
+    print("Latency (ms):")
+    print(f"  Min:              {analysis['min_latency_ms']:.0f}")
+    print(f"  Avg:              {analysis['avg_latency_ms']:.0f}")
+    print(f"  Stdev:            {analysis['stdev_latency_ms']:.0f}")
+    print(f"  P50:              {analysis['p50_latency_ms']:.0f}")
+    print(f"  P90:              {analysis['p90_latency_ms']:.0f}")
+    print(f"  P95:              {analysis['p95_latency_ms']:.0f}")
+    print(f"  P99:              {analysis['p99_latency_ms']:.0f}")
+    print(f"  Max:              {analysis['max_latency_ms']:.0f}")
+    print()
+    print(f"Tokens:")
+    print(f"  Total:            {analysis['total_tokens']:,}")
+    print(f"  Avg/Request:      {analysis['avg_tokens']:.0f}")
+    print()
+    if analysis['errors']:
+        print("Errors:")
+        for err, count in sorted(analysis['errors'].items(), key=lambda x: -x[1]):
+            print(f"  {err}: {count}")
+
+def run_step_load_test(model, prompt, steps=None):
+    """Run step load test (increasing concurrency)"""
+    if steps is None:
+        steps = [1, 2, 5, 10, 20]
+    
+    print("=== STEP LOAD TEST ===")
+    print(f"Model: {model}")
+    print(f"Steps: {steps}")
+    print()
+    
+    all_results = {}
+    
+    for concurrent in steps:
+        print(f"\n--- Step: {concurrent} concurrent ---")
+        results, total_time = run_load_test(model, prompt, concurrent, concurrent * 5)
+        analysis = analyze_results(results, total_time)
+        all_results[concurrent] = analysis
+        print_report(analysis)
+        
+        # Stop if success rate drops too low
+        if analysis['success_rate'] < 50:
+            print(f"\n⚠️  Success rate dropped below 50%, stopping test")
+            break
+        
+        time.sleep(2)  # Cool down between steps
+    
+    # Summary
+    print("\n" + "=" * 60)
+    print("STEP TEST SUMMARY")
+    print("=" * 60)
+    print(f"{'Concurrent':>10} {'Req/s':>10} {'Success%':>10} {'P95(ms)':>10} {'Errors':>8}")
+    print("-" * 50)
+    for concurrent, a in all_results.items():
+        print(f"{concurrent:>10} {a['requests_per_second']:>10.1f} {a['success_rate']:>9.1f}% {a['p95_latency_ms']:>10.0f} {a['failed']:>8}")
+    
+    return all_results
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Load testing framework')
+    parser.add_argument('model', help='Model to test')
+    parser.add_argument('-p', '--prompt', default='Say hello', help='Test prompt')
+    parser.add_argument('-c', '--concurrent', type=int, default=5, help='Concurrent requests')
+    parser.add_argument('-n', '--total', type=int, default=20, help='Total requests')
+    parser.add_argument('--ramp-up', type=int, default=0, help='Ramp-up seconds')
+    parser.add_argument('--step', action='store_true', help='Run step load test')
+    parser.add_argument('--steps', nargs='+', type=int, default=[1,2,5,10,20], help='Step concurrency levels')
+    parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    args = parser.parse_args()
+    
+    if args.step:
+        results = run_step_load_test(args.model, args.prompt, args.steps)
+        if args.json:
+            print(json.dumps(results, indent=2))
+    else:
+        results, total_time = run_load_test(args.model, args.prompt, args.concurrent, args.total, args.ramp_up)
+        analysis = analyze_results(results, total_time)
+        
+        if args.json:
+            print(json.dumps(analysis, indent=2))
+        else:
+            print_report(analysis)
+
+if __name__ == '__main__':
+    main()

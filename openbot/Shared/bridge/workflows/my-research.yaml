@@ -1,0 +1,34 @@
+name: research-implement-review
+description: Research -> Implement -> Review cycle
+steps:
+  - id: research
+    system: openbot
+    agent: researcher
+    prompt: "Research {{topic}} thoroughly. Provide findings, sources, and recommendations."
+    output: research_findings
+    
+  - id: plan
+    system: openbot
+    agent: planner
+    prompt: "Create implementation plan based on research: {{research_findings}}"
+    output: implementation_plan
+    
+  - id: implement
+    system: opencode
+    agent: coding
+    prompt: "Implement the plan: {{implementation_plan}}. Write clean, tested code."
+    output: implementation
+    
+  - id: review
+    system: openbot
+    agent: reviewer
+    prompt: "Review the implementation: {{implementation}}. Check for correctness, security, performance, maintainability."
+    output: review_results
+    
+  - id: refine
+    system: opencode
+    agent: coding
+    prompt: "Refine implementation based on review: {{review_results}}. Fix all issues."
+    output: refined_implementation
+
+outputs: [refined_implementation, review_results]

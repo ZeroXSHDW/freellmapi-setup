@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+# freellmapi-model-registry - Model versioning, metadata, and lineage
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Any, Optional
+
+DB = Path.home() / '.freellmapi' / 'model_registry.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class ModelRegistry:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS models (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                display_name TEXT,
+                description TEXT,
+                provider TEXT NOT NULL,
+                provider_model_id TEXT,
+                version TEXT NOT NULL,
+                status TEXT DEFAULT 'draft',  -- draft, staging, production, deprecated, archived
+                framework TEXT,
+                framework_version TEXT,
+                model_type TEXT,  -- llm, embedding, vision, multimodal
+                capabilities TEXT,  -- JSON array
+                parameters INTEGER,
+                context_window INTEGER,
+                max_output_tokens INTEGER,
+                supports_tools INTEGER DEFAULT 0,
+                supports_vision INTEGER DEFAULT 0,
+                supports_reasoning INTEGER DEFAULT 0,
+                license TEXT,
+                license_url TEXT,
+                model_card_url TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT,
+                tags TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                parent_version TEXT,
+                changelog TEXT,
+                artifacts TEXT,  -- JSON: weights, config, tokenizer paths
+                metrics TEXT,  -- JSON: benchmark results
+                deployed_at TEXT,
+                deployed_by TEXT,
+                deployment_env TEXT,  -- staging, production
+                FOREIGN KEY (model_id) REFERENCES models(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_lineage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                upstream_model_id TEXT,
+                relationship TEXT,  -- fine_tuned, distilled, merged, quantized, adapter
+                details TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (model_id) REFERENCES models(id),
+                FOREIGN KEY (upstream_model_id) REFERENCES models(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                artifact_type TEXT NOT NULL,  -- weights, config, tokenizer, adapter, quantized
+                path TEXT NOT NULL,
+                size_bytes INTEGER,
+                checksum TEXT,
+                metadata TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (model_id) REFERENCES models(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_evaluations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                benchmark TEXT NOT NULL,
+                task_type TEXT,
+                metrics TEXT NOT NULL,  -- JSON
+                dataset TEXT,
+                evaluator TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (model_id) REFERENCES models(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_deployments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                environment TEXT NOT NULL,  -- staging, production, canary
+                endpoint_url TEXT,
+                config TEXT,  -- JSON deployment config
+                replicas INTEGER DEFAULT 1,
+                status TEXT DEFAULT 'pending',  -- pending, running, stopped, failed
+                deployed_at TEXT NOT NULL,
+                deployed_by TEXT,
+                FOREIGN KEY (model_id) REFERENCES models(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_models_provider ON models(provider)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_models_status ON models(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_versions_model ON model_versions(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_lineage_model ON model_lineage(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_evaluations_model ON model_evaluations(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_deployments_model ON model_deployments(model_id)")
+        conn.commit()
+        conn.close()
+    
+    def register_model(self, id, name, provider, version, **kwargs):
+        """Register a new model"""
+        now = datetime.now().isoformat()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO models 
+            (id, name, display_name, description, provider, provider_model_id, version, status,
+             framework, framework_version, model_type, capabilities, parameters, context_window,
+             max_output_tokens, supports_tools, supports_vision, supports_reasoning,
+             license, license_url, model_card_url, created_at, updated_at, created_by, tags)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            id, name, kwargs.get('display_name', name), kwargs.get('description', ''),
+            provider, kwargs.get('provider_model_id', ''), version, kwargs.get('status', 'draft'),
+            kwargs.get('framework', ''), kwargs.get('framework_version', ''),
+            kwargs.get('model_type', 'llm'), json.dumps(kwargs.get('capabilities', [])),
+            kwargs.get('parameters', 0), kwargs.get('context_window', 0),
+            kwargs.get('max_output_tokens', 0), 1 if kwargs.get('supports_tools', False) else 0,
+            1 if kwargs.get('supports_vision', False) else 0, 1 if kwargs.get('supports_reasoning', False) else 0,
+            kwargs.get('license', ''), kwargs.get('license_url', ''), kwargs.get('model_card_url', ''),
+            now, now, kwargs.get('created_by', 'cli'), json.dumps(kwargs.get('tags', []))
+        ))
+        conn.commit()
+        conn.close()
+        
+        # Also create initial version
+        self.add_version(id, version, kwargs.get('changelog', 'Initial version'))
+    
+    def add_version(self, model_id, version, changelog="", parent_version=None, artifacts=None, metrics=None, deployed_at=None, deployed_by=None, deployment_env=None):
+        """Add a new version for a model"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_versions (model_id, version, parent_version, changelog, artifacts, metrics, deployed_at, deployed_by, deployment_env)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (model_id, version, parent_version, changelog, json.dumps(artifacts or {}), json.dumps(metrics or {}),
+              deployed_at or datetime.now().isoformat(), deployed_by, deployment_env))
+        conn.commit()
+        conn.close()
+        
+        # Update model's current version
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE models SET version = ?, updated_at = ? WHERE id = ?", (version, datetime.now().isoformat(), model_id))
+        conn.commit()
+        conn.close()
+    
+    def add_lineage(self, model_id, upstream_model_id, relationship, details=""):
+        """Record model lineage"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_lineage (model_id, upstream_model_id, relationship, details, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (model_id, upstream_model_id, relationship, details, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def add_artifact(self, model_id, version, artifact_type, path, size_bytes=None, checksum=None, metadata=None):
+        """Register a model artifact"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_artifacts (model_id, version, artifact_type, path, size_bytes, checksum, metadata, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (model_id, version, artifact_type, path, size_bytes, checksum, json.dumps(metadata or {}), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def add_evaluation(self, model_id, version, benchmark, task_type, metrics, dataset="", evaluator="auto"):
+        """Record benchmark evaluation"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_evaluations (model_id, version, benchmark, task_type, metrics, dataset, evaluator, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (model_id, version, benchmark, task_type, json.dumps(metrics), dataset, evaluator, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def deploy_model(self, model_id, version, environment, endpoint_url="", config=None, replicas=1, deployed_by="cli"):
+        """Record a model deployment"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_deployments (model_id, version, environment, endpoint_url, config, replicas, status, deployed_at, deployed_by)
+            VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)
+        """, (model_id, version, environment, endpoint_url, json.dumps(config or {}), replicas, datetime.now().isoformat(), deployed_by))
+        conn.commit()
+        deployment_id = c.lastrowid
+        conn.close()
+        return deployment_id
+    
+    def get_model(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM models WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        
+        if not row:
+            return None
+        
+        return {
+            'id': row[0], 'name': row[1], 'display_name': row[2], 'description': row[3],
+            'provider': row[4], 'provider_model_id': row[5], 'version': row[6], 'status': row[7],
+            'framework': row[8], 'framework_version': row[9], 'model_type': row[10],
+            'capabilities': json.loads(row[11]) if row[11] else [],
+            'parameters': row[12], 'context_window': row[13], 'max_output_tokens': row[14],
+            'supports_tools': bool(row[15]), 'supports_vision': bool(row[16]), 'supports_reasoning': bool(row[17]),
+            'license': row[18], 'license_url': row[19], 'model_card_url': row[20],
+            'created_at': row[21], 'updated_at': row[22], 'created_by': row[23],
+            'tags': json.loads(row[24]) if row[24] else []
+        }
+    
+    def list_models(self, provider=None, status=None, model_type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        query = "SELECT * FROM models WHERE 1=1"
+        params = []
+        if provider:
+            query += " AND provider = ?"
+            params.append(provider)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if model_type:
+            query += " AND model_type = ?"
+            params.append(model_type)
+        query += " ORDER BY updated_at DESC"
+        
+        c.execute(query, params)
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'id': row[0], 'name': row[1], 'display_name': row[2], 'provider': row[4],
+                'version': row[6], 'status': row[7], 'model_type': row[10],
+                'parameters': row[12], 'supports_tools': bool(row[15]),
+                'supports_vision': bool(row[16]), 'supports_reasoning': bool(row[17]),
+                'updated_at': row[22]
+            }
+            for row in rows
+        ]
+    
+    def get_versions(self, model_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM model_versions WHERE model_id = ? ORDER BY deployed_at DESC", (model_id,))
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'id': row[0], 'version': row[2], 'parent_version': row[3],
+                'changelog': row[4], 'artifacts': json.loads(row[5]) if row[5] else {},
+                'metrics': json.loads(row[6]) if row[6] else {},
+                'deployed_at': row[7], 'deployed_by': row[8], 'deployment_env': row[9]
+            }
+            for row in rows
+        ]
+    
+    def get_lineage(self, model_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        # Downstream (this model -> others)
+        c.execute("""
+            SELECT ml.*, m.name as upstream_name FROM model_lineage ml
+            JOIN models m ON ml.upstream_model_id = m.id
+            WHERE ml.model_id = ?
+        """, (model_id,))
+        downstream = c.fetchall()
+        
+        # Upstream (others -> this model)
+        c.execute("""
+            SELECT ml.*, m.name as downstream_name FROM model_lineage ml
+            JOIN models m ON ml.model_id = m.id
+            WHERE ml.upstream_model_id = ?
+        """, (model_id,))
+        upstream = c.fetchall()
+        
+        conn.close()
+        
+        return {
+            'upstream': [
+                {'model_id': r[2], 'relationship': r[3], 'details': r[4], 'created_at': r[5], 'name': r[6]}
+                for r in upstream
+            ],
+            'downstream': [
+                {'model_id': r[1], 'relationship': r[3], 'details': r[4], 'created_at': r[5], 'name': r[6]}
+                for r in downstream
+            ]
+        }
+    
+    def get_evaluations(self, model_id, version=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        if version:
+            c.execute("SELECT * FROM model_evaluations WHERE model_id = ? AND version = ? ORDER BY created_at DESC", (model_id, version))
+        else:
+            c.execute("SELECT * FROM model_evaluations WHERE model_id = ? ORDER BY created_at DESC", (model_id,))
+        
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'id': row[0], 'version': row[2], 'benchmark': row[3],
+                'task_type': row[4], 'metrics': json.loads(row[5]) if row[5] else {},
+                'dataset': row[6], 'evaluator': row[7], 'created_at': row[8]
+            }
+            for row in rows
+        ]
+    
+    def get_deployments(self, model_id, environment=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        if environment:
+            c.execute("SELECT * FROM model_deployments WHERE model_id = ? AND environment = ? ORDER BY deployed_at DESC", (model_id, environment))
+        else:
+            c.execute("SELECT * FROM model_deployments WHERE model_id = ? ORDER BY deployed_at DESC", (model_id,))
+        
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'id': row[0], 'version': row[2], 'environment': row[3],
+                'endpoint_url': row[4], 'config': json.loads(row[5]) if row[5] else {},
+                'replicas': row[6], 'status': row[7], 'deployed_at': row[8], 'deployed_by': row[9]
+            }
+            for row in rows
+        ]
+    
+    def get_model_card(self, model_id):
+        """Generate a model card"""
+        model = self.get_model(model_id)
+        if not model:
+            return None
+        
+        versions = self.get_versions(model_id)
+        lineage = self.get_lineage(model_id)
+        evaluations = self.get_evaluations(model_id)
+        deployments = self.get_deployments(model_id)
+        
+        return {
+            'model': model,
+            'versions': versions,
+            'lineage': lineage,
+            'evaluations': evaluations,
+            'deployments': deployments
+        }
+    
+    def update_status(self, model_id, status):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE models SET status = ?, updated_at = ? WHERE id = ?", (status, datetime.now().isoformat(), model_id))
+        conn.commit()
+        conn.close()
+    
+    def search_models(self, query):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            SELECT * FROM models 
+            WHERE name LIKE ? OR display_name LIKE ? OR description LIKE ? OR tags LIKE ?
+            ORDER BY updated_at DESC
+        """, (f"%{query}%", f"%{query}%", f"%{query}%", f"%{query}%"))
+        rows = c.fetchall()
+        conn.close()
+        
+        return [self._row_to_model(r) for r in rows]
+    
+    def _row_to_model(self, row):
+        return {
+            'id': row[0], 'name': row[1], 'display_name': row[2], 'description': row[3],
+            'provider': row[4], 'provider_model_id': row[5], 'version': row[6], 'status': row[7],
+            'framework': row[8], 'framework_version': row[9], 'model_type': row[10],
+            'capabilities': json.loads(row[11]) if row[11] else [],
+            'parameters': row[12], 'context_window': row[13], 'max_output_tokens': row[14],
+            'supports_tools': bool(row[15]), 'supports_vision': bool(row[16]), 'supports_reasoning': bool(row[17]),
+            'license': row[18], 'license_url': row[19], 'model_card_url': row[20],
+            'created_at': row[21], 'updated_at': row[22], 'created_by': row[23],
+            'tags': json.loads(row[24]) if row[24] else []
+        }
+
+
+registry = ModelRegistry()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Model registry')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    register_parser = subparsers.add_parser('register', help='Register model')
+    register_parser.add_argument('id', help='Model ID')
+    register_parser.add_argument('name', help='Model name')
+    register_parser.add_argument('provider', help='Provider')
+    register_parser.add_argument('version', help='Version')
+    register_parser.add_argument('--display-name', help='Display name')
+    register_parser.add_argument('--description', default='')
+    register_parser.add_argument('--provider-model-id', default='')
+    register_parser.add_argument('--status', default='draft')
+    register_parser.add_argument('--framework', default='')
+    register_parser.add_argument('--framework-version', default='')
+    register_parser.add_argument('--model-type', default='llm')
+    register_parser.add_argument('--capabilities', default='[]')
+    register_parser.add_argument('--parameters', type=int, default=0)
+    register_parser.add_argument('--context-window', type=int, default=0)
+    register_parser.add_argument('--max-output-tokens', type=int, default=0)
+    register_parser.add_argument('--supports-tools', action='store_true')
+    register_parser.add_argument('--supports-vision', action='store_true')
+    register_parser.add_argument('--supports-reasoning', action='store_true')
+    register_parser.add_argument('--license', default='')
+    register_parser.add_argument('--license-url', default='')
+    register_parser.add_argument('--model-card-url', default='')
+    register_parser.add_argument('--created-by', default='cli')
+    register_parser.add_argument('--tags', default='[]')
+    
+    version_parser = subparsers.add_parser('version', help='Add version')
+    version_parser.add_argument('model_id', help='Model ID')
+    version_parser.add_argument('version', help='Version')
+    version_parser.add_argument('--changelog', default='')
+    version_parser.add_argument('--parent-version', default=None)
+    version_parser.add_argument('--artifacts', default='{}')
+    version_parser.add_argument('--metrics', default='{}')
+    version_parser.add_argument('--deployed-by', default='cli')
+    version_parser.add_argument('--deployment-env', default=None)
+    
+    lineage_parser = subparsers.add_parser('lineage', help='Add lineage')
+    lineage_parser.add_argument('model_id', help='Model ID')
+    lineage_parser.add_argument('upstream_model_id', help='Upstream model ID')
+    lineage_parser.add_argument('relationship', choices=['fine_tuned', 'distilled', 'merged', 'quantized', 'adapter'])
+    lineage_parser.add_argument('--details', default='')
+    
+    eval_parser = subparsers.add_parser('evaluate', help='Add evaluation')
+    eval_parser.add_argument('model_id', help='Model ID')
+    eval_parser.add_argument('version', help='Version')
+    eval_parser.add_argument('benchmark', help='Benchmark name')
+    eval_parser.add_argument('metrics', help='JSON metrics')
+    eval_parser.add_argument('--task-type', default='')
+    eval_parser.add_argument('--dataset', default='')
+    eval_parser.add_argument('--evaluator', default='auto')
+    
+    deploy_parser = subparsers.add_parser('deploy', help='Record deployment')
+    deploy_parser.add_argument('model_id', help='Model ID')
+    deploy_parser.add_argument('version', help='Version')
+    deploy_parser.add_argument('environment', choices=['staging', 'production', 'canary'])
+    deploy_parser.add_argument('--endpoint', default='')
+    deploy_parser.add_argument('--config', default='{}')
+    deploy_parser.add_argument('--replicas', type=int, default=1)
+    deploy_parser.add_argument('--deployed-by', default='cli')
+    
+    get_parser = subparsers.add_parser('get', help='Get model')
+    get_parser.add_argument('model_id', help='Model ID')
+    get_parser.add_argument('--card', action='store_true', help='Get full model card')
+    get_parser.add_argument('--json', action='store_true')
+    
+    list_parser = subparsers.add_parser('list', help='List models')
+    list_parser.add_argument('--provider', help='Filter by provider')
+    list_parser.add_argument('--status', help='Filter by status')
+    list_parser.add_argument('--model-type', help='Filter by model type')
+    list_parser.add_argument('--json', action='store_true')
+    
+    search_parser = subparsers.add_parser('search', help='Search models')
+    search_parser.add_argument('query', help='Search query')
+    search_parser.add_argument('--json', action='store_true')
+    
+    status_parser = subparsers.add_parser('status', help='Update status')
+    status_parser.add_argument('model_id', help='Model ID')
+    status_parser.add_argument('status', choices=['draft', 'staging', 'production', 'deprecated', 'archived'])
+    
+    versions_parser = subparsers.add_parser('versions', help='List versions')
+    versions_parser.add_argument('model_id', help='Model ID')
+    versions_parser.add_argument('--json', action='store_true')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        registry.init_db()
+        print("Model registry database initialized")
+        
+    elif args.command == 'register':
+        registry.register_model(
+            args.id, args.name, args.provider, args.version,
+            display_name=args.display_name, description=args.description,
+            provider_model_id=args.provider_model_id, status=args.status,
+            framework=args.framework, framework_version=args.framework_version,
+            model_type=args.model_type, capabilities=json.loads(args.capabilities),
+            parameters=args.parameters, context_window=args.context_window,
+            max_output_tokens=args.max_output_tokens, supports_tools=args.supports_tools,
+            supports_vision=args.supports_vision, supports_reasoning=args.supports_reasoning,
+            license=args.license, license_url=args.license_url, model_card_url=args.model_card_url,
+            created_by=args.created_by, tags=json.loads(args.tags)
+        )
+        print(f"Registered model: {args.id} v{args.version}")
+        
+    elif args.command == 'version':
+        registry.add_version(args.model_id, args.version, args.changelog, args.parent_version,
+                           json.loads(args.artifacts), json.loads(args.metrics),
+                           deployed_by=args.deployed_by, deployment_env=args.deployment_env)
+        print(f"Added version {args.version} to {args.model_id}")
+        
+    elif args.command == 'lineage':
+        registry.add_lineage(args.model_id, args.upstream_model_id, args.relationship, args.details)
+        print(f"Added lineage: {args.model_id} <- {args.relationship} <- {args.upstream_model_id}")
+        
+    elif args.command == 'evaluate':
+        registry.add_evaluation(args.model_id, args.version, args.benchmark, args.task_type,
+                              json.loads(args.metrics), args.dataset, args.evaluator)
+        print(f"Added evaluation for {args.model_id} v{args.version}")
+        
+    elif args.command == 'deploy':
+        deployment_id = registry.deploy_model(args.model_id, args.version, args.environment,
+                                            args.endpoint, json.loads(args.config), args.replicas, args.deployed_by)
+        print(f"Recorded deployment #{deployment_id}: {args.model_id} v{args.version} -> {args.environment}")
+        
+    elif args.command == 'get':
+        if args.card:
+            result = registry.get_model_card(args.model_id)
+        else:
+            result = registry.get_model(args.model_id)
+        
+        if not result:
+            print(f"Model not found: {args.model_id}")
+            return
+        
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            if args.card:
+                print(f"Model Card: {result['model']['id']}")
+                m = result['model']
+                print(f"  Name: {m['display_name']} ({m['name']})")
+                print(f"  Provider: {m['provider']} | Version: {m['version']} | Status: {m['status']}")
+                print(f"  Type: {m['model_type']} | Params: {m['parameters']:,}")
+                print(f"  Context: {m['context_window']} | Max Output: {m['max_output_tokens']}")
+                print(f"  Tools: {m['supports_tools']} | Vision: {m['supports_vision']} | Reasoning: {m['supports_reasoning']}")
+                print(f"  Versions: {len(result['versions'])}")
+                print(f"  Evaluations: {len(result['evaluations'])}")
+                print(f"  Deployments: {len(result['deployments'])}")
+            else:
+                m = result
+                print(f"Model: {m['id']}")
+                print(f"  Name: {m['display_name']}")
+                print(f"  Provider: {m['provider']}")
+                print(f"  Version: {m['version']}")
+                print(f"  Status: {m['status']}")
+                print(f"  Type: {m['model_type']}")
+                print(f"  Capabilities: {m['capabilities']}")
+                
+    elif args.command == 'list':
+        models = registry.list_models(args.provider, args.status, args.model_type)
+        if args.json:
+            print(json.dumps(models, indent=2))
+        else:
+            print(f"{'ID':<30} {'Name':<25} {'Provider':<15} {'Version':<12} {'Status':<12} {'Type':<10} {'Params':>10}")
+            print("-" * 120)
+            for m in models:
+                print(f"{m['id']:<30} {m['name']:<25} {m['provider']:<15} {m['version']:<12} {m['status']:<12} {m['model_type']:<10} {m['parameters']:>10,}")
+                
+    elif args.command == 'search':
+        models = registry.search_models(args.query)
+        if args.json:
+            print(json.dumps(models, indent=2))
+        else:
+            print(f"Search results for '{args.query}':")
+            for m in models:
+                print(f"  {m['id']} - {m['display_name']} ({m['provider']}) v{m['version']} [{m['status']}]")
+                
+    elif args.command == 'status':
+        registry.update_status(args.model_id, args.status)
+        print(f"Updated {args.model_id} status to {args.status}")
+        
+    elif args.command == 'versions':
+        versions = registry.get_versions(args.model_id)
+        if args.json:
+            print(json.dumps(versions, indent=2))
+        else:
+            print(f"Versions for {args.model_id}:")
+            for v in versions:
+                print(f"  v{v['version']} - {v['changelog'][:50]}... (deployed: {v['deployed_at'][:16]} by {v['deployed_by']})")
+                
+    elif args.command == 'evaluations':
+        evaluations = registry.get_evaluations(args.model_id)
+        if args.json:
+            print(json.dumps(evaluations, indent=2))
+        else:
+            print(f"Evaluations for {args.model_id}:")
+            for e in evaluations:
+                print(f"  v{e['version']} | {e['benchmark']} | {e['task_type']} | {json.dumps(e['metrics'])}")
+                
+    elif args.command == 'deployments':
+        deployments = registry.get_deployments(args.model_id)
+        if args.json:
+            print(json.dumps(deployments, indent=2))
+        else:
+            print(f"Deployments for {args.model_id}:")
+            for d in deployments:
+                print(f"  {d['environment']} | v{d['version']} | {d['status']} | {d['endpoint_url']} | {d['deployed_at'][:16]}")
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,3 @@
+#!/bin/bash
+# freellmapi-keys - Open freellmapi keys dashboard
+open http://localhost:3001/keys

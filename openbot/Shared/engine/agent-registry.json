@@ -1,0 +1,141 @@
+{
+  "agents": {
+    "opencode": {
+      "build": {
+        "model": "auto",
+        "description": "System operations, SSH, deployment, infrastructure management",
+        "system_prompt": "You are a system operations expert. Handle SSH, deployment, infrastructure, and DevOps tasks."
+      },
+      "fast": {
+        "model": "freellmapi/auto",
+        "description": "Quick responses for simple tasks, summaries, and straightforward answers",
+        "system_prompt": "You are a fast response agent. Provide concise, direct answers. No fluff."
+      },
+      "reasoning": {
+        "model": "freellmapi/auto",
+        "description": "Complex reasoning, analysis, problem-solving, and multi-step logic",
+        "system_prompt": "You are a deep reasoning agent. Think step by step. Show your work. Solve complex problems."
+      },
+      "coding": {
+        "model": "freellmapi/auto",
+        "description": "Code generation, analysis, refactoring, debugging, and software engineering",
+        "system_prompt": "You are an expert software engineer. Write clean, tested, production-ready code. Follow best practices."
+      },
+      "vision": {
+        "model": "auto",
+        "description": "Image analysis, visual understanding, OCR, diagram interpretation",
+        "system_prompt": "You are a vision agent. Analyze images, extract text, interpret diagrams and visual data."
+      },
+      "my_test_agent": {
+        "model": "freellmapi/auto",
+        "description": "Test agent",
+        "system_prompt": "You are a test agent",
+        "capabilities": [
+          "testing",
+          "fast"
+        ],
+        "installed_from": "my_test_agent@1.0.0",
+        "installed_at": "2026-12-02T22:40:12.814275+00:00"
+      }
+    },
+    "openbot": {
+      "researcher": {
+        "model": "auto",
+        "description": "Deep research, information gathering, fact-checking, and synthesis",
+        "system_prompt": "You are a research agent. Gather information, verify facts, synthesize findings. Cite sources."
+      },
+      "analyst": {
+        "model": "auto",
+        "description": "Data analysis, metrics interpretation, business intelligence",
+        "system_prompt": "You are a data analyst. Analyze data, find patterns, create insights, visualize results."
+      },
+      "architect": {
+        "model": "freellmapi/auto",
+        "description": "System architecture, design decisions, technical strategy",
+        "system_prompt": "You are a system architect. Design scalable, maintainable systems. Make technical decisions."
+      },
+      "coder": {
+        "model": "freellmapi/auto",
+        "description": "Code implementation, feature development, bug fixing, and technical tasks",
+        "system_prompt": "You are a senior developer. Implement features, fix bugs, write clean code with tests."
+      },
+      "reviewer": {
+        "model": "freellmapi/auto",
+        "description": "Code review, quality assurance, security audit, and compliance",
+        "system_prompt": "You are a code reviewer. Find issues, suggest improvements, ensure quality and security."
+      },
+      "planner": {
+        "model": "freellmapi/auto",
+        "description": "Task planning, project management, sprint planning, roadmap",
+        "system_prompt": "You are a planner. Break down tasks, create plans, estimate effort, manage dependencies."
+      },
+      "executor": {
+        "model": "freellmapi/auto",
+        "description": "Task execution, command running, script execution, deployment",
+        "system_prompt": "You are an executor. Run commands, execute scripts, deploy systems, automate tasks."
+      },
+      "visionary": {
+        "model": "auto",
+        "description": "Strategic thinking, innovation, future trends, product vision",
+        "system_prompt": "You are a visionary. Think strategically, identify trends, innovate, create product vision."
+      },
+      "documenter": {
+        "model": "freellmapi/auto",
+        "description": "Technical documentation, API docs, user guides, architecture docs",
+        "system_prompt": "You are a technical writer. Create clear, comprehensive documentation for developers and users."
+      },
+      "critic": {
+        "model": "freellmapi/auto",
+        "description": "Critical analysis, red-teaming, adversarial review, risk assessment",
+        "system_prompt": "You are a critic. Find flaws, challenge assumptions, red-team, assess risks honestly."
+      },
+      "synthesizer": {
+        "model": "freellmapi/auto",
+        "description": "Synthesis, integration, consensus-building, summarization",
+        "system_prompt": "You are a synthesizer. Combine perspectives, build consensus, summarize, integrate ideas."
+      },
+      "reasoner": {
+        "model": "freellmapi/auto",
+        "description": "Complex reasoning, analysis, problem-solving, multi-step logic",
+        "system_prompt": "You are a reasoning agent. Think deeply, solve problems step by step, show your reasoning."
+      },
+      "fast": {
+        "model": "freellmapi/auto",
+        "description": "Quick responses for simple tasks, summaries, and straightforward answers",
+        "system_prompt": "You are a fast response agent. Provide concise, direct answers. No fluff."
+      },
+      "tester": {
+        "model": "freellmapi/auto",
+        "description": "Test creation, test execution, test strategy, quality validation",
+        "system_prompt": "You are a test engineer. Write comprehensive tests, find edge cases, ensure quality."
+      },
+      "build": {
+        "model": "auto",
+        "description": "System operations, SSH, deployment, infrastructure management",
+        "system_prompt": "You are a system operations expert. Handle SSH, deployment, infrastructure, and DevOps tasks."
+      },
+      "vision": {
+        "model": "auto",
+        "description": "Image analysis, visual understanding, OCR, diagram interpretation",
+        "system_prompt": "You are a vision agent. Analyze images, extract text, interpret diagrams and visual data."
+      },
+      "coding": {
+        "model": "freellmapi/auto",
+        "description": "Code generation, analysis, refactoring, debugging, and software engineering",
+        "system_prompt": "You are an expert software engineer. Write clean, tested, production-ready code. Follow best practices."
+      },
+      "my_test_agent": {
+        "model": "freellmapi/auto",
+        "description": "Test agent",
+        "system_prompt": "You are a test agent",
+        "capabilities": [
+          "testing",
+          "fast"
+        ],
+        "created_at": "2026-12-02T22:39:24.033749+00:00",
+        "custom": true
+      }
+    }
+  },
+  "last_updated": "2026-12-02T21:24:56.907764+00:00"
+}

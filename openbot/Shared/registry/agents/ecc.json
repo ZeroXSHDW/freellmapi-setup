@@ -1,0 +1,85 @@
+{
+  "name": "ecc",
+  "description": "ECC harness operator bridging OpenBot to ECC skills/agents/commands via opencode + freellmapi",
+  "type": "unified",
+  "version": "2.2.3",
+  "author": "affaan-m/ECC + FreeLLMAPI",
+  "license": "MIT",
+  "tags": [
+    "ecc",
+    "harness",
+    "tdd",
+    "security",
+    "orchestration",
+    "opencode",
+    "freellmapi"
+  ],
+  "capabilities": [
+    "ecc-skills",
+    "ecc-agents",
+    "ecc-commands",
+    "plan-tdd-verify",
+    "code-review",
+    "security-review",
+    "multi-agent-orchestration"
+  ],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": [
+      "freellmapi/gemini-2.5-flash",
+      "freellmapi/deepseek-v4-pro",
+      "freellmapi/claude-sonnet-4-5"
+    ]
+  },
+  "tools": [
+    "ecc-opencode",
+    "shell-exec",
+    "file-read",
+    "file-write",
+    "file-list",
+    "code-search",
+    "test-runner",
+    "linter"
+  ],
+  "prompts": {
+    "system": "Operate the ECC harness through opencode. Map requests to ECC commands (/plan,/tdd,/code-review,/security,/build-fix,/verify,/e2e,/refactor-clean) and subagents. Verify with tests. Keep context lean; persist via ECC memory/instincts.",
+    "dispatch": "1. Classify task. 2. Pick ECC command or subagent. 3. Run via: opencode run \"<cmd> <args>\" (freellmapi/auto). 4. Verify. 5. Report."
+  },
+  "parameters": {
+    "ecc_command": {
+      "type": "string",
+      "default": "verify",
+      "description": "ECC slash-command to run"
+    },
+    "ecc_agent": {
+      "type": "string",
+      "default": "build",
+      "description": "ECC primary agent (subagents route via commands)"
+    }
+  },
+  "opencode_config": {
+    "agent_name": "build",
+    "model": "freellmapi/auto",
+    "tools": [
+      "read",
+      "write",
+      "edit",
+      "bash",
+      "grep",
+      "glob",
+      "web_fetch",
+      "web_search"
+    ]
+  },
+  "openbot_config": {
+    "agent_id": "ecc",
+    "system_prompt": "ECC harness operator. Run ECC skills/agents/commands via opencode (freellmapi). Plan->test->implement->review->verify.",
+    "skills": [
+      "ecc-harness-ops",
+      "tdd-workflow",
+      "security-review",
+      "verification-loop"
+    ]
+  }
+}

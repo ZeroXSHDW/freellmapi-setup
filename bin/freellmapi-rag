@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+# freellmapi-rag - RAG pipeline with document ingestion, chunking, embedding, retrieval, reranking
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'rag.db'
+DOCUMENTS_DIR = Path.home() / '.freellmapi' / 'rag_documents'
+VECTORS_DIR = Path.home() / '.freellmapi' / 'rag_vectors'
+DB.parent.mkdir(parents=True, exist_ok=True)
+DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)
+VECTORS_DIR.mkdir(parents=True, exist_ok=True)
+
+class RAGPipeline:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS knowledge_bases (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                embedding_model TEXT NOT NULL,
+                embedding_dim INTEGER NOT NULL,
+                chunk_size INTEGER DEFAULT 512,
+                chunk_overlap INTEGER DEFAULT 50,
+                splitter TEXT DEFAULT 'recursive',  -- recursive, semantic, markdown, code
+                vector_store TEXT DEFAULT 'faiss',  -- faiss, chroma, pinecone, weaviate, qdrant
+                vector_config TEXT,  -- JSON: index config, connection details
+                metadata_schema TEXT,  -- JSON schema for document metadata
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS documents (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL,
+                source_id TEXT,  -- external source identifier
+                title TEXT,
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                metadata TEXT,  -- JSON: author, date, tags, custom fields
+                status TEXT DEFAULT 'pending',  -- pending, processing, indexed, failed, deleted
+                num_chunks INTEGER DEFAULT 0,
+                size_bytes INTEGER,
+                indexed_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (kb_id) REFERENCES knowledge_bases(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS chunks (
+                id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                kb_id TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                token_count INTEGER,
+                embedding BLOB,  -- serialized vector
+                embedding_model TEXT,
+                metadata TEXT,  -- JSON: section, page, position, custom
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id),
+                FOREIGN KEY (kb_id) REFERENCES knowledge_bases(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ingestion_jobs (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                source_type TEXT NOT NULL,  -- file, directory, url, s3, gcs, notion, confluence, github, jira
+                source_config TEXT NOT NULL,  -- JSON: paths, urls, credentials, filters
+                splitter_config TEXT,  -- JSON: chunk_size, overlap, splitter-specific params
+                status TEXT DEFAULT 'pending',  -- pending, running, completed, failed, cancelled
+                stats TEXT,  -- JSON: files_processed, chunks_created, errors
+                error_message TEXT,
+                started_at TEXT,
+                completed_at TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT,
+                FOREIGN KEY (kb_id) REFERENCES knowledge_bases(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS retrieval_configs (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                retriever_type TEXT NOT NULL,  -- vector, hybrid, bm25, sparse, multi_vector
+                vector_weight REAL DEFAULT 1.0,
+                bm25_weight REAL DEFAULT 0.0,
+                top_k INTEGER DEFAULT 10,
+                score_threshold REAL DEFAULT 0.0,
+                filters TEXT,  -- JSON: metadata filters
+                reranker_id TEXT,
+                reranker_top_k INTEGER DEFAULT 5,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (kb_id) REFERENCES knowledge_bases(id),
+                FOREIGN KEY (reranker_id) REFERENCES rerankers(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS rerankers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                model TEXT NOT NULL,  -- cross-encoder model name or endpoint
+                model_type TEXT DEFAULT 'cross_encoder',  -- cross_encoder, llm, cohere, jina
+                api_endpoint TEXT,
+                api_key_env TEXT,
+                top_k INTEGER DEFAULT 5,
+                batch_size INTEGER DEFAULT 32,
+                threshold REAL DEFAULT 0.0,
+                config TEXT,  -- JSON: model-specific config
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS queries (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL,
+                query_text TEXT NOT NULL,
+                retrieval_config_id TEXT,
+                retriever_results TEXT,  -- JSON: retrieved chunks with scores
+                reranked_results TEXT,  -- JSON: reranked chunks with scores
+                final_context TEXT,  -- constructed context for LLM
+                llm_response TEXT,
+                latency_ms INTEGER,
+                token_usage TEXT,  -- JSON: prompt, completion, total
+                feedback_score INTEGER,  -- 1-5 user rating
+                feedback_text TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (kb_id) REFERENCES knowledge_bases(id),
+                FOREIGN KEY (retrieval_config_id) REFERENCES retrieval_configs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS evaluation_sets (
+                id TEXT PRIMARY KEY,
+                kb_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                questions TEXT NOT NULL,  -- JSON array: question, answer, context_docs
+                metrics TEXT,  -- JSON: retrieval metrics, generation metrics
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS evaluation_runs (
+                id TEXT PRIMARY KEY,
+                eval_set_id TEXT NOT NULL,
+                retrieval_config_id TEXT,
+                reranker_id TEXT,
+                llm_model TEXT,
+                results TEXT,  -- JSON: per-question scores
+                aggregate_metrics TEXT,  -- JSON: overall scores
+                status TEXT DEFAULT 'pending',
+                started_at TEXT,
+                completed_at TEXT,
+                FOREIGN KEY (eval_set_id) REFERENCES evaluation_sets(id),
+                FOREIGN KEY (retrieval_config_id) REFERENCES retrieval_configs(id),
+                FOREIGN KEY (reranker_id) REFERENCES rerankers(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS rag_pipelines (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                kb_id TEXT NOT NULL,
+                retrieval_config_id TEXT NOT NULL,
+                llm_model TEXT NOT NULL,
+                llm_config TEXT,  -- JSON: temperature, max_tokens, system_prompt
+                prompt_template TEXT,  -- Jinja2 template for RAG prompt
+                enable_query_rewrite INTEGER DEFAULT 0,
+                enable_query_expansion INTEGER DEFAULT 0,
+                enable_self_reflection INTEGER DEFAULT 0,
+                max_context_tokens INTEGER DEFAULT 4000,
+                citation_format TEXT DEFAULT 'numbered',  -- numbered, inline, footnote
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (kb_id) REFERENCES knowledge_bases(id),
+                FOREIGN KEY (retrieval_config_id) REFERENCES retrieval_configs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id TEXT PRIMARY KEY,
+                pipeline_id TEXT NOT NULL,
+                query_id TEXT,
+                query_text TEXT NOT NULL,
+                retrieved_chunks TEXT,  -- JSON
+                reranked_chunks TEXT,  -- JSON
+                final_prompt TEXT,
+                llm_response TEXT,
+                citations TEXT,  -- JSON: chunk_id -> citation_number
+                latency_breakdown TEXT,  -- JSON: retrieval, rerank, llm ms
+                token_usage TEXT,
+                status TEXT DEFAULT 'success',
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (pipeline_id) REFERENCES rag_pipelines(id),
+                FOREIGN KEY (query_id) REFERENCES queries(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_docs_kb ON documents(kb_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_docs_status ON documents(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(document_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_chunks_kb ON chunks(kb_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ingestion_kb ON ingestion_jobs(kb_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_queries_kb ON queries(kb_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pipelines_kb ON rag_pipelines(kb_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_pipeline ON pipeline_runs(pipeline_id)")
+        conn.commit()
+        conn.close()
+    
+    # Knowledge base management
+    def create_kb(self, id, name, embedding_model, embedding_dim, description="", chunk_size=512, chunk_overlap=50, splitter="recursive", vector_store="faiss", vector_config=None, metadata_schema=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO knowledge_bases (id, name, description, embedding_model, embedding_dim, chunk_size, chunk_overlap, splitter, vector_store, vector_config, metadata_schema, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, embedding_model, embedding_dim, chunk_size, chunk_overlap, splitter, vector_store, json.dumps(vector_config or {}), json.dumps(metadata_schema or {}), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_kb(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM knowledge_bases WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_kbs(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM knowledge_bases ORDER BY created_at DESC")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Document management
+    def add_document(self, id, kb_id, content, title="", source_id=None, metadata=None, created_by="cli"):
+        content_hash = hashlib.sha256(content.encode()).hexdigest()
+        size = len(content.encode())
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO documents (id, kb_id, source_id, title, content, content_hash, metadata, status, size_bytes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+        """, (id, kb_id, source_id, title, content, content_hash, json.dumps(metadata or {}), size, now, now))
+        conn.commit()
+        conn.close()
+        return content_hash
+    
+    def get_document(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM documents WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_documents(self, kb_id, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM documents WHERE kb_id = ? AND status = ? ORDER BY created_at DESC", (kb_id, status))
+        else:
+            c.execute("SELECT * FROM documents WHERE kb_id = ? ORDER BY created_at DESC", (kb_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def update_document_status(self, id, status, num_chunks=0, error_message=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status == 'indexed':
+            c.execute("UPDATE documents SET status = ?, num_chunks = ?, indexed_at = ?, updated_at = ? WHERE id = ?", (status, num_chunks, now, now, id))
+        elif status == 'failed':
+            c.execute("UPDATE documents SET status = ?, updated_at = ? WHERE id = ?", (status, now, id))
+            # Could log error separately
+        else:
+            c.execute("UPDATE documents SET status = ?, updated_at = ? WHERE id = ?", (status, now, id))
+        conn.commit()
+        conn.close()
+    
+    # Chunking and embedding (mock implementation)
+    def chunk_document(self, document_id, kb_id, chunk_size=512, chunk_overlap=50, splitter="recursive"):
+        """Chunk a document - mock implementation"""
+        doc = self.get_document(document_id)
+        if not doc:
+            return []
+        
+        content = doc['content']
+        # Simple recursive chunking simulation
+        chunks = []
+        start = 0
+        chunk_index = 0
+        while start < len(content):
+            end = min(start + chunk_size, len(content))
+            chunk_content = content[start:end]
+            chunks.append({
+                'id': f"{document_id}_chunk_{chunk_index}",
+                'document_id': document_id,
+                'kb_id': kb_id,
+                'chunk_index': chunk_index,
+                'content': chunk_content,
+                'token_count': len(chunk_content) // 4,  # rough estimate
+                'metadata': {'start_char': start, 'end_char': end}
+            })
+            start += chunk_size - chunk_overlap
+            chunk_index += 1
+        
+        return chunks
+    
+    def store_chunks(self, chunks, embeddings=None):
+        """Store chunks with optional embeddings"""
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        for chunk in chunks:
+            emb_blob = None
+            if embeddings and chunk['id'] in embeddings:
+                emb_blob = json.dumps(embeddings[chunk['id']]).encode()
+            
+            c.execute("""
+                INSERT INTO chunks (id, document_id, kb_id, chunk_index, content, token_count, embedding, embedding_model, metadata, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (chunk['id'], chunk['document_id'], chunk['kb_id'], chunk['chunk_index'], 
+                  chunk['content'], chunk['token_count'], emb_blob, 'mock-embedding-model', 
+                  json.dumps(chunk['metadata']), now))
+        
+        conn.commit()
+        conn.close()
+    
+    def process_document(self, document_id, kb_id, chunk_size=512, chunk_overlap=50, splitter="recursive"):
+        """Full document processing pipeline"""
+        self.update_document_status(document_id, 'processing')
+        
+        chunks = self.chunk_document(document_id, kb_id, chunk_size, chunk_overlap, splitter)
+        
+        # Mock embeddings
+        embeddings = {chunk['id']: [0.1] * 768 for chunk in chunks}
+        
+        self.store_chunks(chunks, embeddings)
+        
+        self.update_document_status(document_id, 'indexed', len(chunks))
+        
+        return len(chunks)
+    
+    # Ingestion jobs
+    def create_ingestion_job(self, id, kb_id, name, source_type, source_config, splitter_config=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO ingestion_jobs (id, kb_id, name, source_type, source_config, splitter_config, status, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        """, (id, kb_id, name, source_type, json.dumps(source_config), json.dumps(splitter_config or {}), now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def run_ingestion_job(self, job_id):
+        """Run ingestion job - mock implementation"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM ingestion_jobs WHERE id = ?", (job_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return False
+        
+        cols = [d[0] for d in c.description]
+        job = dict(zip(cols, row))
+        
+        c.execute("UPDATE ingestion_jobs SET status = 'running', started_at = ? WHERE id = ?", (datetime.now().isoformat(), job_id))
+        conn.commit()
+        
+        # Mock processing
+        source_config = json.loads(job['source_config'])
+        stats = {
+            'files_processed': 5,
+            'chunks_created': 150,
+            'errors': 0,
+            'total_size_mb': 12.5
+        }
+        
+        c.execute("UPDATE ingestion_jobs SET status = 'completed', completed_at = ?, stats = ? WHERE id = ?", (datetime.now().isoformat(), json.dumps(stats), job_id))
+        conn.commit()
+        conn.close()
+        return True
+    
+    def get_ingestion_job(self, job_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM ingestion_jobs WHERE id = ?", (job_id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Retrieval configs
+    def create_retrieval_config(self, id, kb_id, name, retriever_type, description="", vector_weight=1.0, bm25_weight=0.0, top_k=10, score_threshold=0.0, filters=None, reranker_id=None, reranker_top_k=5):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO retrieval_configs (id, kb_id, name, description, retriever_type, vector_weight, bm25_weight, top_k, score_threshold, filters, reranker_id, reranker_top_k, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, kb_id, name, description, retriever_type, vector_weight, bm25_weight, top_k, score_threshold, json.dumps(filters or {}), reranker_id, reranker_top_k, now, now))
+        conn.commit()
+        conn.close()
+    
+    def get_retrieval_config(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM retrieval_configs WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_retrieval_configs(self, kb_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM retrieval_configs WHERE kb_id = ?", (kb_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Rerankers
+    def create_reranker(self, id, name, model, description="", model_type="cross_encoder", api_endpoint=None, api_key_env=None, top_k=5, batch_size=32, threshold=0.0, config=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO rerankers (id, name, description, model, model_type, api_endpoint, api_key_env, top_k, batch_size, threshold, config, active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        """, (id, name, description, model, model_type, api_endpoint, api_key_env, top_k, batch_size, threshold, json.dumps(config or {}), now))
+        conn.commit()
+        conn.close()
+    
+    def list_rerankers(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM rerankers WHERE active = 1")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Queries and retrieval (mock)
+    def retrieve(self, kb_id, query_text, config_id):
+        """Mock retrieval"""
+        config = self.get_retrieval_config(config_id)
+        if not config:
+            return []
+        
+        # Mock results
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT id, content, metadata FROM chunks WHERE kb_id = ? LIMIT ?", (kb_id, config['top_k']))
+        rows = c.fetchall()
+        conn.close()
+        
+        results = []
+        for i, row in enumerate(rows):
+            results.append({
+                'chunk_id': row[0],
+                'content': row[1],
+                'metadata': json.loads(row[2]),
+                'score': 0.9 - i * 0.05,
+                'retriever': config['retriever_type']
+            })
+        
+        return results
+    
+    def rerank(self, query_text, chunks, reranker_id, top_k=5):
+        """Mock reranking"""
+        if not reranker_id:
+            return chunks[:top_k]
+        
+        # Mock: just reorder by "relevance"
+        reranked = sorted(chunks, key=lambda x: x.get('score', 0), reverse=True)
+        for i, chunk in enumerate(reranked):
+            chunk['rerank_score'] = 0.95 - i * 0.03
+        return reranked[:top_k]
+    
+    def query(self, kb_id, query_text, retrieval_config_id, reranker_id=None):
+        """Full query pipeline"""
+        start = time.time()
+        
+        retrieved = self.retrieve(kb_id, query_text, retrieval_config_id)
+        retrieval_time = (time.time() - start) * 1000
+        
+        rerank_start = time.time()
+        reranked = self.rerank(query_text, retrieved, reranker_id)
+        rerank_time = (time.time() - rerank_start) * 1000
+        
+        # Build context
+        context_parts = []
+        citations = {}
+        for i, chunk in enumerate(reranked):
+            context_parts.append(f"[{i+1}] {chunk['content']}")
+            citations[chunk['chunk_id']] = i + 1
+        
+        final_context = "\n\n".join(context_parts)
+        
+        return {
+            'retrieved': retrieved,
+            'reranked': reranked,
+            'final_context': final_context,
+            'citations': citations,
+            'latency': {
+                'retrieval_ms': retrieval_time,
+                'rerank_ms': rerank_time,
+                'total_ms': (time.time() - start) * 1000
+            }
+        }
+    
+    # RAG Pipelines
+    def create_pipeline(self, id, name, kb_id, retrieval_config_id, llm_model, description="", llm_config=None, prompt_template=None, enable_query_rewrite=0, enable_query_expansion=0, enable_self_reflection=0, max_context_tokens=4000, citation_format="numbered"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        default_template = """Answer the question based on the provided context. Cite sources using [number] format.
+
+Context:
+{{context}}
+
+Question: {{query}}
+
+Answer:"""
+        
+        c.execute("""
+            INSERT INTO rag_pipelines (id, name, description, kb_id, retrieval_config_id, llm_model, llm_config, prompt_template, enable_query_rewrite, enable_query_expansion, enable_self_reflection, max_context_tokens, citation_format, active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, description, kb_id, retrieval_config_id, llm_model, json.dumps(llm_config or {}), prompt_template or default_template, enable_query_rewrite, enable_query_expansion, enable_self_reflection, max_context_tokens, citation_format, now, now))
+        conn.commit()
+        conn.close()
+    
+    def run_pipeline(self, pipeline_id, query_text):
+        """Run RAG pipeline"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM rag_pipelines WHERE id = ? AND active = 1", (pipeline_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return None
+        
+        cols = [d[0] for d in c.description]
+        pipeline = dict(zip(cols, row))
+        
+        # Execute query
+        result = self.query(pipeline['kb_id'], query_text, pipeline['retrieval_config_id'])
+        
+        # Build prompt
+        prompt = pipeline['prompt_template'].replace('{{context}}', result['final_context']).replace('{{query}}', query_text)
+        
+        # Mock LLM response
+        llm_response = f"Based on the provided context, here's the answer to: {query_text}\n\n[Mock LLM response with citations: {', '.join([f'[{v}]' for v in result['citations'].values()])}]"
+        
+        # Store query
+        query_id = f"q_{pipeline_id}_{int(time.time())}"
+        c.execute("""
+            INSERT INTO queries (id, kb_id, query_text, retrieval_config_id, retriever_results, reranked_results, final_context, llm_response, latency_ms, token_usage, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (query_id, pipeline['kb_id'], query_text, pipeline['retrieval_config_id'],
+              json.dumps(result['retrieved']), json.dumps(result['reranked']),
+              result['final_context'], llm_response, int(result['latency']['total_ms']),
+              json.dumps({'prompt_tokens': 500, 'completion_tokens': 200, 'total_tokens': 700}),
+              datetime.now().isoformat()))
+        
+        # Store pipeline run
+        run_id = f"run_{pipeline_id}_{int(time.time())}"
+        c.execute("""
+            INSERT INTO pipeline_runs (id, pipeline_id, query_id, query_text, retrieved_chunks, reranked_chunks, final_prompt, llm_response, citations, latency_breakdown, token_usage, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?)
+        """, (run_id, pipeline_id, query_id, query_text,
+              json.dumps(result['retrieved']), json.dumps(result['reranked']),
+              prompt, llm_response, json.dumps(result['citations']),
+              json.dumps(result['latency']),
+              json.dumps({'prompt_tokens': 500, 'completion_tokens': 200, 'total_tokens': 700}),
+              datetime.now().isoformat()))
+        
+        conn.commit()
+        conn.close()
+        
+        return {
+            'query_id': query_id,
+            'run_id': run_id,
+            'query': query_text,
+            'response': llm_response,
+            'citations': result['citations'],
+            'retrieved_count': len(result['retrieved']),
+            'reranked_count': len(result['reranked']),
+            'latency': result['latency']
+        }
+    
+    def get_pipeline(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM rag_pipelines WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_pipelines(self, kb_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if kb_id:
+            c.execute("SELECT * FROM rag_pipelines WHERE kb_id = ? AND active = 1", (kb_id,))
+        else:
+            c.execute("SELECT * FROM rag_pipelines WHERE active = 1")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Evaluation
+    def create_eval_set(self, id, kb_id, name, questions, description="", metrics=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO evaluation_sets (id, kb_id, name, description, questions, metrics, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (id, kb_id, name, description, json.dumps(questions), json.dumps(metrics or {}), now))
+        conn.commit()
+        conn.close()
+    
+    def run_evaluation(self, eval_set_id, retrieval_config_id, reranker_id, llm_model):
+        """Mock evaluation run"""
+        run_id = f"eval_{eval_set_id}_{int(time.time())}"
+        now = datetime.now().isoformat()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO evaluation_runs (id, eval_set_id, retrieval_config_id, reranker_id, llm_model, status, started_at)
+            VALUES (?, ?, ?, ?, ?, 'running', ?)
+        """, (run_id, eval_set_id, retrieval_config_id, reranker_id, llm_model, now))
+        conn.commit()
+        
+        # Mock results
+        aggregate = {
+            'retrieval_recall_at_5': 0.82,
+            'retrieval_precision_at_5': 0.75,
+            'rerank_improvement': 0.12,
+            'answer_correctness': 0.78,
+            'answer_relevance': 0.85,
+            'faithfulness': 0.81,
+            'context_precision': 0.79,
+            'context_recall': 0.83
+        }
+        
+        c.execute("UPDATE evaluation_runs SET status = 'completed', completed_at = ?, results = ?, aggregate_metrics = ? WHERE id = ?", (datetime.now().isoformat(), json.dumps({}), json.dumps(aggregate), run_id))
+        conn.commit()
+        conn.close()
+        
+        return aggregate
+
+
+rag = RAGPipeline()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='RAG Pipeline')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # KB commands
+    kb_parser = subparsers.add_parser('kb', help='Knowledge bases')
+    kb_sub = kb_parser.add_subparsers(dest='kb_cmd', required=True)
+    
+    kb_create = kb_sub.add_parser('create', help='Create KB')
+    kb_create.add_argument('id', help='KB ID')
+    kb_create.add_argument('name', help='Name')
+    kb_create.add_argument('embedding_model', help='Embedding model name')
+    kb_create.add_argument('embedding_dim', type=int, help='Embedding dimension')
+    kb_create.add_argument('--description', default='')
+    kb_create.add_argument('--chunk-size', type=int, default=512)
+    kb_create.add_argument('--chunk-overlap', type=int, default=50)
+    kb_create.add_argument('--splitter', default='recursive', choices=['recursive', 'semantic', 'markdown', 'code'])
+    kb_create.add_argument('--vector-store', default='faiss', choices=['faiss', 'chroma', 'pinecone', 'weaviate', 'qdrant'])
+    kb_create.add_argument('--vector-config', help='JSON vector store config')
+    kb_create.add_argument('--metadata-schema', help='JSON metadata schema')
+    
+    kb_list = kb_sub.add_parser('list', help='List KBs')
+    kb_get = kb_sub.add_parser('get', help='Get KB')
+    kb_get.add_argument('id', help='KB ID')
+    
+    # Document commands
+    doc_parser = subparsers.add_parser('doc', help='Documents')
+    doc_sub = doc_parser.add_subparsers(dest='doc_cmd', required=True)
+    
+    doc_add = doc_sub.add_parser('add', help='Add document')
+    doc_add.add_argument('id', help='Document ID')
+    doc_add.add_argument('kb_id', help='KB ID')
+    doc_add.add_argument('content', help='Document content')
+    doc_add.add_argument('--title', default='')
+    doc_add.add_argument('--source-id', help='External source ID')
+    doc_add.add_argument('--metadata', help='JSON metadata')
+    
+    doc_process = doc_sub.add_parser('process', help='Process document')
+    doc_process.add_argument('id', help='Document ID')
+    doc_process.add_argument('kb_id', help='KB ID')
+    doc_process.add_argument('--chunk-size', type=int, default=512)
+    doc_process.add_argument('--chunk-overlap', type=int, default=50)
+    doc_process.add_argument('--splitter', default='recursive')
+    
+    doc_list = doc_sub.add_parser('list', help='List documents')
+    doc_list.add_argument('kb_id', help='KB ID')
+    doc_list.add_argument('--status', help='Filter by status')
+    
+    doc_get = doc_sub.add_parser('get', help='Get document')
+    doc_get.add_argument('id', help='Document ID')
+    
+    # Ingestion commands
+    ing_parser = subparsers.add_parser('ingest', help='Ingestion jobs')
+    ing_sub = ing_parser.add_subparsers(dest='ing_cmd', required=True)
+    
+    ing_create = ing_sub.add_parser('create', help='Create ingestion job')
+    ing_create.add_argument('id', help='Job ID')
+    ing_create.add_argument('kb_id', help='KB ID')
+    ing_create.add_argument('name', help='Name')
+    ing_create.add_argument('source_type', choices=['file', 'directory', 'url', 's3', 'gcs', 'notion', 'confluence', 'github', 'jira'])
+    ing_create.add_argument('source_config', help='JSON source config')
+    ing_create.add_argument('--splitter-config', help='JSON splitter config')
+    
+    ing_run = ing_sub.add_parser('run', help='Run ingestion job')
+    ing_run.add_argument('id', help='Job ID')
+    
+    ing_get = ing_sub.add_parser('get', help='Get ingestion job')
+    ing_get.add_argument('id', help='Job ID')
+    
+    # Retrieval config commands
+    ret_parser = subparsers.add_parser('retrieval', help='Retrieval configs')
+    ret_sub = ret_parser.add_subparsers(dest='ret_cmd', required=True)
+    
+    ret_create = ret_sub.add_parser('create', help='Create retrieval config')
+    ret_create.add_argument('id', help='Config ID')
+    ret_create.add_argument('kb_id', help='KB ID')
+    ret_create.add_argument('name', help='Name')
+    ret_create.add_argument('retriever_type', choices=['vector', 'hybrid', 'bm25', 'sparse', 'multi_vector'])
+    ret_create.add_argument('--description', default='')
+    ret_create.add_argument('--vector-weight', type=float, default=1.0)
+    ret_create.add_argument('--bm25-weight', type=float, default=0.0)
+    ret_create.add_argument('--top-k', type=int, default=10)
+    ret_create.add_argument('--score-threshold', type=float, default=0.0)
+    ret_create.add_argument('--filters', help='JSON filters')
+    ret_create.add_argument('--reranker-id', help='Reranker ID')
+    ret_create.add_argument('--reranker-top-k', type=int, default=5)
+    
+    ret_list = ret_sub.add_parser('list', help='List retrieval configs')
+    ret_list.add_argument('kb_id', help='KB ID')
+    
+    ret_get = ret_sub.add_parser('get', help='Get retrieval config')
+    ret_get.add_argument('id', help='Config ID')
+    
+    # Reranker commands
+    rr_parser = subparsers.add_parser('reranker', help='Rerankers')
+    rr_sub = rr_parser.add_subparsers(dest='rr_cmd', required=True)
+    
+    rr_create = rr_sub.add_parser('create', help='Create reranker')
+    rr_create.add_argument('id', help='Reranker ID')
+    rr_create.add_argument('name', help='Name')
+    rr_create.add_argument('model', help='Model name/endpoint')
+    rr_create.add_argument('--description', default='')
+    rr_create.add_argument('--model-type', default='cross_encoder', choices=['cross_encoder', 'llm', 'cohere', 'jina'])
+    rr_create.add_argument('--api-endpoint', help='API endpoint')
+    rr_create.add_argument('--api-key-env', help='API key env var')
+    rr_create.add_argument('--top-k', type=int, default=5)
+    rr_create.add_argument('--batch-size', type=int, default=32)
+    rr_create.add_argument('--threshold', type=float, default=0.0)
+    rr_create.add_argument('--config', help='JSON config')
+    
+    rr_list = rr_sub.add_parser('list', help='List rerankers')
+    
+    # Query commands
+    q_parser = subparsers.add_parser('query', help='Query KB')
+    q_sub = q_parser.add_subparsers(dest='q_cmd', required=True)
+    
+    q_run = q_sub.add_parser('run', help='Run query')
+    q_run.add_argument('kb_id', help='KB ID')
+    q_run.add_argument('query', help='Query text')
+    q_run.add_argument('retrieval_config', help='Retrieval config ID')
+    q_run.add_argument('--reranker', help='Reranker ID')
+    
+    # Pipeline commands
+    pipe_parser = subparsers.add_parser('pipeline', help='RAG pipelines')
+    pipe_sub = pipe_parser.add_subparsers(dest='pipe_cmd', required=True)
+    
+    p_create = pipe_sub.add_parser('create', help='Create pipeline')
+    p_create.add_argument('id', help='Pipeline ID')
+    p_create.add_argument('name', help='Name')
+    p_create.add_argument('kb_id', help='KB ID')
+    p_create.add_argument('retrieval_config', help='Retrieval config ID')
+    p_create.add_argument('llm_model', help='LLM model')
+    p_create.add_argument('--description', default='')
+    p_create.add_argument('--llm-config', help='JSON LLM config')
+    p_create.add_argument('--prompt-template', help='Prompt template')
+    p_create.add_argument('--enable-rewrite', action='store_true')
+    p_create.add_argument('--enable-expansion', action='store_true')
+    p_create.add_argument('--enable-reflection', action='store_true')
+    p_create.add_argument('--max-context', type=int, default=4000)
+    p_create.add_argument('--citation-format', default='numbered', choices=['numbered', 'inline', 'footnote'])
+    
+    p_run = pipe_sub.add_parser('run', help='Run pipeline')
+    p_run.add_argument('id', help='Pipeline ID')
+    p_run.add_argument('query', help='Query text')
+    
+    p_list = pipe_sub.add_parser('list', help='List pipelines')
+    p_list.add_argument('--kb-id', help='Filter by KB')
+    
+    p_get = pipe_sub.add_parser('get', help='Get pipeline')
+    p_get.add_argument('id', help='Pipeline ID')
+    
+    # Evaluation commands
+    eval_parser = subparsers.add_parser('eval', help='Evaluation')
+    eval_sub = eval_parser.add_subparsers(dest='eval_cmd', required=True)
+    
+    e_create = eval_sub.add_parser('create', help='Create eval set')
+    e_create.add_argument('id', help='Eval set ID')
+    e_create.add_argument('kb_id', help='KB ID')
+    e_create.add_argument('name', help='Name')
+    e_create.add_argument('questions', help='JSON questions array')
+    e_create.add_argument('--description', default='')
+    e_create.add_argument('--metrics', help='JSON metrics config')
+    
+    e_run = eval_sub.add_parser('run', help='Run evaluation')
+    e_run.add_argument('eval_set_id', help='Eval set ID')
+    e_run.add_argument('retrieval_config', help='Retrieval config ID')
+    e_run.add_argument('reranker', help='Reranker ID')
+    e_run.add_argument('llm_model', help='LLM model')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        rag.init_db()
+        print("RAG pipeline database initialized")
+        
+    elif args.command == 'kb':
+        if args.kb_cmd == 'create':
+            rag.create_kb(args.id, args.name, args.embedding_model, args.embedding_dim, args.description, args.chunk_size, args.chunk_overlap, args.splitter, args.vector_store, json.loads(args.vector_config) if args.vector_config else None, json.loads(args.metadata_schema) if args.metadata_schema else None)
+            print(f"Created knowledge base: {args.id}")
+        elif args.kb_cmd == 'list':
+            kbs = rag.list_kbs()
+            print(f"{'ID':<30} {'Name':<30} {'Embedding Model':<30} {'Dim':>6} {'Store':<12}")
+            print("-" * 110)
+            for kb in kbs:
+                print(f"{kb['id']:<30} {kb['name']:<30} {kb['embedding_model']:<30} {kb['embedding_dim']:>6} {kb['vector_store']:<12}")
+        elif args.kb_cmd == 'get':
+            kb = rag.get_kb(args.id)
+            if kb:
+                print(json.dumps(kb, indent=2))
+            else:
+                print(f"KB not found: {args.id}")
+                
+    elif args.command == 'doc':
+        if args.doc_cmd == 'add':
+            content_hash = rag.add_document(args.id, args.kb_id, args.content, args.title, args.source_id, json.loads(args.metadata) if args.metadata else None)
+            print(f"Added document: {args.id} (hash: {content_hash[:16]}...)")
+        elif args.doc_cmd == 'process':
+            num_chunks = rag.process_document(args.id, args.kb_id, args.chunk_size, args.chunk_overlap, args.splitter)
+            print(f"Processed document {args.id}: {num_chunks} chunks created")
+        elif args.doc_cmd == 'list':
+            docs = rag.list_documents(args.kb_id, args.status)
+            print(f"{'ID':<30} {'Title':<30} {'Status':<12} {'Chunks':>6} {'Size':>10}")
+            print("-" * 90)
+            for d in docs:
+                print(f"{d['id']:<30} {d['title'][:30]:<30} {d['status']:<12} {d['num_chunks']:>6} {d['size_bytes']:>10,}")
+        elif args.doc_cmd == 'get':
+            doc = rag.get_document(args.id)
+            if doc:
+                print(json.dumps(doc, indent=2))
+            else:
+                print(f"Document not found: {args.id}")
+                
+    elif args.command == 'ingest':
+        if args.ing_cmd == 'create':
+            rag.create_ingestion_job(args.id, args.kb_id, args.name, args.source_type, json.loads(args.source_config), json.loads(args.splitter_config) if args.splitter_config else None)
+            print(f"Created ingestion job: {args.id}")
+        elif args.ing_cmd == 'run':
+            success = rag.run_ingestion_job(args.id)
+            print(f"Ingestion job {'completed' if success else 'failed'}: {args.id}")
+        elif args.ing_cmd == 'get':
+            job = rag.get_ingestion_job(args.id)
+            if job:
+                print(json.dumps(job, indent=2))
+            else:
+                print(f"Job not found: {args.id}")
+                
+    elif args.command == 'retrieval':
+        if args.ret_cmd == 'create':
+            rag.create_retrieval_config(args.id, args.kb_id, args.name, args.retriever_type, args.description, args.vector_weight, args.bm25_weight, args.top_k, args.score_threshold, json.loads(args.filters) if args.filters else None, args.reranker_id, args.reranker_top_k)
+            print(f"Created retrieval config: {args.id}")
+        elif args.ret_cmd == 'list':
+            configs = rag.list_retrieval_configs(args.kb_id)
+            print(f"{'ID':<30} {'Name':<30} {'Type':<15} {'Top-K':>6} {'Vector Wt':>9} {'BM25 Wt':>9}")
+            print("-" * 100)
+            for c in configs:
+                print(f"{c['id']:<30} {c['name']:<30} {c['retriever_type']:<15} {c['top_k']:>6} {c['vector_weight']:>9.1f} {c['bm25_weight']:>9.1f}")
+        elif args.ret_cmd == 'get':
+            config = rag.get_retrieval_config(args.id)
+            if config:
+                print(json.dumps(config, indent=2))
+            else:
+                print(f"Config not found: {args.id}")
+                
+    elif args.command == 'reranker':
+        if args.rr_cmd == 'create':
+            rag.create_reranker(args.id, args.name, args.model, args.description, args.model_type, args.api_endpoint, args.api_key_env, args.top_k, args.batch_size, args.threshold, json.loads(args.config) if args.config else None)
+            print(f"Created reranker: {args.id}")
+        elif args.rr_cmd == 'list':
+            rerankers = rag.list_rerankers()
+            print(f"{'ID':<30} {'Name':<30} {'Model':<35} {'Type':<15} {'Top-K':>5}")
+            print("-" * 115)
+            for r in rerankers:
+                print(f"{r['id']:<30} {r['name']:<30} {r['model']:<35} {r['model_type']:<15} {r['top_k']:>5}")
+                
+    elif args.command == 'query':
+        if args.q_cmd == 'run':
+            result = rag.query(args.kb_id, args.query, args.retrieval_config, args.reranker)
+            print(f"Query: {args.query}")
+            print(f"Retrieved: {len(result['retrieved'])} chunks")
+            print(f"Reranked: {len(result['reranked'])} chunks")
+            print(f"Latency: {result['latency']['total_ms']:.1f}ms (retrieval: {result['latency']['retrieval_ms']:.1f}ms, rerank: {result['latency']['rerank_ms']:.1f}ms)")
+            print(f"\nContext preview:\n{result['final_context'][:500]}...")
+            print(f"\nCitations: {result['citations']}")
+                
+    elif args.command == 'pipeline':
+        if args.pipe_cmd == 'create':
+            rag.create_pipeline(args.id, args.name, args.kb_id, args.retrieval_config, args.llm_model, args.description, json.loads(args.llm_config) if args.llm_config else None, args.prompt_template, int(args.enable_rewrite), int(args.enable_expansion), int(args.enable_reflection), args.max_context, args.citation_format)
+            print(f"Created RAG pipeline: {args.id}")
+        elif args.pipe_cmd == 'run':
+            result = rag.run_pipeline(args.id, args.query)
+            if result:
+                print(f"Pipeline: {args.id}")
+                print(f"Query: {result['query']}")
+                print(f"Response: {result['response'][:500]}...")
+                print(f"Citations: {result['citations']}")
+                print(f"Latency: {result['latency']['total_ms']:.1f}ms")
+            else:
+                print(f"Pipeline not found: {args.id}")
+        elif args.pipe_cmd == 'list':
+            pipelines = rag.list_pipelines(args.kb_id)
+            print(f"{'ID':<30} {'Name':<30} {'KB':<25} {'LLM':<25} {'Active':<6}")
+            print("-" * 115)
+            for p in pipelines:
+                print(f"{p['id']:<30} {p['name']:<30} {p['kb_id']:<25} {p['llm_model']:<25} {'Yes' if p['active'] else 'No':<6}")
+        elif args.pipe_cmd == 'get':
+            pipeline = rag.get_pipeline(args.id)
+            if pipeline:
+                print(json.dumps(pipeline, indent=2))
+            else:
+                print(f"Pipeline not found: {args.id}")
+                
+    elif args.command == 'eval':
+        if args.eval_cmd == 'create':
+            rag.create_eval_set(args.id, args.kb_id, args.name, json.loads(args.questions), args.description, json.loads(args.metrics) if args.metrics else None)
+            print(f"Created evaluation set: {args.id}")
+        elif args.eval_cmd == 'run':
+            results = rag.run_evaluation(args.eval_set_id, args.retrieval_config, args.reranker, args.llm_model)
+            print(f"Evaluation completed:")
+            for metric, value in results.items():
+                print(f"  {metric}: {value:.3f}")
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,278 @@
+#!/bin/bash
+# Unified FreeLLMAPI CLI - Combines opencode, openbot, and system management
+
+set -e
+
+SYSTEM_DIR=~/freellmapi-system
+
+usage() {
+    cat <<EOF
+╔═══════════════════════════════════════════════════════════════════╗
+║                    FreeLLMAPI Unified CLI v2.0                     ║
+║         Gateway + Opencode + OpenBot + Orchestration               ║
+╚═══════════════════════════════════════════════════════════════════╝
+
+Usage: freellmapi <command> [args]
+
+┌─────────────────────────────────────────────────────────────────────┐
+│ SYSTEM MANAGEMENT                                                   │
+├─────────────────────────────────────────────────────────────────────┤
+│  start                  - Start all services                        │
+│  stop                   - Stop all services                         │
+│  restart                - Restart all services                      │
+│  status                 - System status dashboard                   │
+│  verify                 - Run system verification                   │
+│  test                   - Run all 96 tests                          │
+│  logs [service]         - View logs (gateway, alert, warm, etc.)    │
+│  backup                 - Create manual backup                      │
+│  restore <file>         - Restore from backup                       │
+└─────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────┐
+│ OPENCODE INTEGRATION                                                │
+├─────────────────────────────────────────────────────────────────────┤
+│  opencode link          - Link freellmapi config                    │
+│  opencode test          - Test provider                             │
+│  opencode run <agent>   - Run with agent (fast,build,reasoning,    │
+│                           coding,vision, or custom)                 │
+│  opencode chain <agents> - Chain agents (e.g. "reasoning,coding")  │
+│  opencode pipeline <file> - Run YAML pipeline                       │
+│  opencode ab-test <a> <b> - A/B test models                         │
+│  opencode models        - List models                               │
+│  opencode agents        - List agents                               │
+│  opencode mcp           - List MCP servers                          │
+└─────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────┐
+│ OPENBOT ORCHESTRATION                                               │
+├─────────────────────────────────────────────────────────────────────┤
+│  openbot init           - Initialize OpenBot                        │
+│  openbot run <agent>    - Run agent (researcher,coder,reasoner,    │
+│                           visionary,architect,reviewer,tester,      │
+│                           documenter,planner,executor,critic,       │
+│                           synthesizer, or custom)                   │
+│  openbot chain <agents> - Sequential chain                          │
+│  openbot parallel <agents> - Parallel execution                     │
+│  openbot debate <agents> - Multi-agent debate                       │
+│  openbot swarm <n> <agent> - Swarm execution                        │
+│  openbot review <file>  - Code review pipeline                      │
+│  openbot design <spec>  - Design session                            │
+│  openbot debug <error>  - Debug session                             │
+│  openbot pipeline <name> - Run workflow                             │
+│  openbot memory <op>    - Shared memory (set/get/list/delete)       │
+│  openbot context <op>   - Persistent context                        │
+│  openbot auto-plan <goal> - Auto-generate plan                      │
+│  openbot ensemble <agents> - Ensemble voting                        │
+│  openbot stats          - Statistics                                │
+│  openbot costs          - Cost breakdown                            │
+│  openbot workflow <cmd> - Advanced workflow engine                  │
+│  openbot marketplace <cmd> - Agent marketplace & plugins            │
+└─────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────┐
+│ ALERTING & MONITORING                                               │
+├─────────────────────────────────────────────────────────────────────┤
+│  alert check            - Check all alert rules                     │
+│  alert daemon           - Run alert daemon                          │
+│  alert list             - List alert rules                          │
+│  alert instances        - List alert instances                      │
+│  alert-rules <cmd>      - Advanced alert rules (see below)          │
+│  incident <cmd>         - Incident management                       │
+│  metrics                - Show metrics                              │
+│  perf                   - Performance tracker                       │
+│  daily-report           - Generate daily report                     │
+└─────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────┐
+│ BRIDGE V2 (OPENCODE ↔ OPENBOT)                                      │
+├─────────────────────────────────────────────────────────────────────┤
+│  bridge start             - Start bridge services                   │
+│  bridge stop              - Stop bridge services                    │
+│  bridge status            - Bridge status                           │
+│  bridge invoke <type:id>  - Bidirectional agent invocation          │
+│  bridge invoke-oc <id>    - Direct opencode invocation              │
+│  bridge invoke-ob <id>    - Direct openbot invocation               │
+│  bridge context-create    - Create shared context                   │
+│  bridge context-sync      - Sync context between agents             │
+│  bridge context-link      - Link contexts (CRDT)                    │
+│  bridge workflow map-reduce - Map-reduce workflow                   │
+│  bridge workflow pipeline - Pipeline workflow                       │
+│  bridge workflow swarm    - Swarm workflow                          │
+│  bridge workflow saga     - Saga workflow with compensation         │
+│  bridge workflow reactive - Reactive streams workflow               │
+│  bridge graphql           - Start GraphQL gateway                   │
+│  bridge websocket         - Start WebSocket server                  │
+│  bridge agents            - List registered agents                  │
+│  bridge workflows         - List workflows                          │
+│  bridge trace <id>        - Get trace details                       │
+│  bridge context <id>      - Get context details                     │
+└─────────────────────────────────────────────────────────────────────┘
+│  benchmark <model>      - Benchmark model                           │
+│  compare <a> <b>        - Compare models                            │
+│  cost-optimizer         - Optimize costs                            │
+│  circuit-breaker        - Circuit breaker status                    │
+│  anomaly-detect         - Detect anomalies                          │
+│  sla                    - SLA compliance                            │
+│  disaster-recovery      - DR validation                             │
+│  semantic-cache         - Semantic cache                            │
+│  bandit                 - Multi-armed bandit                        │
+│  slo                    - SLO monitoring                            │
+│  feature-flag           - Feature flags                             │
+│  canary                 - Canary deployments                        │
+│  transform              - Request/response transform                │
+│  experiment             - ML experiments                            │
+│  eval                   - Model evaluation                          │
+│  serve                  - Model serving                             │
+│  optimize               - Model optimization                        │
+│  finetune               - Fine-tuning                               │
+│  rag                    - RAG pipeline                              │
+│  agent                  - Multi-agent                               │
+│  guardrails             - Safety guardrails                         │
+│  modelcard              - Model cards                               │
+│  federated              - Federated learning                        │
+│  data                   - Data pipelines                            │
+│  chargeback             - Cost attribution                          │
+│  prompt-workbench       - Prompt engineering                        │
+│  model-pipeline         - Model deployment                          │
+│  model-registry         - Model registry                            │
+│  webhook                - Webhook management                        │
+│  rate-limit             - Rate limiting                             │
+│  tenant                 - Multi-tenancy                             │
+│  audit                  - Audit logging                             │
+│  policy                 - Policy engine                             │
+│  events                 - Event system                              │
+│  config-drift           - Config drift detection                    │
+│  security               - Security scanner                          │
+│  key-rotate             - API key rotation                          │
+│  quota                  - Usage quotas                              │
+│  cache                  - Response cache                            │
+│  smart-retry            - Smart failover                            │
+│  provider-score         - Provider scoring                          │
+│  model-discovery        - Model discovery                           │
+│  request-log            - Request logs                              │
+│  prompts                - Prompt templates                          │
+│  session                - Session tracking                          │
+│  resilience-test        - Chaos engineering                         │
+│  ab-test                - A/B testing                               │
+│  compare                - Model comparison                          │
+│  analytics              - Generate analytics                        │
+│  load-test              - Load testing                              │
+│  ml-router              - ML router                                 │
+│  reqlog                 - Request/response logging                  │
+│  benchmark-scheduler    - Scheduled benchmarks                      │
+│  cost-anomaly           - Cost anomalies                            │
+│  capability-matrix      - Capability matrix                         │
+│  deploy                 - Production deploy                         │
+│  integration-test       - Integration tests                         │
+│  graphql                - GraphQL API                               │
+│  middleware             - Gateway middleware                        │
+│  trace                  - Distributed tracing                       │
+│  plugin                 - Plugin system                             │
+│  completions            - Shell completions                         │
+│  capacity               - Capacity planning                         │
+│  logs                   - Log aggregator                            │
+│  dashboard-api          - Dashboard API                             │
+└─────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────┐
+│ ALERT RULES ENGINE (freellmapi-alert-rules)                         │
+├─────────────────────────────────────────────────────────────────────┤
+│  create <id> <name> <type> <condition>  - Create rule              │
+│  list                                    - List rules              │
+│  check [--daemon]                       - Check rules              │
+│  instances                              - List instances           │
+│  acknowledge <id>                       - Acknowledge alert        │
+│  resolve <id>                           - Resolve alert            │
+│  group-create <id> <name> <correlation> - Create correlation group │
+│  escalation-create <id> <name> <rules>  - Create escalation        │
+│  remediation-create <id> ...            - Create remediation       │
+│  webhook-create <id> <name> <url> ...   - Create webhook           │
+│  maintenance-create <id> ...            - Create maintenance       │
+│  silence-create <id> ...                - Create silence           │
+│  template-create <id> ...               - Create template          │
+│  template-instantiate <tmpl> <rule> ... - Instantiate from tmpl    │
+│  synthetic-create <id> ...              - Create synthetic check   │
+│  synthetic-daemon                       - Run synthetic daemon     │
+│  init-templates                         - Initialize default tmpls │
+└─────────────────────────────────────────────────────────────────────┘
+
+Examples:
+  # Quick start
+  freellmapi start
+  freellmapi status
+  
+  # Opencode
+  freellmapi opencode run coding "Write a Go HTTP server"
+  freellmapi opencode chain "reasoning,coding" "Design and implement cache"
+  
+  # OpenBot
+  freellmapi openbot init
+  freellmapi openbot run researcher "Analyze kubernetes patterns"
+  freellmapi openbot chain "planner,coder,reviewer" "Build REST API"
+  freellmapi openbot pipeline code-review file=main.go
+  
+  # Alerting
+  freellmapi alert-rules init-templates
+  freellmapi alert-rules template-instantiate high_error_rate my_rule '{"threshold":0.1}'
+  freellmapi alert check
+  
+  # Advanced
+  freellmapi router coding "Write tests"
+  freellmapi benchmark qwen3-coder-30-a3b-instruct
+  freellmapi cost-optimizer
+EOF
+}
+
+# Route to appropriate script
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+    # System
+    start) "$SYSTEM_DIR/scripts/start-all.sh" ;;
+    stop) "$SYSTEM_DIR/scripts/stop-all.sh" ;;
+    restart) "$SYSTEM_DIR/scripts/restart-all.sh" ;;
+    status) "$SYSTEM_DIR/scripts/status.sh" ;;
+    verify) freellmapi-verify ;;
+    test) freellmapi-test ;;
+    logs) freellmapi-logs "${1:-}" ;;
+    backup) freellmapi-backup ;;
+    restore) freellmapi-restore "$1" ;;
+    
+    # Opencode
+    opencode) "$SYSTEM_DIR/scripts/opencode-advanced.sh" "$@" ;;
+    
+    # OpenBot
+    openbot) "$SYSTEM_DIR/scripts/openbot-advanced.sh" "$@" ;;
+    openbot-workflow) "$SYSTEM_DIR/scripts/openbot-workflow-engine.sh" "$@" ;;
+    openbot-marketplace) "$SYSTEM_DIR/scripts/openbot-marketplace.sh" "$@" ;;
+    
+    # Bridge v2
+    bridge) "$SYSTEM_DIR/scripts/oc-ob-bridge-v2.sh" "$@" ;;
+    
+    # Alerting
+    alert) freellmapi-alert "$@" ;;
+    alert-rules) freellmapi-alert-rules "$@" ;;
+    incident) freellmapi-incident "$@" ;;
+    metrics) freellmapi-metrics "$@" ;;
+    perf) freellmapi-perf "$@" ;;
+    daily-report) freellmapi-daily-report "$@" ;;
+    
+    # Direct tool passthrough
+    *) 
+        # Try to find the tool
+        tool="$SYSTEM_DIR/bin/freellmapi-$cmd"
+        if [[ -f "$tool" ]]; then
+            exec "$tool" "$@"
+        else
+            # Try global
+            if command -v "freellmapi-$cmd" >/dev/null 2>&1; then
+                exec "freellmapi-$cmd" "$@"
+            else
+                echo "Unknown command: $cmd"
+                usage
+                exit 1
+            fi
+        fi
+        ;;
+esac

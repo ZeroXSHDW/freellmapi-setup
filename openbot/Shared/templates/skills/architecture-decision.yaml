@@ -1,0 +1,68 @@
+name: architecture-decision
+description: Architecture Decision Record (ADR) creation and evaluation skill
+version: "1.0"
+category: architecture
+
+triggers:
+  - "adr"
+  - "architecture decision"
+  - "design decision"
+  - "technical decision"
+
+steps:
+  - name: understand_context
+    description: Understand the problem context
+    prompt: |
+      Understand the architectural decision needed:
+      Problem: {{problem}}
+      Constraints: {{constraints}}
+      Requirements: {{requirements}}
+      
+      Identify: key stakeholders, timeline, reversibility, impact scope.
+  
+  - name: identify_options
+    description: Identify viable options
+    prompt: |
+      Generate viable architectural options for:
+      Problem: {{problem}}
+      Context: {{context}}
+      
+      For each option provide: description, pros, cons, risks, effort, cost, team fit.
+      Include at least 3 options (including status quo).
+  
+  - name: evaluate_options
+    description: Evaluate options against criteria
+    prompt: |
+      Evaluate options against criteria:
+      Options: {{options}}
+      Criteria: {{criteria}}
+      
+      Score each option 1-5 on each criterion. Weight criteria by importance.
+      Provide: decision matrix, recommended option, rationale.
+  
+  - name: document_adr
+    description: Document the Architecture Decision Record
+    prompt: |
+      Create ADR document:
+      Title: {{title}}
+      Status: {{status}}
+      Context: {{context}}
+      Decision: {{decision}}
+      Options: {{options}}
+      Evaluation: {{evaluation}}
+      Consequences: {{consequences}}
+      
+      Format as markdown ADR (Michael Nygard style).
+
+outputs:
+  - adr_document
+  - decision_matrix
+  - recommended_option
+
+parameters:
+  - name: criteria
+    description: Evaluation criteria
+    default: ["scalability", "maintainability", "cost", "team_expertise", "time_to_market", "risk"]
+  - name: require_consensus
+    description: Require team consensus
+    default: "true"

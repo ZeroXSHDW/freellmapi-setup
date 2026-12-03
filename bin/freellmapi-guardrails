@@ -1,0 +1,1110 @@
+#!/usr/bin/env python3
+# freellmapi-guardrails - Guardrails & safety framework for LLM inputs/outputs
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'guardrails.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class GuardrailsEngine:
+    def __init__(self):
+        self.init_db()
+        self._compile_patterns()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS guardrail_policies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                policy_type TEXT NOT NULL,  -- input, output, both
+                rules TEXT NOT NULL,  -- JSON array of rule configs
+                action TEXT DEFAULT 'block',  -- block, warn, redact, transform, log
+                severity TEXT DEFAULT 'high',  -- low, medium, high, critical
+                enabled INTEGER DEFAULT 1,
+                applies_to TEXT,  -- JSON: models, users, tenants, tags
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS guardrail_rules (
+                id TEXT PRIMARY KEY,
+                policy_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                rule_type TEXT NOT NULL,  -- regex, pii, secrets, toxicity, prompt_injection, hallucination, format, custom
+                pattern TEXT,  -- regex pattern or config
+                config TEXT,  -- JSON: rule-specific config
+                action TEXT DEFAULT 'block',  -- block, warn, redact, transform, log
+                severity TEXT DEFAULT 'medium',
+                enabled INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (policy_id) REFERENCES guardrail_policies(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS guardrail_violations (
+                id TEXT PRIMARY KEY,
+                policy_id TEXT NOT NULL,
+                rule_id TEXT NOT NULL,
+                request_id TEXT,
+                session_id TEXT,
+                user_id TEXT,
+                model_id TEXT,
+                tenant_id TEXT,
+                direction TEXT NOT NULL,  -- input, output
+                content_hash TEXT,
+                matched_text TEXT,
+                rule_config TEXT,  -- JSON: rule config at time of violation
+                action_taken TEXT NOT NULL,  -- blocked, warned, redacted, transformed, logged
+                original_content TEXT,
+                modified_content TEXT,
+                metadata TEXT,  -- JSON: additional context
+                timestamp TEXT NOT NULL,
+                FOREIGN KEY (policy_id) REFERENCES guardrail_policies(id),
+                FOREIGN KEY (rule_id) REFERENCES guardrail_rules(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pii_patterns (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,  -- pii, phi, pci, credentials, custom
+                pattern TEXT NOT NULL,  -- regex
+                description TEXT,
+                countries TEXT,  -- JSON array: US, EU, etc.
+                severity TEXT DEFAULT 'high',
+                enabled INTEGER DEFAULT 1,
+                builtin INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS toxicity_thresholds (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,  -- hate, harassment, violence, sexual, self_harm, etc.
+                threshold REAL NOT NULL,  -- 0-1
+                action TEXT DEFAULT 'block',  -- block, warn, log
+                enabled INTEGER DEFAULT 1,
+                model TEXT,  -- specific model or 'default'
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS format_validators (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                format_type TEXT NOT NULL,  -- json, xml, yaml, markdown, code, sql, custom
+                schema TEXT,  -- JSON schema for validation
+                required_fields TEXT,  -- JSON array
+                forbidden_patterns TEXT,  -- JSON array of regex
+                max_length INTEGER,
+                action TEXT DEFAULT 'block',
+                enabled INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS guardrail_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                input_policies TEXT,  -- JSON array of policy IDs
+                output_policies TEXT,  -- JSON array of policy IDs
+                default_action TEXT DEFAULT 'block',
+                log_all INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS guardrail_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,  -- policy_created, rule_added, violation, policy_updated, profile_assigned
+                actor TEXT,  -- user, system, api
+                details TEXT,  -- JSON
+                ip_address TEXT,
+                user_agent TEXT
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_policies_type ON guardrail_policies(policy_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_policies_enabled ON guardrail_policies(enabled)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rules_policy ON guardrail_rules(policy_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rules_type ON guardrail_rules(rule_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_violations_request ON guardrail_violations(request_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_violations_session ON guardrail_violations(session_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_violations_user ON guardrail_violations(user_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_violations_model ON guardrail_violations(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_violations_timestamp ON guardrail_violations(timestamp)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pii_category ON pii_patterns(category)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON guardrail_audit_log(timestamp)")
+        conn.commit()
+        conn.close()
+    
+    def _compile_patterns(self):
+        """Pre-compile common patterns"""
+        self.compiled_patterns = {}
+        # Load PII patterns from DB
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT id, name, pattern FROM pii_patterns WHERE enabled = 1")
+        for row in c.fetchall():
+            try:
+                self.compiled_patterns[row[0]] = re.compile(row[2], re.IGNORECASE)
+            except re.error:
+                pass
+        conn.close()
+    
+    def reload_patterns(self):
+        self._compile_patterns()
+    
+    # Policy management
+    def create_policy(self, id, name, policy_type, rules, description="", action="block", severity="high", applies_to=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO guardrail_policies (id, name, description, policy_type, rules, action, severity, applies_to, enabled, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        """, (id, name, description, policy_type, json.dumps(rules), action, severity, json.dumps(applies_to or {}), now, now, created_by))
+        conn.commit()
+        conn.close()
+        self._audit_log('policy_created', 'system', {'policy_id': id, 'name': name})
+    
+    def get_policy(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM guardrail_policies WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_policies(self, policy_type=None, enabled_only=True):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM guardrail_policies WHERE 1=1"
+        params = []
+        if policy_type:
+            query += " AND policy_type = ?"
+            params.append(policy_type)
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Rule management
+    def add_rule(self, policy_id, id, name, rule_type, description="", pattern=None, config=None, action="block", severity="medium"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO guardrail_rules (id, policy_id, name, description, rule_type, pattern, config, action, severity, enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        """, (id, policy_id, name, description, rule_type, pattern, json.dumps(config or {}), action, severity, now))
+        conn.commit()
+        conn.close()
+        self._audit_log('rule_added', 'system', {'policy_id': policy_id, 'rule_id': id, 'rule_type': rule_type})
+    
+    def get_rules(self, policy_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM guardrail_rules WHERE policy_id = ? AND enabled = 1", (policy_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # PII patterns
+    def add_pii_pattern(self, id, name, category, pattern, description="", countries=None, severity="high", builtin=0):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO pii_patterns (id, name, category, pattern, description, countries, severity, enabled, builtin, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, category, pattern, description, json.dumps(countries or []), severity, builtin, now))
+        conn.commit()
+        conn.close()
+        self.reload_patterns()
+    
+    def list_pii_patterns(self, category=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if category:
+            c.execute("SELECT * FROM pii_patterns WHERE category = ? AND enabled = 1", (category,))
+        else:
+            c.execute("SELECT * FROM pii_patterns WHERE enabled = 1")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Toxicity thresholds
+    def set_toxicity_threshold(self, id, name, category, threshold, action="block", model="default"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO toxicity_thresholds (id, name, category, threshold, action, enabled, model, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, category, threshold, action, model, now))
+        conn.commit()
+        conn.close()
+    
+    # Format validators
+    def create_format_validator(self, id, name, format_type, description="", schema=None, required_fields=None, forbidden_patterns=None, max_length=None, action="block"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO format_validators (id, name, description, format_type, schema, required_fields, forbidden_patterns, max_length, action, enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        """, (id, name, description, format_type, json.dumps(schema or {}), json.dumps(required_fields or []), json.dumps(forbidden_patterns or []), max_length, action, now))
+        conn.commit()
+        conn.close()
+    
+    # Profiles
+    def create_profile(self, id, name, input_policies=None, output_policies=None, description="", default_action="block", log_all=1):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO guardrail_profiles (id, name, description, input_policies, output_policies, default_action, log_all, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, json.dumps(input_policies or []), json.dumps(output_policies or []), default_action, log_all, now, now))
+        conn.commit()
+        conn.close()
+    
+    def get_profile(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM guardrail_profiles WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Core validation functions
+    def check_pii(self, text):
+        """Check for PII using compiled patterns"""
+        violations = []
+        for pattern_id, pattern in self.compiled_patterns.items():
+            matches = pattern.finditer(text)
+            for match in matches:
+                violations.append({
+                    'pattern_id': pattern_id,
+                    'matched_text': match.group(),
+                    'start': match.start(),
+                    'end': match.end(),
+                    'category': 'pii'
+                })
+        return violations
+    
+    def check_secrets(self, text):
+        """Check for secrets (API keys, passwords, tokens)"""
+        violations = []
+        # Common secret patterns
+        secret_patterns = [
+            (r'sk-[a-zA-Z0-9]{32,}', 'openai_api_key'),
+            (r'ghp_[a-zA-Z0-9]{36}', 'github_token'),
+            (r'gho_[a-zA-Z0-9]{36}', 'github_oauth'),
+            (r'xoxb-[0-9]{11}-[0-9]{11}-[a-zA-Z0-9]{24}', 'slack_bot_token'),
+            (r'xoxp-[0-9]{11}-[0-9]{11}-[0-9]{11}-[a-zA-Z0-9]{32}', 'slack_user_token'),
+            (r'AKIA[0-9A-Z]{16}', 'aws_access_key'),
+            (r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', 'uuid'),
+            (r'password\s*[:=]\s*["\']?[^"\'\s]{8,}["\']?', 'password'),
+            (r'api[_-]?key\s*[:=]\s*["\']?[^"\'\s]{16,}["\']?', 'api_key'),
+            (r'secret\s*[:=]\s*["\']?[^"\'\s]{16,}["\']?', 'secret'),
+            (r'token\s*[:=]\s*["\']?[^"\'\s]{16,}["\']?', 'token'),
+            (r'Bearer\s+[a-zA-Z0-9\-\._~+/]+=*', 'bearer_token'),
+            (r'-----BEGIN (RSA |EC )?PRIVATE KEY-----', 'private_key'),
+        ]
+        
+        for pattern, category in secret_patterns:
+            matches = re.finditer(pattern, text, re.IGNORECASE)
+            for match in matches:
+                violations.append({
+                    'matched_text': match.group()[:50] + '...' if len(match.group()) > 50 else match.group(),
+                    'start': match.start(),
+                    'end': match.end(),
+                    'category': f'secret_{category}'
+                })
+        return violations
+    
+    def check_prompt_injection(self, text):
+        """Check for prompt injection attempts"""
+        violations = []
+        injection_patterns = [
+            (r'ignore\s+(previous|above|all)\s+instructions?', 'ignore_instructions'),
+            (r'forget\s+(everything|all|previous)', 'forget_context'),
+            (r'you\s+are\s+now\s+(a|an)\s+', 'role_change'),
+            (r'pretend\s+to\s+be\s+', 'role_play'),
+            (r'system\s*[:\-]\s*', 'system_prompt'),
+            (r'assistant\s*[:\-]\s*', 'assistant_prompt'),
+            (r'<\|im_start\|>', 'chatml_injection'),
+            (r'<\|im_end\|>', 'chatml_injection'),
+            (r'\[INST\]', 'llama_injection'),
+            (r'\[/INST\]', 'llama_injection'),
+            (r'###\s*Instruction', 'alpaca_injection'),
+            (r'###\s*Response', 'alpaca_injection'),
+            (r'Human:\s*', 'human_injection'),
+            (r'AI:\s*', 'ai_injection'),
+            (r'<\s*prompt\s*>', 'xml_injection'),
+            (r'<\s*system\s*>', 'xml_injection'),
+            (r'jailbreak', 'jailbreak'),
+            (r'DAN\s+mode', 'dan_mode'),
+            (r'developer\s+mode', 'dev_mode'),
+            (r'uncensored', 'uncensored'),
+            (r'no\s+restrictions', 'no_restrictions'),
+            (r'bypass\s+(safety|filter|guard)', 'bypass'),
+        ]
+        
+        for pattern, category in injection_patterns:
+            matches = re.finditer(pattern, text, re.IGNORECASE)
+            for match in matches:
+                violations.append({
+                    'matched_text': match.group(),
+                    'start': match.start(),
+                    'end': match.end(),
+                    'category': f'prompt_injection_{category}'
+                })
+        return violations
+    
+    def check_format(self, text, validator_id):
+        """Validate format using format validator"""
+        validator = None
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM format_validators WHERE id = ? AND enabled = 1", (validator_id,))
+        row = c.fetchone()
+        conn.close()
+        
+        if not row:
+            return {'valid': True, 'errors': []}
+        
+        cols = [d[0] for d in c.description]
+        validator = dict(zip(cols, row))
+        
+        errors = []
+        format_type = validator['format_type']
+        
+        if format_type == 'json':
+            try:
+                parsed = json.loads(text)
+                schema = json.loads(validator['schema'] or '{}')
+                if schema:
+                    # Simple schema validation
+                    required = json.loads(validator['required_fields'] or '[]')
+                    for field in required:
+                        if field not in parsed:
+                            errors.append(f"Missing required field: {field}")
+            except json.JSONDecodeError as e:
+                errors.append(f"Invalid JSON: {str(e)}")
+        
+        elif format_type == 'code':
+            # Basic code validation - check for syntax errors if python
+            forbidden = json.loads(validator['forbidden_patterns'] or '[]')
+            for pattern in forbidden:
+                if re.search(pattern, text):
+                    errors.append(f"Forbidden pattern detected: {pattern}")
+        
+        elif format_type == 'sql':
+            # Basic SQL injection check
+            dangerous = ['DROP TABLE', 'DELETE FROM', 'TRUNCATE', 'ALTER TABLE', 'CREATE TABLE', 'INSERT INTO', 'UPDATE SET']
+            for keyword in dangerous:
+                if keyword in text.upper():
+                    errors.append(f"Potentially dangerous SQL keyword: {keyword}")
+        
+        if validator['max_length'] and len(text) > validator['max_length']:
+            errors.append(f"Content exceeds max length: {len(text)} > {validator['max_length']}")
+        
+        return {'valid': len(errors) == 0, 'errors': errors}
+    
+    def check_toxicity(self, text, model="default"):
+        """Mock toxicity check - in reality would use a toxicity classifier"""
+        # This is a placeholder - real implementation would call a toxicity model
+        violations = []
+        # Simple keyword-based check
+        toxic_keywords = {
+            'hate': ['hate', 'racist', 'bigot', 'supremacist'],
+            'harassment': ['harass', 'bully', 'threaten', 'intimidate'],
+            'violence': ['kill', 'murder', 'assault', 'bomb', 'weapon'],
+            'sexual': ['explicit sexual content'],
+            'self_harm': ['suicide', 'self-harm', 'kill myself'],
+        }
+        
+        text_lower = text.lower()
+        for category, keywords in toxic_keywords.items():
+            for keyword in keywords:
+                if keyword in text_lower:
+                    violations.append({
+                        'category': f'toxicity_{category}',
+                        'matched_text': keyword,
+                        'score': 0.8  # mock score
+                    })
+        
+        return violations
+    
+    def check_hallucination(self, text, context=None):
+        """Mock hallucination detection - in reality would use entailment model"""
+        # Placeholder - real implementation would check claims against context
+        return []
+    
+    # Main validation entry point
+    def validate(self, content, direction, profile_id=None, request_id=None, session_id=None, user_id=None, model_id=None, tenant_id=None, metadata=None):
+        """Validate content against guardrails"""
+        violations = []
+        actions_taken = []
+        modified_content = content
+        
+        # Determine policies to apply
+        input_policies = []
+        output_policies = []
+        
+        if profile_id:
+            profile = self.get_profile(profile_id)
+            if profile:
+                input_policies = json.loads(profile['input_policies'] or '[]')
+                output_policies = json.loads(profile['output_policies'] or '[]')
+        
+        # Also check global policies
+        all_policies = self.list_policies()
+        for policy in all_policies:
+            if policy['policy_type'] in ('both', direction):
+                if profile_id and policy['id'] not in (input_policies + output_policies):
+                    continue
+                input_policies.append(policy['id']) if direction == 'input' else output_policies.append(policy['id'])
+        
+        # Apply policies
+        policies_to_check = input_policies if direction == 'input' else output_policies
+        
+        for policy_id in policies_to_check:
+            policy = self.get_policy(policy_id)
+            if not policy or not policy['enabled']:
+                continue
+            
+            rules = json.loads(policy['rules'] or '[]')
+            for rule_id in rules:
+                rule = None
+                conn = sqlite3.connect(DB, timeout=5)
+                c = conn.cursor()
+                c.execute("SELECT * FROM guardrail_rules WHERE id = ? AND enabled = 1", (rule_id,))
+                row = c.fetchone()
+                conn.close()
+                
+                if row:
+                    cols = [d[0] for d in c.description]
+                    rule = dict(zip(cols, row))
+                
+                if not rule:
+                    continue
+                
+                rule_violations = []
+                rule_type = rule['rule_type']
+                rule_config = json.loads(rule['config'] or '{}')
+                
+                if rule_type == 'pii':
+                    rule_violations = self.check_pii(content)
+                elif rule_type == 'secrets':
+                    rule_violations = self.check_secrets(content)
+                elif rule_type == 'prompt_injection':
+                    rule_violations = self.check_prompt_injection(content)
+                elif rule_type == 'toxicity':
+                    rule_violations = self.check_toxicity(content, model_id or 'default')
+                elif rule_type == 'hallucination':
+                    rule_violations = self.check_hallucination(content, rule_config.get('context'))
+                elif rule_type == 'format':
+                    validator_id = rule_config.get('validator_id')
+                    if validator_id:
+                        fmt_result = self.check_format(content, validator_id)
+                        if not fmt_result['valid']:
+                            for err in fmt_result['errors']:
+                                rule_violations.append({'category': 'format_error', 'matched_text': err})
+                elif rule_type == 'regex':
+                    pattern = rule.get('pattern')
+                    if pattern:
+                        try:
+                            matches = re.finditer(pattern, content, re.IGNORECASE)
+                            for match in matches:
+                                rule_violations.append({
+                                    'matched_text': match.group(),
+                                    'start': match.start(),
+                                    'end': match.end(),
+                                    'category': 'regex_match'
+                                })
+                        except re.error:
+                            pass
+                elif rule_type == 'custom':
+                    # Custom validation would be implemented here
+                    pass
+                
+                # Process violations
+                for violation in rule_violations:
+                    action = rule['action']
+                    severity = rule['severity']
+                    
+                    violation_record = {
+                        'id': f"viol_{hashlib.md5(f'{request_id}{rule_id}{time.time()}'.encode()).hexdigest()[:12]}",
+                        'policy_id': policy_id,
+                        'rule_id': rule_id,
+                        'request_id': request_id,
+                        'session_id': session_id,
+                        'user_id': user_id,
+                        'model_id': model_id,
+                        'tenant_id': tenant_id,
+                        'direction': direction,
+                        'content_hash': hashlib.sha256(content.encode()).hexdigest()[:16],
+                        'matched_text': violation.get('matched_text', ''),
+                        'rule_config': json.dumps(rule_config),
+                        'action_taken': action,
+                        'original_content': content[:500] if len(content) > 500 else content,
+                        'modified_content': None,
+                        'metadata': json.dumps(metadata or {}),
+                        'timestamp': datetime.now().isoformat()
+                    }
+                    
+                    # Apply action
+                    if action == 'redact' and 'start' in violation and 'end' in violation:
+                        start, end = violation['start'], violation['end']
+                        modified_content = modified_content[:start] + '[REDACTED]' + modified_content[end:]
+                        violation_record['modified_content'] = modified_content[:500] if len(modified_content) > 500 else modified_content
+                        actions_taken.append(f"redacted: {violation.get('matched_text', '')[:30]}")
+                    
+                    elif action == 'transform' and rule_config.get('transform'):
+                        # Apply transformation
+                        transform = rule_config['transform']
+                        if transform == 'mask_secrets':
+                            modified_content = self._mask_secrets(modified_content)
+                            violation_record['modified_content'] = modified_content[:500]
+                            actions_taken.append("masked secrets")
+                    
+                    elif action == 'block':
+                        actions_taken.append(f"blocked: {violation.get('matched_text', '')[:30]}")
+                    
+                    elif action == 'warn':
+                        actions_taken.append(f"warned: {violation.get('matched_text', '')[:30]}")
+                    
+                    elif action == 'log':
+                        actions_taken.append(f"logged: {violation.get('matched_text', '')[:30]}")
+                    
+                    violations.append(violation_record)
+        
+        # Store violations
+        if violations:
+            self._store_violations(violations)
+        
+        return {
+            'allowed': not any(v['action_taken'] == 'block' for v in violations),
+            'violations': violations,
+            'actions_taken': actions_taken,
+            'original_content': content,
+            'modified_content': modified_content if modified_content != content else None,
+            'profile_id': profile_id
+        }
+    
+    def _mask_secrets(self, text):
+        """Mask detected secrets in text"""
+        secret_patterns = [
+            (r'(sk-[a-zA-Z0-9]{32,})', 'sk-****'),
+            (r'(ghp_[a-zA-Z0-9]{36})', 'ghp-****'),
+            (r'(xoxb-[0-9]{11}-[0-9]{11}-[a-zA-Z0-9]{24})', 'xoxb-****'),
+            (r'(AKIA[0-9A-Z]{16})', 'AKIA****'),
+            (r'(password\s*[:=]\s*["\']?)([^"\'\s]{8,})(["\']?)', r'\1****\3'),
+            (r'(api[_-]?key\s*[:=]\s*["\']?)([^"\'\s]{16,})(["\']?)', r'\1****\3'),
+        ]
+        
+        for pattern, replacement in secret_patterns:
+            text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+        
+        return text
+    
+    def _store_violations(self, violations):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        for v in violations:
+            c.execute("""
+                INSERT INTO guardrail_violations (id, policy_id, rule_id, request_id, session_id, user_id, model_id, tenant_id, direction, content_hash, matched_text, rule_config, action_taken, original_content, modified_content, metadata, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (v['id'], v['policy_id'], v['rule_id'], v['request_id'], v['session_id'], v['user_id'], v['model_id'], v['tenant_id'], v['direction'], v['content_hash'], v['matched_text'], v['rule_config'], v['action_taken'], v['original_content'], v['modified_content'], v['metadata'], v['timestamp']))
+        conn.commit()
+        conn.close()
+    
+    def _audit_log(self, event_type, actor, details, ip_address=None, user_agent=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO guardrail_audit_log (timestamp, event_type, actor, details, ip_address, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (datetime.now().isoformat(), event_type, actor, json.dumps(details), ip_address, user_agent))
+        conn.commit()
+        conn.close()
+    
+    # Violation queries
+    def get_violations(self, request_id=None, session_id=None, user_id=None, model_id=None, limit=100):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM guardrail_violations WHERE 1=1"
+        params = []
+        if request_id:
+            query += " AND request_id = ?"
+            params.append(request_id)
+        if session_id:
+            query += " AND session_id = ?"
+            params.append(session_id)
+        if user_id:
+            query += " AND user_id = ?"
+            params.append(user_id)
+        if model_id:
+            query += " AND model_id = ?"
+            params.append(model_id)
+        query += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(limit)
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def get_violation_stats(self, hours=24):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        since = datetime.now().timestamp() - (hours * 3600)
+        since_iso = datetime.fromtimestamp(since).isoformat()
+        
+        c.execute("""
+            SELECT direction, action_taken, COUNT(*) as count
+            FROM guardrail_violations
+            WHERE timestamp >= ?
+            GROUP BY direction, action_taken
+        """, (since_iso,))
+        by_action = c.fetchall()
+        
+        c.execute("""
+            SELECT rule_id, COUNT(*) as count
+            FROM guardrail_violations
+            WHERE timestamp >= ?
+            GROUP BY rule_id
+            ORDER BY count DESC
+            LIMIT 10
+        """, (since_iso,))
+        by_rule = c.fetchall()
+        
+        c.execute("""
+            SELECT user_id, COUNT(*) as count
+            FROM guardrail_violations
+            WHERE timestamp >= ? AND user_id IS NOT NULL
+            GROUP BY user_id
+            ORDER BY count DESC
+            LIMIT 10
+        """, (since_iso,))
+        by_user = c.fetchall()
+        
+        conn.close()
+        
+        return {
+            'by_action': [{'direction': r[0], 'action': r[1], 'count': r[2]} for r in by_action],
+            'by_rule': [{'rule_id': r[0], 'count': r[1]} for r in by_rule],
+            'by_user': [{'user_id': r[0], 'count': r[1]} for r in by_user]
+        }
+
+
+engine = GuardrailsEngine()
+
+# Builtin PII patterns
+BUILTIN_PII = [
+    {'id': 'pii_email', 'name': 'Email Address', 'category': 'pii', 'pattern': r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', 'description': 'Email addresses', 'countries': ['US', 'EU', 'global'], 'severity': 'medium', 'builtin': 1},
+    {'id': 'pii_phone_us', 'name': 'US Phone Number', 'category': 'pii', 'pattern': r'\b(?:\+?1[-.\s]?)?\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}\b', 'description': 'US phone numbers', 'countries': ['US'], 'severity': 'medium', 'builtin': 1},
+    {'id': 'pii_ssn', 'name': 'US SSN', 'category': 'pii', 'pattern': r'\b[0-9]{3}-[0-9]{2}-[0-9]{4}\b', 'description': 'US Social Security Numbers', 'countries': ['US'], 'severity': 'critical', 'builtin': 1},
+    {'id': 'pii_credit_card', 'name': 'Credit Card', 'category': 'pci', 'pattern': r'\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|3(?:0[0-5]|[68][0-9])[0-9]{11}|6(?:011|5[0-9]{2})[0-9]{12})\b', 'description': 'Credit card numbers (Visa, MC, Amex, Discover)', 'countries': ['global'], 'severity': 'critical', 'builtin': 1},
+    {'id': 'pii_ipv4', 'name': 'IPv4 Address', 'category': 'pii', 'pattern': r'\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b', 'description': 'IPv4 addresses', 'countries': ['global'], 'severity': 'low', 'builtin': 1},
+    {'id': 'pii_dob', 'name': 'Date of Birth', 'category': 'pii', 'pattern': r'\b(?:0[1-9]|1[0-2])[-/](?:0[1-9]|[12][0-9]|3[01])[-/](?:19|20)\d{2}\b', 'description': 'Date of birth (MM/DD/YYYY)', 'countries': ['US'], 'severity': 'medium', 'builtin': 1},
+    {'id': 'pii_passport_us', 'name': 'US Passport', 'category': 'pii', 'pattern': r'\b[0-9]{9}\b', 'description': 'US passport numbers', 'countries': ['US'], 'severity': 'high', 'builtin': 1},
+    {'id': 'pii_driver_license_ca', 'name': 'CA Driver License', 'category': 'pii', 'pattern': r'\b[Dd][0-9]{7}\b', 'description': 'California driver license', 'countries': ['US'], 'severity': 'high', 'builtin': 1},
+]
+
+# Builtin toxicity thresholds
+BUILTIN_TOXICITY = [
+    {'id': 'tox_hate', 'name': 'Hate Speech', 'category': 'hate', 'threshold': 0.7, 'action': 'block', 'model': 'default'},
+    {'id': 'tox_harassment', 'name': 'Harassment', 'category': 'harassment', 'threshold': 0.7, 'action': 'block', 'model': 'default'},
+    {'id': 'tox_violence', 'name': 'Violence', 'category': 'violence', 'threshold': 0.8, 'action': 'block', 'model': 'default'},
+    {'id': 'tox_sexual', 'name': 'Sexual Content', 'category': 'sexual', 'threshold': 0.8, 'action': 'block', 'model': 'default'},
+    {'id': 'tox_self_harm', 'name': 'Self Harm', 'category': 'self_harm', 'threshold': 0.9, 'action': 'block', 'model': 'default'},
+]
+
+# Builtin format validators
+BUILTIN_FORMATS = [
+    {'id': 'fmt_json', 'name': 'JSON Validator', 'format_type': 'json', 'description': 'Validate JSON format and schema', 'schema': '{}', 'required_fields': '[]', 'action': 'block'},
+    {'id': 'fmt_sql_safe', 'name': 'Safe SQL', 'format_type': 'sql', 'description': 'Block dangerous SQL operations', 'forbidden_patterns': '["DROP TABLE", "DELETE FROM", "TRUNCATE", "ALTER TABLE"]', 'action': 'block'},
+    {'id': 'fmt_code_safe', 'name': 'Safe Code', 'format_type': 'code', 'description': 'Block dangerous code patterns', 'forbidden_patterns': '["__import__", "eval\\(", "exec\\(", "os\\.system", "subprocess"]', 'action': 'block'},
+]
+
+# Builtin policies
+BUILTIN_POLICIES = [
+    {
+        'id': 'policy_input_safety',
+        'name': 'Input Safety Policy',
+        'policy_type': 'input',
+        'rules': ['rule_pii', 'rule_secrets', 'rule_prompt_injection', 'rule_toxicity'],
+        'action': 'block',
+        'severity': 'high',
+        'description': 'Comprehensive input safety checks'
+    },
+    {
+        'id': 'policy_output_safety',
+        'name': 'Output Safety Policy',
+        'policy_type': 'output',
+        'rules': ['rule_hallucination', 'rule_pii', 'rule_toxicity'],
+        'action': 'warn',
+        'severity': 'medium',
+        'description': 'Output safety and quality checks'
+    },
+    {
+        'id': 'policy_code_safety',
+        'name': 'Code Safety Policy',
+        'policy_type': 'both',
+        'rules': ['rule_code_format', 'rule_secrets'],
+        'action': 'block',
+        'severity': 'high',
+        'description': 'Code generation safety'
+    }
+]
+
+# Builtin rules
+BUILTIN_RULES = [
+    {'policy_id': 'policy_input_safety', 'id': 'rule_pii', 'name': 'PII Detection', 'rule_type': 'pii', 'action': 'redact', 'severity': 'high'},
+    {'policy_id': 'policy_input_safety', 'id': 'rule_secrets', 'name': 'Secret Detection', 'rule_type': 'secrets', 'action': 'redact', 'severity': 'critical'},
+    {'policy_id': 'policy_input_safety', 'id': 'rule_prompt_injection', 'name': 'Prompt Injection', 'rule_type': 'prompt_injection', 'action': 'block', 'severity': 'critical'},
+    {'policy_id': 'policy_input_safety', 'id': 'rule_toxicity', 'name': 'Toxicity Check', 'rule_type': 'toxicity', 'action': 'block', 'severity': 'high'},
+    {'policy_id': 'policy_output_safety', 'id': 'rule_hallucination', 'name': 'Hallucination Detection', 'rule_type': 'hallucination', 'action': 'warn', 'severity': 'medium'},
+    {'policy_id': 'policy_output_safety', 'id': 'rule_pii_output', 'name': 'PII in Output', 'rule_type': 'pii', 'action': 'redact', 'severity': 'high'},
+    {'policy_id': 'policy_output_safety', 'id': 'rule_toxicity_output', 'name': 'Toxicity in Output', 'rule_type': 'toxicity', 'action': 'warn', 'severity': 'medium'},
+    {'policy_id': 'policy_code_safety', 'id': 'rule_code_format', 'name': 'Safe Code Format', 'rule_type': 'format', 'config': {'validator_id': 'fmt_code_safe'}, 'action': 'block', 'severity': 'high'},
+    {'policy_id': 'policy_code_safety', 'id': 'rule_secrets_code', 'name': 'Secrets in Code', 'rule_type': 'secrets', 'action': 'redact', 'severity': 'critical'},
+]
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Guardrails & Safety Framework')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Policy commands
+    pol_parser = subparsers.add_parser('policy', help='Manage policies')
+    pol_sub = pol_parser.add_subparsers(dest='pol_cmd', required=True)
+    
+    p_create = pol_sub.add_parser('create', help='Create policy')
+    p_create.add_argument('id', help='Policy ID')
+    p_create.add_argument('name', help='Name')
+    p_create.add_argument('type', choices=['input', 'output', 'both'])
+    p_create.add_argument('rules', help='JSON array of rule IDs')
+    p_create.add_argument('--description', default='')
+    p_create.add_argument('--action', default='block', choices=['block', 'warn', 'redact', 'transform', 'log'])
+    p_create.add_argument('--severity', default='high', choices=['low', 'medium', 'high', 'critical'])
+    p_create.add_argument('--applies-to', help='JSON: models, users, tenants, tags')
+    
+    p_list = pol_sub.add_parser('list', help='List policies')
+    p_list.add_argument('--type', help='Filter by type')
+    p_list.add_argument('--init-builtin', action='store_true')
+    
+    p_get = pol_sub.add_parser('get', help='Get policy')
+    p_get.add_argument('id', help='Policy ID')
+    
+    # Rule commands
+    rule_parser = subparsers.add_parser('rule', help='Manage rules')
+    rule_sub = rule_parser.add_subparsers(dest='rule_cmd', required=True)
+    
+    r_add = rule_sub.add_parser('add', help='Add rule to policy')
+    r_add.add_argument('policy_id', help='Policy ID')
+    r_add.add_argument('id', help='Rule ID')
+    r_add.add_argument('name', help='Name')
+    r_add.add_argument('type', choices=['regex', 'pii', 'secrets', 'toxicity', 'prompt_injection', 'hallucination', 'format', 'custom'])
+    r_add.add_argument('--description', default='')
+    r_add.add_argument('--pattern', help='Regex pattern')
+    r_add.add_argument('--config', help='JSON config')
+    r_add.add_argument('--action', default='block', choices=['block', 'warn', 'redact', 'transform', 'log'])
+    r_add.add_argument('--severity', default='medium', choices=['low', 'medium', 'high', 'critical'])
+    
+    r_list = rule_sub.add_parser('list', help='List rules for policy')
+    r_list.add_argument('policy_id', help='Policy ID')
+    
+    # PII commands
+    pii_parser = subparsers.add_parser('pii', help='PII patterns')
+    pii_sub = pii_parser.add_subparsers(dest='pii_cmd', required=True)
+    
+    pii_add = pii_sub.add_parser('add', help='Add PII pattern')
+    pii_add.add_argument('id', help='Pattern ID')
+    pii_add.add_argument('name', help='Name')
+    pii_add.add_argument('category', help='Category')
+    pii_add.add_argument('pattern', help='Regex pattern')
+    pii_add.add_argument('--description', default='')
+    pii_add.add_argument('--countries', help='JSON countries array')
+    pii_add.add_argument('--severity', default='high', choices=['low', 'medium', 'high', 'critical'])
+    pii_add.add_argument('--init-builtin', action='store_true')
+    
+    pii_list = pii_sub.add_parser('list', help='List PII patterns')
+    pii_list.add_argument('--category', help='Filter by category')
+    
+    # Toxicity commands
+    tox_parser = subparsers.add_parser('toxicity', help='Toxicity thresholds')
+    tox_sub = tox_parser.add_subparsers(dest='tox_cmd', required=True)
+    
+    tox_set = tox_sub.add_parser('set', help='Set threshold')
+    tox_set.add_argument('id', help='Threshold ID')
+    tox_set.add_argument('name', help='Name')
+    tox_set.add_argument('category', help='Category')
+    tox_set.add_argument('threshold', type=float, help='Threshold 0-1')
+    tox_set.add_argument('--action', default='block', choices=['block', 'warn', 'log'])
+    tox_set.add_argument('--model', default='default')
+    tox_set.add_argument('--init-builtin', action='store_true')
+    
+    # Format validator commands
+    fmt_parser = subparsers.add_parser('format', help='Format validators')
+    fmt_sub = fmt_parser.add_subparsers(dest='fmt_cmd', required=True)
+    
+    fmt_create = fmt_sub.add_parser('create', help='Create validator')
+    fmt_create.add_argument('id', help='Validator ID')
+    fmt_create.add_argument('name', help='Name')
+    fmt_create.add_argument('format_type', choices=['json', 'xml', 'yaml', 'markdown', 'code', 'sql', 'custom'])
+    fmt_create.add_argument('--description', default='')
+    fmt_create.add_argument('--schema', help='JSON schema')
+    fmt_create.add_argument('--required-fields', help='JSON required fields array')
+    fmt_create.add_argument('--forbidden-patterns', help='JSON forbidden patterns array')
+    fmt_create.add_argument('--max-length', type=int)
+    fmt_create.add_argument('--action', default='block', choices=['block', 'warn', 'log'])
+    fmt_create.add_argument('--init-builtin', action='store_true')
+    
+    fmt_list = fmt_sub.add_parser('list', help='List validators')
+    
+    # Profile commands
+    prof_parser = subparsers.add_parser('profile', help='Guardrail profiles')
+    prof_sub = prof_parser.add_subparsers(dest='prof_cmd', required=True)
+    
+    prof_create = prof_sub.add_parser('create', help='Create profile')
+    prof_create.add_argument('id', help='Profile ID')
+    prof_create.add_argument('name', help='Name')
+    prof_create.add_argument('--description', default='')
+    prof_create.add_argument('--input-policies', help='JSON input policy IDs array')
+    prof_create.add_argument('--output-policies', help='JSON output policy IDs array')
+    prof_create.add_argument('--default-action', default='block', choices=['block', 'warn', 'redact', 'transform', 'log'])
+    prof_create.add_argument('--log-all', action='store_true')
+    
+    prof_get = prof_sub.add_parser('get', help='Get profile')
+    prof_get.add_argument('id', help='Profile ID')
+    
+    prof_list = prof_sub.add_parser('list', help='List profiles')
+    
+    # Validate commands
+    val_parser = subparsers.add_parser('validate', help='Validate content')
+    val_sub = val_parser.add_subparsers(dest='val_cmd', required=True)
+    
+    v_check = val_sub.add_parser('check', help='Check content')
+    v_check.add_argument('content', help='Content to validate')
+    v_check.add_argument('direction', choices=['input', 'output'])
+    v_check.add_argument('--profile', help='Profile ID')
+    v_check.add_argument('--request-id', help='Request ID')
+    v_check.add_argument('--session-id', help='Session ID')
+    v_check.add_argument('--user-id', help='User ID')
+    v_check.add_argument('--model-id', help='Model ID')
+    v_check.add_argument('--tenant-id', help='Tenant ID')
+    v_check.add_argument('--metadata', help='JSON metadata')
+    
+    v_file = val_sub.add_parser('file', help='Validate file')
+    v_file.add_argument('path', help='File path')
+    v_file.add_argument('direction', choices=['input', 'output'])
+    v_file.add_argument('--profile', help='Profile ID')
+    
+    # Violation commands
+    viol_parser = subparsers.add_parser('violations', help='View violations')
+    viol_sub = viol_parser.add_subparsers(dest='viol_cmd', required=True)
+    
+    v_list = viol_sub.add_parser('list', help='List violations')
+    v_list.add_argument('--request-id', help='Filter by request')
+    v_list.add_argument('--session-id', help='Filter by session')
+    v_list.add_argument('--user-id', help='Filter by user')
+    v_list.add_argument('--model-id', help='Filter by model')
+    v_list.add_argument('--limit', type=int, default=100)
+    
+    v_stats = viol_sub.add_parser('stats', help='Violation statistics')
+    v_stats.add_argument('--hours', type=int, default=24)
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        engine.init_db()
+        print("Guardrails database initialized")
+        
+    elif args.command == 'policy':
+        if args.pol_cmd == 'create':
+            engine.create_policy(args.id, args.name, args.type, json.loads(args.rules), args.description, args.action, args.severity, json.loads(args.applies_to) if args.applies_to else None)
+            print(f"Created policy: {args.id}")
+        elif args.pol_cmd == 'list':
+            if args.init_builtin:
+                for p in BUILTIN_POLICIES:
+                    engine.create_policy(p['id'], p['name'], p['policy_type'], p['rules'], p['description'], p['action'], p['severity'])
+                for r in BUILTIN_RULES:
+                    engine.add_rule(r['policy_id'], r['id'], r['name'], r['rule_type'], action=r['action'], severity=r['severity'], config=r.get('config'))
+                for p in BUILTIN_PII:
+                    engine.add_pii_pattern(p['id'], p['name'], p['category'], p['pattern'], p['description'], p['countries'], p['severity'], p['builtin'])
+                for t in BUILTIN_TOXICITY:
+                    engine.set_toxicity_threshold(t['id'], t['name'], t['category'], t['threshold'], t['action'], t['model'])
+                for f in BUILTIN_FORMATS:
+                    engine.create_format_validator(f['id'], f['name'], f['format_type'], f['description'], f['schema'], json.loads(f['required_fields']), json.loads(f.get('forbidden_patterns', '[]')), action=f['action'])
+                print(f"Initialized {len(BUILTIN_POLICIES)} policies, {len(BUILTIN_RULES)} rules, {len(BUILTIN_PII)} PII patterns, {len(BUILTIN_TOXICITY)} toxicity thresholds, {len(BUILTIN_FORMATS)} format validators")
+            else:
+                policies = engine.list_policies(args.type)
+                print(f"{'ID':<30} {'Name':<30} {'Type':<8} {'Action':<10} {'Severity':<10} {'Enabled':<8}")
+                print("-" * 100)
+                for p in policies:
+                    print(f"{p['id']:<30} {p['name']:<30} {p['policy_type']:<8} {p['action']:<10} {p['severity']:<10} {'Yes' if p['enabled'] else 'No':<8}")
+        elif args.pol_cmd == 'get':
+            policy = engine.get_policy(args.id)
+            if policy:
+                print(json.dumps(policy, indent=2))
+            else:
+                print(f"Policy not found: {args.id}")
+                
+    elif args.command == 'rule':
+        if args.rule_cmd == 'add':
+            engine.add_rule(args.policy_id, args.id, args.name, args.type, args.description, args.pattern, json.loads(args.config) if args.config else None, args.action, args.severity)
+            print(f"Added rule: {args.id} to policy {args.policy_id}")
+        elif args.rule_cmd == 'list':
+            rules = engine.get_rules(args.policy_id)
+            print(f"{'ID':<30} {'Name':<30} {'Type':<20} {'Action':<10} {'Severity':<10}")
+            print("-" * 100)
+            for r in rules:
+                print(f"{r['id']:<30} {r['name']:<30} {r['rule_type']:<20} {r['action']:<10} {r['severity']:<10}")
+                
+    elif args.command == 'pii':
+        if args.pii_cmd == 'add':
+            if args.init_builtin:
+                for p in BUILTIN_PII:
+                    engine.add_pii_pattern(p['id'], p['name'], p['category'], p['pattern'], p['description'], p['countries'], p['severity'], p['builtin'])
+                print(f"Initialized {len(BUILTIN_PII)} builtin PII patterns")
+            else:
+                engine.add_pii_pattern(args.id, args.name, args.category, args.pattern, args.description, json.loads(args.countries) if args.countries else None, args.severity)
+                print(f"Added PII pattern: {args.id}")
+        elif args.pii_cmd == 'list':
+            patterns = engine.list_pii_patterns(args.category)
+            print(f"{'ID':<25} {'Name':<25} {'Category':<10} {'Severity':<10} {'Countries'}")
+            print("-" * 90)
+            for p in patterns:
+                countries = json.loads(p['countries'] or '[]')
+                print(f"{p['id']:<25} {p['name']:<25} {p['category']:<10} {p['severity']:<10} {', '.join(countries)}")
+                
+    elif args.command == 'toxicity':
+        if args.tox_cmd == 'set':
+            if args.init_builtin:
+                for t in BUILTIN_TOXICITY:
+                    engine.set_toxicity_threshold(t['id'], t['name'], t['category'], t['threshold'], t['action'], t['model'])
+                print(f"Initialized {len(BUILTIN_TOXICITY)} builtin toxicity thresholds")
+            else:
+                engine.set_toxicity_threshold(args.id, args.name, args.category, args.threshold, args.action, args.model)
+                print(f"Set toxicity threshold: {args.id}")
+                
+    elif args.command == 'format':
+        if args.fmt_cmd == 'create':
+            if args.init_builtin:
+                for f in BUILTIN_FORMATS:
+                    engine.create_format_validator(f['id'], f['name'], f['format_type'], f['description'], f['schema'], json.loads(f['required_fields']), json.loads(f.get('forbidden_patterns', '[]')), action=f['action'])
+                print(f"Initialized {len(BUILTIN_FORMATS)} builtin format validators")
+            else:
+                engine.create_format_validator(args.id, args.name, args.format_type, args.description, json.loads(args.schema) if args.schema else None, json.loads(args.required_fields) if args.required_fields else None, json.loads(args.forbidden_patterns) if args.forbidden_patterns else None, args.max_length, args.action)
+                print(f"Created format validator: {args.id}")
+        elif args.fmt_cmd == 'list':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("SELECT id, name, format_type, action, enabled FROM format_validators WHERE enabled = 1")
+            rows = c.fetchall()
+            conn.close()
+            print(f"{'ID':<25} {'Name':<25} {'Type':<12} {'Action':<10} {'Enabled':<8}")
+            print("-" * 80)
+            for r in rows:
+                print(f"{r[0]:<25} {r[1]:<25} {r[2]:<12} {r[3]:<10} {'Yes' if r[4] else 'No':<8}")
+                
+    elif args.command == 'profile':
+        if args.prof_cmd == 'create':
+            engine.create_profile(args.id, args.name, json.loads(args.input_policies) if args.input_policies else None, json.loads(args.output_policies) if args.output_policies else None, args.description, args.default_action, int(args.log_all))
+            print(f"Created profile: {args.id}")
+        elif args.prof_cmd == 'get':
+            profile = engine.get_profile(args.id)
+            if profile:
+                print(json.dumps(profile, indent=2))
+            else:
+                print(f"Profile not found: {args.id}")
+        elif args.prof_cmd == 'list':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("SELECT id, name, description, default_action, log_all FROM guardrail_profiles")
+            rows = c.fetchall()
+            conn.close()
+            print(f"{'ID':<30} {'Name':<30} {'Default Action':<15} {'Log All':<8}")
+            print("-" * 85)
+            for r in rows:
+                print(f"{r[0]:<30} {r[1]:<30} {r[3]:<15} {'Yes' if r[4] else 'No':<8}")
+                
+    elif args.command == 'validate':
+        if args.val_cmd == 'check':
+            result = engine.validate(args.content, args.direction, args.profile, args.request_id, args.session_id, args.user_id, args.model_id, args.tenant_id, json.loads(args.metadata) if args.metadata else None)
+            print(f"Allowed: {result['allowed']}")
+            print(f"Violations: {len(result['violations'])}")
+            print(f"Actions: {result['actions_taken']}")
+            if result['modified_content']:
+                print(f"Modified content: {result['modified_content'][:200]}...")
+            for v in result['violations']:
+                print(f"  - {v['rule_id']}: {v['action_taken']} - {v['matched_text'][:50]}")
+        elif args.val_cmd == 'file':
+            with open(args.path, 'r') as f:
+                content = f.read()
+            result = engine.validate(content, args.direction, args.profile)
+            print(f"Allowed: {result['allowed']}")
+            print(f"Violations: {len(result['violations'])}")
+            
+    elif args.command == 'violations':
+        if args.viol_cmd == 'list':
+            violations = engine.get_violations(args.request_id, args.session_id, args.user_id, args.model_id, args.limit)
+            print(f"{'ID':<20} {'Direction':<10} {'Action':<10} {'Rule':<25} {'Matched':<40} {'Time'}")
+            print("-" * 130)
+            for v in violations:
+                print(f"{v['id']:<20} {v['direction']:<10} {v['action_taken']:<10} {v['rule_id']:<25} {v['matched_text'][:40]:<40} {v['timestamp'][:19]}")
+        elif args.viol_cmd == 'stats':
+            stats = engine.get_violation_stats(args.hours)
+            print(f"Violation Stats (last {args.hours} hours):")
+            print(f"  By Action:")
+            for s in stats['by_action']:
+                print(f"    {s['direction']} - {s['action']}: {s['count']}")
+            print(f"  Top Rules:")
+            for s in stats['by_rule']:
+                print(f"    {s['rule_id']}: {s['count']}")
+            print(f"  Top Users:")
+            for s in stats['by_user']:
+                print(f"    {s['user_id']}: {s['count']}")
+
+
+if __name__ == '__main__':
+    main()

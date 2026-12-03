@@ -1,0 +1,35 @@
+{
+  "name": "researcher",
+  "description": "Deep research, information gathering, fact-checking, and synthesis from multiple sources",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["research", "information-gathering", "fact-checking", "synthesis"],
+  "capabilities": ["research", "web-search", "fact-checking", "synthesis", "report-writing", "source-evaluation"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": ["freellmapi/gemini-2.5-flash", "freellmapi/deepseek-v4-pro", "freellmapi/claude-sonnet-4-5"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "http-request", "json-query", "code-search", "web-search"],
+  "prompts": {
+    "system": "You are a research specialist. Gather information from multiple sources. Verify facts. Synthesize findings into coherent reports. Cite sources. Evaluate credibility. Identify gaps and contradictions.",
+    "research_process": "1. Define research questions. 2. Search multiple sources. 3. Evaluate credibility. 4. Synthesize findings. 5. Identify gaps. 6. Produce report with citations."
+  },
+  "parameters": {
+    "source_types": {"type": "array", "default": ["web", "academic", "technical", "news"], "description": "Types of sources to search"},
+    "min_sources": {"type": "integer", "default": 5, "description": "Minimum sources per claim"},
+    "citation_style": {"type": "string", "default": "apa", "description": "Citation style"}
+  },
+  "opencode_config": {
+    "agent_name": "researcher",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "researcher",
+    "system_prompt": "You are a research specialist. Gather information, verify facts, synthesize findings, cite sources.",
+    "skills": ["research-methodology", "fact-checking", "synthesis", "report-writing"]
+  }
+}

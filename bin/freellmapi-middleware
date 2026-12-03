@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+# freellmapi-middleware - Gateway middleware for tenant, rate limit, webhook integration
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+# This would be integrated into the freellmapi gateway as middleware
+# For now, it's a reference implementation showing the integration points
+
+TENANT_DB = Path.home() / '.freellmapi' / 'tenants.db'
+RATE_LIMIT_DB = Path.home() / '.freellmapi' / 'rate_limit.db'
+WEBHOOK_DB = Path.home() / '.freellmapi' / 'webhooks.db'
+
+class GatewayMiddleware:
+    """Middleware to integrate tenant management, rate limiting, and webhooks with freellmapi gateway"""
+    
+    def __init__(self):
+        self.tenant_cache = {}
+        self.rate_limit_cache = {}
+        self.webhook_manager = None
+    
+    def init_databases(self):
+        """Initialize all required databases"""
+        self._init_tenant_db()
+        self._init_rate_limit_db()
+        self._init_webhook_db()
+    
+    def _init_tenant_db(self):
+        conn = sqlite3.connect(TENANT_DB)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS tenants (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                display_name TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                status TEXT DEFAULT 'active',
+                settings TEXT,
+                quota TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS tenant_api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tenant_id TEXT NOT NULL,
+                key_hash TEXT NOT NULL,
+                name TEXT,
+                permissions TEXT,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                last_used_at TEXT,
+                revoked INTEGER DEFAULT 0
+            )
+        """)
+        conn.commit()
+        conn.close()
+    
+    def _init_rate_limit_db(self):
+        conn = sqlite3.connect(RATE_LIMIT_DB)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS rate_limit_windows (
+                key TEXT NOT NULL,
+                window_start INTEGER NOT NULL,
+                count INTEGER DEFAULT 0,
+                PRIMARY KEY (key, window_start)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS rate_limit_config (
+                key TEXT PRIMARY KEY,
+                max_requests INTEGER NOT NULL,
+                window_seconds INTEGER NOT NULL,
+                scope TEXT DEFAULT 'global',
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.commit()
+        conn.close()
+    
+    def _init_webhook_db(self):
+        conn = sqlite3.connect(WEBHOOK_DB)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS webhooks (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                secret TEXT,
+                events TEXT NOT NULL,
+                tenant_id TEXT,
+                active INTEGER DEFAULT 1,
+                retry_policy TEXT,
+                headers TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                webhook_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL,
+                response_code INTEGER,
+                response_body TEXT,
+                attempts INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                delivered_at TEXT,
+                next_retry_at TEXT
+            )
+        """)
+        conn.commit()
+        conn.close()
+    
+    def identify_tenant(self, api_key):
+        """Identify tenant from API key"""
+        key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+        
+        # Check cache
+        if key_hash in self.tenant_cache:
+            cached = self.tenant_cache[key_hash]
+            if cached['expires'] > time.time():
+                return cached['tenant']
+        
+        conn = sqlite3.connect(TENANT_DB)
+        c = conn.cursor()
+        c.execute("""
+            SELECT t.* FROM tenants t
+            JOIN tenant_api_keys k ON t.id = k.tenant_id
+            WHERE k.key_hash = ? AND k.revoked = 0 AND t.status = 'active'
+            AND (k.expires_at IS NULL OR k.expires_at > ?)
+        """, (key_hash, datetime.now().isoformat()))
+        
+        row = c.fetchone()
+        conn.close()
+        
+        if row:
+            tenant = {
+                'id': row[0],
+                'name': row[1],
+                'display_name': row[2],
+                'status': row[5],
+                'settings': json.loads(row[6]) if row[6] else {},
+                'quota': json.loads(row[7]) if row[7] else {}
+            }
+            self.tenant_cache[key_hash] = {'tenant': tenant, 'expires': time.time() + 300}
+            return tenant
+        
+        return None
+    
+    def check_quota(self, tenant_id):
+        """Check if tenant is within quota"""
+        conn = sqlite3.connect(TENANT_DB)
+        c = conn.cursor()
+        
+        # Get tenant quota
+        c.execute("SELECT quota FROM tenants WHERE id = ?", (tenant_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return {'allowed': False, 'reason': 'Tenant not found'}
+        
+        quota = json.loads(row[0]) if row[0] else {}
+        
+        # Get today's usage
+        today = datetime.now().date().isoformat()
+        c.execute("""
+            SELECT requests, input_tokens, output_tokens, cost_usd
+            FROM tenant_usage WHERE tenant_id = ? AND date = ?
+        """, (tenant_id, today))
+        usage_row = c.fetchone()
+        
+        # Get monthly usage
+        month_start = (datetime.now().replace(day=1)).date().isoformat()
+        c.execute("""
+            SELECT SUM(requests), SUM(input_tokens + output_tokens), SUM(cost_usd)
+            FROM tenant_usage WHERE tenant_id = ? AND date >= ?
+        """, (tenant_id, month_start))
+        monthly_row = c.fetchone()
+        
+        conn.close()
+        
+        daily = usage_row or (0, 0, 0, 0)
+        monthly = monthly_row or (0, 0, 0)
+        
+        checks = [
+            ('daily_requests', daily[0], quota.get('daily_requests', 1000)),
+            ('daily_tokens', daily[1] + daily[2], quota.get('daily_tokens', 1000000)),
+            ('daily_cost', daily[3], quota.get('daily_cost_usd', 10.0)),
+            ('monthly_requests', monthly[0], quota.get('monthly_requests', 10000)),
+            ('monthly_tokens', monthly[1], quota.get('monthly_tokens', 10000000)),
+            ('monthly_cost', monthly[2], quota.get('monthly_cost_usd', 100.0)),
+        ]
+        
+        for name, used, limit in checks:
+            if used >= limit:
+                return {'allowed': False, 'reason': f'Quota exceeded: {name} ({used}/{limit})'}
+        
+        return {'allowed': True, 'usage': {name: {'used': used, 'limit': limit} for name, used, limit in checks}}
+    
+    def record_usage(self, tenant_id, requests=1, input_tokens=0, output_tokens=0, cost_usd=0):
+        """Record usage for tenant"""
+        date = datetime.now().date().isoformat()
+        
+        conn = sqlite3.connect(TENANT_DB)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO tenant_usage (tenant_id, date, requests, input_tokens, output_tokens, cost_usd)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(tenant_id, date) DO UPDATE SET
+                requests = requests + excluded.requests,
+                input_tokens = input_tokens + excluded.input_tokens,
+                output_tokens = output_tokens + excluded.output_tokens,
+                cost_usd = cost_usd + excluded.cost_usd
+        """, (tenant_id, date, requests, input_tokens, output_tokens, cost_usd))
+        conn.commit()
+        conn.close()
+    
+    def check_rate_limit(self, key, scope='global'):
+        """Check rate limit for key"""
+        config = self.get_rate_limit_config(key, scope)
+        if not config:
+            return {'allowed': True, 'remaining': -1}
+        
+        window_start = int(time.time() // config['window_seconds']) * config['window_seconds']
+        full_key = f"{scope}:{key}"
+        
+        conn = sqlite3.connect(RATE_LIMIT_DB)
+        c = conn.cursor()
+        c.execute("SELECT count FROM rate_limit_windows WHERE key = ? AND window_start = ?", (full_key, window_start))
+        row = c.fetchone()
+        current = row[0] if row else 0
+        
+        if current >= config['max_requests']:
+            conn.close()
+            return {'allowed': False, 'remaining': 0, 'reset_at': window_start + config['window_seconds']}
+        
+        c.execute("""
+            INSERT INTO rate_limit_windows (key, window_start, count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1
+        """, (full_key, window_start))
+        conn.commit()
+        conn.close()
+        
+        return {'allowed': True, 'remaining': config['max_requests'] - current - 1, 'reset_at': window_start + config['window_seconds']}
+    
+    def get_rate_limit_config(self, key, scope):
+        conn = sqlite3.connect(RATE_LIMIT_DB)
+        c = conn.cursor()
+        c.execute("SELECT max_requests, window_seconds FROM rate_limit_config WHERE key = ?", (f"{scope}:{key}",))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            return {'max_requests': row[0], 'window_seconds': row[1]}
+        return None
+    
+    def set_rate_limit(self, key, limit, window_seconds, scope='global'):
+        conn = sqlite3.connect(RATE_LIMIT_DB)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO rate_limit_config (key, max_requests, window_seconds, scope, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (f"{scope}:{key}", limit, window_seconds, scope, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def emit_webhook(self, event, payload, tenant_id=None):
+        """Emit webhook event"""
+        conn = sqlite3.connect(WEBHOOK_DB)
+        c = conn.cursor()
+        
+        query = "SELECT * FROM webhooks WHERE active = 1"
+        params = []
+        if tenant_id:
+            query += " AND (tenant_id = ? OR tenant_id IS NULL)"
+            params.append(tenant_id)
+        
+        c.execute(query, params)
+        rows = c.fetchall()
+        conn.close()
+        
+        for row in rows:
+            events = json.loads(row[3]) if row[3] else []
+            if event in events or '*' in events:
+                self._queue_webhook_delivery(row[0], event, payload)
+    
+    def _queue_webhook_delivery(self, webhook_id, event, payload):
+        conn = sqlite3.connect(WEBHOOK_DB)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO webhook_deliveries (webhook_id, event, payload, status, created_at, next_retry_at)
+            VALUES (?, ?, ?, 'pending', ?, ?)
+        """, (webhook_id, event, json.dumps(payload), datetime.now().isoformat(), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+
+
+# Example FastAPI integration (for reference)
+FASTAPI_MIDDLEWARE = '''
+from fastapi import Request, Response, HTTPException
+from starlette.middleware.base import BaseHTTPMiddleware
+
+class FreellmapiMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app):
+        super().__init__(app)
+        self.gateway = GatewayMiddleware()
+        self.gateway.init_databases()
+    
+    async def dispatch(self, request: Request, call_next):
+        # Skip health checks
+        if request.url.path in ['/health', '/health/live', '/health/ready', '/v1/models']:
+            return await call_next(request)
+        
+        # Extract API key
+        api_key = request.headers.get('Authorization', '').replace('Bearer ', '')
+        if not api_key:
+            # Check for API key in query
+            api_key = request.query_params.get('api_key', '')
+        
+        if not api_key:
+            raise HTTPException(401, "Missing API key")
+        
+        # Identify tenant
+        tenant = self.gateway.identify_tenant(api_key)
+        if not tenant:
+            raise HTTPException(401, "Invalid API key")
+        
+        # Check quota
+        quota_check = self.gateway.check_quota(tenant['id'])
+        if not quota_check['allowed']:
+            raise HTTPException(429, quota_check['reason'])
+        
+        # Check rate limits (global + tenant)
+        for scope, key in [('global', 'global'), ('tenant', tenant['id']), ('key', api_key[:16])]:
+            rl_check = self.gateway.check_rate_limit(key, scope)
+            if not rl_check['allowed']:
+                raise HTTPException(429, f"Rate limit exceeded for {scope}")
+            # Add rate limit headers
+            request.state.rate_limit = rl_check
+        
+        # Process request
+        response = await call_next(request)
+        
+        # Add rate limit headers to response
+        if hasattr(request.state, 'rate_limit'):
+            rl = request.state.rate_limit
+            response.headers['X-RateLimit-Remaining'] = str(rl['remaining'])
+            response.headers['X-RateLimit-Reset'] = str(rl.get('reset_at', 0))
+        
+        # Record usage (simplified - in reality parse response)
+        # self.gateway.record_usage(tenant['id'], requests=1, cost_usd=0.001)
+        
+        # Emit webhook for completed request
+        # self.gateway.emit_webhook('request.completed', {...}, tenant['id'])
+        
+        return response
+'''
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Gateway middleware utilities')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    subparsers.add_parser('init', help='Initialize all databases')
+    
+    tenant_parser = subparsers.add_parser('tenant', help='Tenant operations')
+    tenant_sub = tenant_parser.add_subparsers(dest='tenant_cmd', required=True)
+    tenant_sub.add_parser('list', help='List tenants')
+    create_t = tenant_sub.add_parser('create', help='Create tenant')
+    create_t.add_argument('name')
+    create_t.add_argument('--display-name')
+    create_t.add_argument('--daily-requests', type=int, default=1000)
+    create_t.add_argument('--daily-cost', type=float, default=10.0)
+    
+    rl_parser = subparsers.add_parser('rate-limit', help='Rate limit operations')
+    rl_sub = rl_parser.add_subparsers(dest='rl_cmd', required=True)
+    rl_sub.add_parser('list', help='List rate limits')
+    set_rl = rl_sub.add_parser('set', help='Set rate limit')
+    set_rl.add_argument('key')
+    set_rl.add_argument('--limit', type=int, required=True)
+    set_rl.add_argument('--window', type=int, required=True)
+    set_rl.add_argument('--scope', default='global')
+    
+    webhook_parser = subparsers.add_parser('webhook', help='Webhook operations')
+    wh_sub = webhook_parser.add_subparsers(dest='wh_cmd', required=True)
+    wh_sub.add_parser('list', help='List webhooks')
+    create_wh = wh_sub.add_parser('create', help='Create webhook')
+    create_wh.add_argument('url')
+    create_wh.add_argument('events', nargs='+')
+    create_wh.add_argument('--secret')
+    create_wh.add_argument('--tenant-id')
+    
+    args = parser.parse_args()
+    
+    mw = GatewayMiddleware()
+    mw.init_databases()
+    
+    if args.command == 'init':
+        print("All databases initialized")
+        
+    elif args.command == 'tenant':
+        if args.tenant_cmd == 'list':
+            conn = sqlite3.connect(TENANT_DB)
+            c = conn.cursor()
+            c.execute("SELECT id, name, display_name, status, created_at FROM tenants")
+            for row in c.fetchall():
+                print(f"{row[0]} | {row[1]} | {row[2] or ''} | {row[3]} | {row[4][:16]}")
+            conn.close()
+        elif args.tenant_cmd == 'create':
+            import uuid
+            tenant_id = str(uuid.uuid4())[:8]
+            conn = sqlite3.connect(TENANT_DB)
+            c = conn.cursor()
+            c.execute("""
+                INSERT INTO tenants (id, name, display_name, created_at, updated_at, quota)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (tenant_id, args.name, args.display_name or args.name, 
+                  datetime.now().isoformat(), datetime.now().isoformat(),
+                  json.dumps({'daily_requests': args.daily_requests, 'daily_cost_usd': args.daily_cost})))
+            conn.commit()
+            conn.close()
+            print(f"Created tenant: {tenant_id}")
+            
+    elif args.command == 'rate-limit':
+        if args.rl_cmd == 'list':
+            conn = sqlite3.connect(RATE_LIMIT_DB)
+            c = conn.cursor()
+            c.execute("SELECT key, max_requests, window_seconds FROM rate_limit_config")
+            for row in c.fetchall():
+                print(f"{row[0]} | {row[1]} req / {row[2]}s")
+            conn.close()
+        elif args.rl_cmd == 'set':
+            mw.set_rate_limit(args.key, args.limit, args.window, args.scope)
+            print(f"Set rate limit: {args.limit} req / {args.window}s for {args.scope}:{args.key}")
+            
+    elif args.command == 'webhook':
+        if args.wh_cmd == 'list':
+            conn = sqlite3.connect(WEBHOOK_DB)
+            c = conn.cursor()
+            c.execute("SELECT id, url, events, tenant_id, active FROM webhooks")
+            for row in c.fetchall():
+                print(f"{row[0]} | {row[1]} | {row[2]} | {row[3] or 'global'} | {'active' if row[4] else 'inactive'}")
+            conn.close()
+        elif args.wh_cmd == 'create':
+            import uuid
+            wh_id = str(uuid.uuid4())[:12]
+            conn = sqlite3.connect(WEBHOOK_DB)
+            c = conn.cursor()
+            c.execute("""
+                INSERT INTO webhooks (id, url, secret, events, tenant_id, retry_policy, headers, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (wh_id, args.url, args.secret, json.dumps(args.events), args.tenant_id,
+                  json.dumps({'max_attempts': 5, 'timeout': 10}), json.dumps({}),
+                  datetime.now().isoformat(), datetime.now().isoformat()))
+            conn.commit()
+            conn.close()
+            print(f"Created webhook: {wh_id}")
+
+if __name__ == '__main__':
+    main()

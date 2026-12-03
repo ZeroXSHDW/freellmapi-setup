@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+# freellmapi-slo - SLO/SLI monitoring and alerting
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = Path.home() / '.freellmapi' / 'slo.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class SLOManager:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS slos (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                service TEXT NOT NULL,
+                sli_type TEXT NOT NULL,  -- latency, availability, error_rate, throughput, quality
+                target REAL NOT NULL,
+                window_type TEXT NOT NULL,  -- rolling, calendar
+                window_size TEXT NOT NULL,  -- 1h, 24h, 7d, 30d
+                threshold_good REAL,  -- for latency: p99 < X ms
+                threshold_bad REAL,   -- for latency: p99 > X ms
+                enabled INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS sli_measurements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slo_id TEXT NOT NULL,
+                timestamp REAL NOT NULL,
+                value REAL NOT NULL,
+                good INTEGER NOT NULL,  -- 1 if meets target, 0 otherwise
+                labels TEXT,  -- JSON labels for segmentation
+                FOREIGN KEY (slo_id) REFERENCES slos(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS error_budgets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slo_id TEXT NOT NULL,
+                window_start REAL NOT NULL,
+                window_end REAL NOT NULL,
+                total_requests INTEGER DEFAULT 0,
+                good_requests INTEGER DEFAULT 0,
+                error_budget_consumed REAL DEFAULT 0,  -- 0-1
+                error_budget_remaining REAL DEFAULT 1,  -- 0-1
+                burn_rate REAL DEFAULT 0,
+                alert_level TEXT,  -- none, warning, critical
+                FOREIGN KEY (slo_id) REFERENCES slos(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS slo_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slo_id TEXT NOT NULL,
+                alert_type TEXT NOT NULL,  -- budget_exhausted, burn_rate_high, target_missed
+                severity TEXT NOT NULL,  -- info, warning, critical
+                message TEXT NOT NULL,
+                acknowledged INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_measurements_slo ON sli_measurements(slo_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_measurements_time ON sli_measurements(timestamp)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_budgets_slo ON error_budgets(slo_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_alerts_slo ON slo_alerts(slo_id)")
+        conn.commit()
+        conn.close()
+    
+    def create_slo(self, id, name, service, sli_type, target, window_type='rolling', window_size='24h',
+                   threshold_good=None, threshold_bad=None, description=""):
+        """Create an SLO"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO slos 
+            (id, name, description, service, sli_type, target, window_type, window_size, threshold_good, threshold_bad, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, description, service, sli_type, target, window_type, window_size, threshold_good, threshold_bad,
+              datetime.now().isoformat(), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def record_measurement(self, slo_id, value, labels=None, timestamp=None):
+        """Record an SLI measurement"""
+        slo = self.get_slo(slo_id)
+        if not slo:
+            return False
+        
+        ts = timestamp or time.time()
+        
+        # Determine if measurement is "good"
+        good = self._is_good(slo, value)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO sli_measurements (slo_id, timestamp, value, good, labels)
+            VALUES (?, ?, ?, ?, ?)
+        """, (slo_id, ts, value, 1 if good else 0, json.dumps(labels or {})))
+        conn.commit()
+        conn.close()
+        
+        return good
+    
+    def _is_good(self, slo, value):
+        """Check if measurement meets SLO target"""
+        sli_type = slo['sli_type']
+        target = slo['target']
+        threshold_good = slo['threshold_good']
+        threshold_bad = slo['threshold_bad']
+        
+        if sli_type == 'latency':
+            # For latency, lower is better
+            if threshold_good is not None:
+                return value <= threshold_good
+            return value <= target
+        elif sli_type == 'availability':
+            # For availability, higher is better (value is 1 for success, 0 for failure)
+            return value >= target
+        elif sli_type == 'error_rate':
+            # For error rate, lower is better
+            return value <= target
+        elif sli_type == 'throughput':
+            # For throughput, higher is better
+            return value >= target
+        elif sli_type == 'quality':
+            # For quality score, higher is better
+            return value >= target
+        
+        return True
+    
+    def get_slo(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM slos WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        
+        if not row:
+            return None
+        
+        return {
+            'id': row[0], 'name': row[1], 'description': row[2],
+            'service': row[3], 'sli_type': row[4], 'target': row[5],
+            'window_type': row[6], 'window_size': row[7],
+            'threshold_good': row[8], 'threshold_bad': row[9],
+            'enabled': bool(row[10]), 'created_at': row[11], 'updated_at': row[12]
+        }
+    
+    def list_slos(self, service=None, enabled_only=False):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        query = "SELECT * FROM slos WHERE 1=1"
+        params = []
+        if service:
+            query += " AND service = ?"
+            params.append(service)
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY created_at DESC"
+        
+        c.execute(query, params)
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'id': row[0], 'name': row[1], 'description': row[2],
+                'service': row[3], 'sli_type': row[4], 'target': row[5],
+                'window_type': row[6], 'window_size': row[7],
+                'threshold_good': row[8], 'threshold_bad': row[9],
+                'enabled': bool(row[10]), 'created_at': row[11], 'updated_at': row[12]
+            }
+            for row in rows
+        ]
+    
+    def calculate_error_budget(self, slo_id, window_hours=24):
+        """Calculate error budget for an SLO"""
+        slo = self.get_slo(slo_id)
+        if not slo:
+            return None
+        
+        window_seconds = self._parse_window(slo['window_size'])
+        if window_hours:
+            window_seconds = window_hours * 3600
+        
+        now = time.time()
+        window_start = now - window_seconds
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            SELECT COUNT(*), SUM(good) FROM sli_measurements
+            WHERE slo_id = ? AND timestamp >= ?
+        """, (slo_id, window_start))
+        row = c.fetchone()
+        conn.close()
+        
+        total = row[0] or 0
+        good = row[1] or 0
+        
+        if total == 0:
+            return {
+                'slo_id': slo_id,
+                'window_hours': window_seconds / 3600,
+                'total_requests': 0,
+                'good_requests': 0,
+                'error_budget_consumed': 0,
+                'error_budget_remaining': 1.0,
+                'burn_rate': 0,
+                'alert_level': 'none'
+            }
+        
+        # Error budget = (1 - target) * total_requests
+        # For latency/error_rate: target is max allowed bad rate
+        # For availability/throughput/quality: target is min allowed good rate
+        
+        if slo['sli_type'] in ['latency', 'error_rate']:
+            # Target is max bad rate (e.g., 0.01 = 1% error rate)
+            max_bad_rate = slo['target']
+            error_budget = max_bad_rate * total
+            bad_requests = total - good
+            consumed = bad_requests / error_budget if error_budget > 0 else 0
+        else:
+            # Target is min good rate (e.g., 0.99 = 99% availability)
+            min_good_rate = slo['target']
+            error_budget = (1 - min_good_rate) * total
+            bad_requests = total - good
+            consumed = bad_requests / error_budget if error_budget > 0 else 0
+        
+        consumed = min(consumed, 1.0)
+        remaining = max(0, 1 - consumed)
+        
+        # Calculate burn rate (how fast we're consuming budget)
+        # Burn rate = consumed / (elapsed_time / window_time)
+        elapsed_fraction = (now - window_start) / window_seconds
+        burn_rate = consumed / elapsed_fraction if elapsed_fraction > 0 else 0
+        
+        # Alert levels
+        alert_level = 'none'
+        if consumed >= 1.0:
+            alert_level = 'critical'
+        elif consumed >= 0.8:
+            alert_level = 'critical'
+        elif consumed >= 0.5:
+            alert_level = 'warning'
+        elif burn_rate > 2.0:  # Burning budget 2x faster than expected
+            alert_level = 'warning'
+        elif burn_rate > 5.0:
+            alert_level = 'critical'
+        
+        # Save to error_budgets table
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO error_budgets (slo_id, window_start, window_end, total_requests, good_requests,
+                                       error_budget_consumed, error_budget_remaining, burn_rate, alert_level)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (slo_id, window_start, now, total, good, consumed, remaining, burn_rate, alert_level))
+        conn.commit()
+        conn.close()
+        
+        return {
+            'slo_id': slo_id,
+            'window_hours': window_seconds / 3600,
+            'total_requests': total,
+            'good_requests': good,
+            'bad_requests': total - good,
+            'error_budget_consumed': consumed,
+            'error_budget_remaining': remaining,
+            'burn_rate': burn_rate,
+            'alert_level': alert_level,
+            'target': slo['target'],
+            'actual_rate': bad_requests / total if total > 0 else 0
+        }
+    
+    def _parse_window(self, window_str):
+        """Parse window string like '24h', '7d', '30d'"""
+        unit = window_str[-1]
+        value = int(window_str[:-1])
+        
+        if unit == 'h':
+            return value * 3600
+        elif unit == 'd':
+            return value * 86400
+        elif unit == 'w':
+            return value * 604800
+        elif unit == 'm':
+            return value * 2592000
+        return 86400
+    
+    def check_alerts(self, slo_id):
+        """Check and create alerts for an SLO"""
+        budget = self.calculate_error_budget(slo_id)
+        if not budget:
+            return []
+        
+        alerts = []
+        slo = self.get_slo(slo_id)
+        
+        # Budget exhausted
+        if budget['error_budget_consumed'] >= 1.0:
+            alerts.append({
+                'type': 'budget_exhausted',
+                'severity': 'critical',
+                'message': f"SLO {slo['name']} error budget exhausted ({budget['error_budget_consumed']:.1%})"
+            })
+        
+        # High burn rate
+        if budget['burn_rate'] > 5.0:
+            alerts.append({
+                'type': 'burn_rate_high',
+                'severity': 'critical',
+                'message': f"SLO {slo['name']} burn rate critical: {budget['burn_rate']:.1f}x"
+            })
+        elif budget['burn_rate'] > 2.0:
+            alerts.append({
+                'type': 'burn_rate_high',
+                'severity': 'warning',
+                'message': f"SLO {slo['name']} burn rate elevated: {budget['burn_rate']:.1f}x"
+            })
+        
+        # Target missed (current rate exceeds target)
+        if budget['actual_rate'] > slo['target'] * 1.5:
+            alerts.append({
+                'type': 'target_missed',
+                'severity': 'warning',
+                'message': f"SLO {slo['name']} actual rate {budget['actual_rate']:.2%} exceeds target {slo['target']:.2%}"
+            })
+        
+        # Save alerts
+        for alert in alerts:
+            self._create_alert(slo_id, alert)
+        
+        return alerts
+    
+    def _create_alert(self, slo_id, alert):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO slo_alerts (slo_id, alert_type, severity, message, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (slo_id, alert['type'], alert['severity'], alert['message'], datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def get_alerts(self, slo_id=None, acknowledged=None, limit=50):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        query = "SELECT * FROM slo_alerts WHERE 1=1"
+        params = []
+        if slo_id:
+            query += " AND slo_id = ?"
+            params.append(slo_id)
+        if acknowledged is not None:
+            query += " AND acknowledged = ?"
+            params.append(1 if acknowledged else 0)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        
+        c.execute(query, params)
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'id': row[0], 'slo_id': row[1], 'alert_type': row[2],
+                'severity': row[3], 'message': row[4],
+                'acknowledged': bool(row[5]), 'created_at': row[6], 'resolved_at': row[7]
+            }
+            for row in rows
+        ]
+    
+    def acknowledge_alert(self, alert_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE slo_alerts SET acknowledged = 1 WHERE id = ?", (alert_id,))
+        conn.commit()
+        conn.close()
+    
+    def resolve_alert(self, alert_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE slo_alerts SET acknowledged = 1, resolved_at = ? WHERE id = ?", (datetime.now().isoformat(), alert_id))
+        conn.commit()
+        conn.close()
+    
+    def get_slo_report(self, slo_id, window_hours=24):
+        """Get comprehensive SLO report"""
+        slo = self.get_slo(slo_id)
+        if not slo:
+            return None
+        
+        budget = self.calculate_error_budget(slo_id, window_hours)
+        alerts = self.get_alerts(slo_id=slo_id, limit=10)
+        
+        # Get measurements over time for charting
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        window_seconds = self._parse_window(slo['window_size'])
+        if window_hours:
+            window_seconds = window_hours * 3600
+        since = time.time() - window_seconds
+        
+        c.execute("""
+            SELECT timestamp, value, good, labels FROM sli_measurements
+            WHERE slo_id = ? AND timestamp >= ?
+            ORDER BY timestamp
+        """, (slo_id, since))
+        measurements = c.fetchall()
+        conn.close()
+        
+        # Aggregate by hour
+        hourly = {}
+        for m in measurements:
+            hour = int(m[0] / 3600) * 3600
+            if hour not in hourly:
+                hourly[hour] = {'total': 0, 'good': 0, 'values': []}
+            hourly[hour]['total'] += 1
+            hourly[hour]['good'] += m[2]
+            hourly[hour]['values'].append(m[1])
+        
+        hourly_data = []
+        for hour, data in sorted(hourly.items()):
+            hourly_data.append({
+                'timestamp': hour,
+                'total': data['total'],
+                'good': data['good'],
+                'bad': data['total'] - data['good'],
+                'good_rate': data['good'] / data['total'] if data['total'] > 0 else 0,
+                'avg_value': sum(data['values']) / len(data['values']) if data['values'] else 0
+            })
+        
+        return {
+            'slo': slo,
+            'budget': budget,
+            'alerts': alerts,
+            'hourly_data': hourly_data
+        }
+
+
+manager = SLOManager()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='SLO/SLI monitoring')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    create_parser = subparsers.add_parser('create', help='Create SLO')
+    create_parser.add_argument('id', help='SLO ID')
+    create_parser.add_argument('name', help='SLO name')
+    create_parser.add_argument('service', help='Service name')
+    create_parser.add_argument('sli_type', choices=['latency', 'availability', 'error_rate', 'throughput', 'quality'])
+    create_parser.add_argument('target', type=float, help='Target value')
+    create_parser.add_argument('--window', default='24h', help='Window size (e.g., 1h, 24h, 7d)')
+    create_parser.add_argument('--threshold-good', type=float, help='Good threshold (for latency)')
+    create_parser.add_argument('--threshold-bad', type=float, help='Bad threshold (for latency)')
+    create_parser.add_argument('--description', default='')
+    
+    record_parser = subparsers.add_parser('record', help='Record measurement')
+    record_parser.add_argument('slo_id', help='SLO ID')
+    record_parser.add_argument('value', type=float, help='Measurement value')
+    record_parser.add_argument('--labels', help='JSON labels')
+    
+    budget_parser = subparsers.add_parser('budget', help='Calculate error budget')
+    budget_parser.add_argument('slo_id', help='SLO ID')
+    budget_parser.add_argument('--hours', type=int, default=24)
+    budget_parser.add_argument('--json', action='store_true')
+    
+    report_parser = subparsers.add_parser('report', help='Get SLO report')
+    report_parser.add_argument('slo_id', help='SLO ID')
+    report_parser.add_argument('--hours', type=int, default=24)
+    report_parser.add_argument('--json', action='store_true')
+    
+    alerts_parser = subparsers.add_parser('alerts', help='Check alerts')
+    alerts_parser.add_argument('slo_id', nargs='?', help='SLO ID (optional, check all)')
+    alerts_parser.add_argument('--acknowledge', help='Acknowledge alert ID')
+    alerts_parser.add_argument('--resolve', help='Resolve alert ID')
+    alerts_parser.add_argument('--json', action='store_true')
+    
+    list_parser = subparsers.add_parser('list', help='List SLOs')
+    list_parser.add_argument('--service', help='Filter by service')
+    list_parser.add_argument('--json', action='store_true')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        manager.init_db()
+        print("SLO database initialized")
+        
+    elif args.command == 'create':
+        manager.create_slo(args.id, args.name, args.service, args.sli_type, args.target,
+                          window_size=args.window, threshold_good=args.threshold_good,
+                          threshold_bad=args.threshold_bad, description=args.description)
+        print(f"Created SLO: {args.id}")
+        
+    elif args.command == 'record':
+        labels = json.loads(args.labels) if args.labels else {}
+        good = manager.record_measurement(args.slo_id, args.value, labels)
+        print(f"Recorded: value={args.value}, good={good}")
+        
+    elif args.command == 'budget':
+        budget = manager.calculate_error_budget(args.slo_id, args.hours)
+        if not budget:
+            print(f"SLO not found: {args.slo_id}")
+            return
+        
+        if args.json:
+            print(json.dumps(budget, indent=2))
+        else:
+            print(f"Error Budget for {args.slo_id} (last {args.hours}h):")
+            print(f"  Total Requests: {budget['total_requests']}")
+            print(f"  Good Requests: {budget['good_requests']}")
+            print(f"  Bad Requests: {budget['bad_requests']}")
+            print(f"  Budget Consumed: {budget['error_budget_consumed']:.2%}")
+            print(f"  Budget Remaining: {budget['error_budget_remaining']:.2%}")
+            print(f"  Burn Rate: {budget['burn_rate']:.2f}x")
+            print(f"  Alert Level: {budget['alert_level']}")
+            print(f"  Target: {budget['target']:.2%}")
+            print(f"  Actual Rate: {budget['actual_rate']:.2%}")
+            
+    elif args.command == 'report':
+        report = manager.get_slo_report(args.slo_id, args.hours)
+        if not report:
+            print(f"SLO not found: {args.slo_id}")
+            return
+        
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"SLO Report: {report['slo']['name']} ({args.slo_id})")
+            budget = report['budget']
+            print(f"\nError Budget ({args.hours}h):")
+            print(f"  Consumed: {budget['error_budget_consumed']:.2%}")
+            print(f"  Remaining: {budget['error_budget_remaining']:.2%}")
+            print(f"  Burn Rate: {budget['burn_rate']:.2f}x")
+            print(f"  Alert Level: {budget['alert_level']}")
+            print(f"\nAlerts:")
+            for a in report['alerts']:
+                print(f"  [{a['severity']}] {a['message']}")
+            
+    elif args.command == 'alerts':
+        if args.acknowledge:
+            manager.acknowledge_alert(int(args.acknowledge))
+            print(f"Acknowledged alert: {args.acknowledge}")
+        elif args.resolve:
+            manager.resolve_alert(int(args.resolve))
+            print(f"Resolved alert: {args.resolve}")
+        else:
+            alerts = manager.get_alerts(args.slo_id)
+            if args.json:
+                print(json.dumps(alerts, indent=2))
+            else:
+                print(f"{'ID':<6} {'SLO':<20} {'Type':<20} {'Severity':<10} {'Message'}")
+                print("-" * 100)
+                for a in alerts:
+                    print(f"{a['id']:<6} {a['slo_id']:<20} {a['alert_type']:<20} {a['severity']:<10} {a['message'][:50]}")
+                    
+    elif args.command == 'list':
+        slos = manager.list_slos(args.service)
+        if args.json:
+            print(json.dumps(slos, indent=2))
+        else:
+            print(f"{'ID':<25} {'Name':<30} {'Service':<20} {'Type':<15} {'Target':>8} {'Window':<8}")
+            print("-" * 110)
+            for s in slos:
+                print(f"{s['id']:<25} {s['name']:<30} {s['service']:<20} {s['sli_type']:<15} {s['target']:>8.2%} {s['window_size']:<8}")
+
+
+if __name__ == '__main__':
+    main()

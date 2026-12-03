@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+# freellmapi-audit - Audit logging for compliance
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = "/tmp/freeapi.db"
+AUDIT_DB = Path.home() / '.freellmapi' / 'audit.db'
+AUDIT_DB.parent.mkdir(parents=True, exist_ok=True)
+
+def init_audit_db():
+    conn = sqlite3.connect(AUDIT_DB)
+    c = conn.cursor()
+    
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            resource_type TEXT,
+            resource_id TEXT,
+            details TEXT,
+            ip_address TEXT,
+            user_agent TEXT,
+            result TEXT,
+            risk_level TEXT
+        )
+    """)
+    
+    c.execute("CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_audit_resource ON audit_log(resource_type, resource_id)")
+    
+    # FTS for search
+    c.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS audit_log_fts USING fts5(
+            actor, action, resource_type, resource_id, details,
+            content='audit_log', content_rowid='id'
+        )
+    """)
+    
+    c.execute("""
+        CREATE TRIGGER IF NOT EXISTS audit_log_ai AFTER INSERT ON audit_log BEGIN
+            INSERT INTO audit_log_fts(rowid, actor, action, resource_type, resource_id, details)
+            VALUES (new.id, new.actor, new.action, new.resource_type, new.resource_id, new.details);
+        END
+    """)
+    
+    conn.commit()
+    conn.close()
+
+def log_event(actor, action, resource_type=None, resource_id=None, details=None, 
+              ip_address=None, user_agent=None, result='success', risk_level='low'):
+    """Log an audit event"""
+    init_audit_db()
+    
+    conn = sqlite3.connect(AUDIT_DB)
+    c = conn.cursor()
+    
+    c.execute("""
+        INSERT INTO audit_log (timestamp, actor, action, resource_type, resource_id, details, ip_address, user_agent, result, risk_level)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        datetime.now().isoformat(),
+        actor,
+        action,
+        resource_type,
+        resource_id,
+        json.dumps(details) if details else None,
+        ip_address,
+        user_agent,
+        result,
+        risk_level
+    ))
+    
+    conn.commit()
+    conn.close()
+
+def query_audit(actor=None, action=None, resource_type=None, resource_id=None,
+                since=None, until=None, risk_level=None, result=None,
+                search=None, limit=100):
+    """Query audit log"""
+    init_audit_db()
+    
+    conn = sqlite3.connect(AUDIT_DB)
+    c = conn.cursor()
+    
+    conditions = []
+    params = []
+    
+    if actor:
+        conditions.append("actor = ?")
+        params.append(actor)
+    
+    if action:
+        conditions.append("action = ?")
+        params.append(action)
+    
+    if resource_type:
+        conditions.append("resource_type = ?")
+        params.append(resource_type)
+    
+    if resource_id:
+        conditions.append("resource_id = ?")
+        params.append(resource_id)
+    
+    if since:
+        conditions.append("timestamp >= ?")
+        params.append(since)
+    
+    if until:
+        conditions.append("timestamp <= ?")
+        params.append(until)
+    
+    if risk_level:
+        conditions.append("risk_level = ?")
+        params.append(risk_level)
+    
+    if result:
+        conditions.append("result = ?")
+        params.append(result)
+    
+    if search:
+        conditions.append("audit_log_fts MATCH ?")
+        params.append(search)
+    
+    where_clause = " AND ".join(conditions) if conditions else "1=1"
+    
+    if search:
+        query = f"""
+            SELECT a.id, a.timestamp, a.actor, a.action, a.resource_type, a.resource_id,
+                   a.details, a.ip_address, a.user_agent, a.result, a.risk_level
+            FROM audit_log a
+            JOIN audit_log_fts fts ON a.id = fts.rowid
+            WHERE {where_clause}
+            ORDER BY a.timestamp DESC
+            LIMIT ?
+        """
+    else:
+        query = f"""
+            SELECT id, timestamp, actor, action, resource_type, resource_id,
+                   details, ip_address, user_agent, result, risk_level
+            FROM audit_log
+            WHERE {where_clause}
+            ORDER BY timestamp DESC
+            LIMIT ?
+        """
+    
+    params.append(limit)
+    c.execute(query, params)
+    rows = c.fetchall()
+    conn.close()
+    
+    return [
+        {
+            'id': r[0],
+            'timestamp': r[1],
+            'actor': r[2],
+            'action': r[3],
+            'resource_type': r[4],
+            'resource_id': r[5],
+            'details': json.loads(r[6]) if r[6] else None,
+            'ip_address': r[7],
+            'user_agent': r[8],
+            'result': r[9],
+            'risk_level': r[10]
+        }
+        for r in rows
+    ]
+
+def get_audit_stats(since=None):
+    """Get audit statistics"""
+    init_audit_db()
+    
+    conn = sqlite3.connect(AUDIT_DB)
+    c = conn.cursor()
+    
+    if since:
+        c.execute("""
+            SELECT action, COUNT(*) as count, risk_level, result
+            FROM audit_log
+            WHERE timestamp >= ?
+            GROUP BY action, risk_level, result
+            ORDER BY count DESC
+        """, (since,))
+    else:
+        c.execute("""
+            SELECT action, COUNT(*) as count, risk_level, result
+            FROM audit_log
+            GROUP BY action, risk_level, result
+            ORDER BY count DESC
+        """)
+    
+    rows = c.fetchall()
+    
+    c.execute("SELECT COUNT(*) FROM audit_log")
+    total = c.fetchone()[0]
+    
+    conn.close()
+    
+    return {
+        'total_events': total,
+        'by_action': [
+            {'action': r[0], 'count': r[1], 'risk_level': r[2], 'result': r[3]}
+            for r in rows
+        ]
+    }
+
+def export_audit(format='json', since=None, output=None):
+    """Export audit log"""
+    init_audit_db()
+    
+    conn = sqlite3.connect(AUDIT_DB)
+    c = conn.cursor()
+    
+    if since:
+        c.execute("SELECT * FROM audit_log WHERE timestamp >= ? ORDER BY timestamp", (since,))
+    else:
+        c.execute("SELECT * FROM audit_log ORDER BY timestamp")
+    
+    rows = c.fetchall()
+    columns = [desc[0] for desc in c.description]
+    conn.close()
+    
+    data = [dict(zip(columns, row)) for row in rows]
+    
+    if format == 'json':
+        output_str = json.dumps(data, indent=2)
+    elif format == 'csv':
+        import csv
+        from io import StringIO
+        buf = StringIO()
+        writer = csv.DictWriter(buf, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(data)
+        output_str = buf.getvalue()
+    else:
+        print(f"Unknown format: {format}")
+        return
+    
+    if output:
+        with open(output, 'w') as f:
+            f.write(output_str)
+        print(f"Exported {len(data)} events to {output}")
+    else:
+        print(output_str)
+
+def sync_from_gateway(days=7):
+    """Sync audit events from gateway requests"""
+    init_audit_db()
+    
+    conn_src = sqlite3.connect(DB)
+    conn_dst = sqlite3.connect(AUDIT_DB)
+    
+    c_src = conn_src.cursor()
+    c_dst = conn_dst.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    c_src.execute("""
+        SELECT 
+            r.created_at,
+            r.client_agent,
+            r.requested_model,
+            r.status,
+            r.input_tokens,
+            r.output_tokens,
+            r.latency_ms,
+            r.error,
+            r.client_ip
+        FROM requests r
+        WHERE r.created_at > ?
+        ORDER BY r.created_at
+    """, (since,))
+    
+    rows = c_src.fetchall()
+    
+    synced = 0
+    for row in rows:
+        timestamp, client_agent, model, status, in_tok, out_tok, latency, error, client_ip = row
+        
+        action = 'request_completed' if status == 'success' else 'request_failed'
+        risk = 'high' if status != 'success' else 'low'
+        
+        # Check if already logged
+        c_dst.execute("""
+            SELECT 1 FROM audit_log 
+            WHERE timestamp = ? AND actor = ? AND action = ? AND resource_id = ?
+        """, (timestamp, client_agent or 'unknown', action, model or 'unknown'))
+        
+        if c_dst.fetchone():
+            continue
+        
+        c_dst.execute("""
+            INSERT INTO audit_log (timestamp, actor, action, resource_type, resource_id, details, ip_address, user_agent, result, risk_level)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            timestamp,
+            client_agent or 'unknown',
+            action,
+            'model_request',
+            model or 'unknown',
+            json.dumps({
+                'input_tokens': in_tok or 0,
+                'output_tokens': out_tok or 0,
+                'total_tokens': (in_tok or 0) + (out_tok or 0),
+                'latency_ms': latency or 0,
+                'error': error
+            }),
+            client_ip,
+            client_agent,
+            'success' if status == 'success' else 'failure',
+            risk
+        ))
+        synced += 1
+    
+    conn_dst.commit()
+    conn_src.close()
+    conn_dst.close()
+    
+    print(f"Synced {synced} audit events from gateway")
+    return synced
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Audit logging for compliance')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    log_parser = subparsers.add_parser('log', help='Log audit event')
+    log_parser.add_argument('actor', help='Actor (user/service)')
+    log_parser.add_argument('action', help='Action performed')
+    log_parser.add_argument('--resource-type', help='Resource type')
+    log_parser.add_argument('--resource-id', help='Resource ID')
+    log_parser.add_argument('--details', default='{}', help='JSON details')
+    log_parser.add_argument('--ip', help='IP address')
+    log_parser.add_argument('--ua', help='User agent')
+    log_parser.add_argument('--result', choices=['success', 'failure'], default='success')
+    log_parser.add_argument('--risk', choices=['low', 'medium', 'high', 'critical'], default='low')
+    
+    query_parser = subparsers.add_parser('query', help='Query audit log')
+    query_parser.add_argument('--actor', help='Filter by actor')
+    query_parser.add_argument('--action', help='Filter by action')
+    query_parser.add_argument('--resource-type', help='Filter by resource type')
+    query_parser.add_argument('--resource-id', help='Filter by resource ID')
+    query_parser.add_argument('--since', help='Since timestamp')
+    query_parser.add_argument('--until', help='Until timestamp')
+    query_parser.add_argument('--risk', choices=['low', 'medium', 'high', 'critical'])
+    query_parser.add_argument('--result', choices=['success', 'failure'])
+    query_parser.add_argument('--search', help='Full-text search')
+    query_parser.add_argument('-n', '--limit', type=int, default=50)
+    query_parser.add_argument('--json', action='store_true')
+    
+    stats_parser = subparsers.add_parser('stats', help='Audit statistics')
+    stats_parser.add_argument('--since', help='Since timestamp')
+    stats_parser.add_argument('--json', action='store_true')
+    
+    export_parser = subparsers.add_parser('export', help='Export audit log')
+    export_parser.add_argument('-f', '--format', choices=['json', 'csv'], default='json')
+    export_parser.add_argument('--since', help='Since timestamp')
+    export_parser.add_argument('-o', '--output', help='Output file')
+    
+    sync_parser = subparsers.add_parser('sync', help='Sync from gateway')
+    sync_parser.add_argument('--days', type=int, default=7)
+    
+    subparsers.add_parser('init', help='Initialize audit database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        init_audit_db()
+        print("Audit database initialized")
+        
+    elif args.command == 'log':
+        log_event(args.actor, args.action, args.resource_type, args.resource_id,
+                  json.loads(args.details), args.ip, args.ua, args.result, args.risk)
+        print(f"Logged: {args.actor} - {args.action}")
+        
+    elif args.command == 'query':
+        results = query_audit(args.actor, args.action, args.resource_type, args.resource_id,
+                              args.since, args.until, args.risk, args.result,
+                              args.search, args.limit)
+        
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            print(f"Audit Log ({len(results)} events):")
+            for r in results:
+                risk_icon = {'low': '🟢', 'medium': '🟡', 'high': '🟠', 'critical': '🔴'}.get(r['risk_level'], '⚪')
+                print(f"  {risk_icon} [{r['timestamp']}] {r['actor']} - {r['action']} ({r['resource_type']}/{r['resource_id']}) [{r['result']}]")
+                
+    elif args.command == 'stats':
+        stats = get_audit_stats(args.since)
+        
+        if args.json:
+            print(json.dumps(stats, indent=2))
+        else:
+            print(f"Audit Statistics:")
+            print(f"  Total Events: {stats['total_events']}")
+            print()
+            print(f"  By Action:")
+            for a in stats['by_action'][:20]:
+                risk_icon = {'low': '🟢', 'medium': '🟡', 'high': '🟠', 'critical': '🔴'}.get(a['risk_level'], '⚪')
+                print(f"    {risk_icon} {a['action']}: {a['count']} ({a['risk_level']}, {a['result']})")
+                
+    elif args.command == 'export':
+        export_audit(args.format, args.since, args.output)
+        
+    elif args.command == 'sync':
+        sync_from_gateway(args.days)
+
+if __name__ == '__main__':
+    main()

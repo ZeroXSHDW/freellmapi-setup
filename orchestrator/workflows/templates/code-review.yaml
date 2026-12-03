@@ -1,0 +1,60 @@
+name: code-review
+version: "2.0.0"
+type: dag
+description: Multi-agent code review pipeline
+params:
+  - name: file
+    required: true
+    description: File or directory to review
+  - name: focus
+    required: false
+    default: "all"
+    description: Review focus (security, performance, style, all)
+
+steps:
+  - id: analyze
+    agent: analyst
+    prompt: |
+      Analyze the code in {{file}} for {{focus}} issues.
+      Provide structured findings with line numbers and severity.
+    output: analysis
+  
+  - id: review
+    agent: reviewer
+    depends_on: [analyze]
+    prompt: |
+      Review the analysis of {{file}}:
+      {{analysis}}
+      
+      Provide detailed code review with:
+      1. Critical issues (bugs, security vulnerabilities)
+      2. Performance concerns
+      3. Style/maintainability issues
+      4. Suggested fixes with code examples
+    output: review
+  
+  - id: test_suggestions
+    agent: tester
+    depends_on: [review]
+    prompt: |
+      Based on the review of {{file}}:
+      {{review}}
+      
+      Suggest specific test cases to cover the identified issues.
+    output: tests
+  
+  - id: synthesize
+    agent: synthesizer
+    depends_on: [analyze, review, test_suggestions]
+    prompt: |
+      Synthesize the code review for {{file}}:
+      
+      Analysis: {{analysis}}
+      Review: {{review}}
+      Test Suggestions: {{tests}}
+      
+      Create final report with priority fixes and action items.
+    output: final_report
+
+outputs:
+  - final_report

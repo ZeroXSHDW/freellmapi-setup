@@ -1,0 +1,22 @@
+name: quick-test
+description: Quick test workflow with fast agents
+steps:
+  - id: research
+    system: openbot
+    agent: fast
+    prompt: "Summarize key REST API design patterns in 3 bullet points."
+    output: research_findings
+    
+  - id: implement
+    system: opencode
+    agent: coding
+    prompt: "Create a simple Python FastAPI example based on: {{research_findings}}"
+    output: implementation
+    
+  - id: review
+    system: openbot
+    agent: reviewer
+    prompt: "Review this implementation for best practices: {{implementation}}"
+    output: review_results
+
+outputs: [implementation, review_results]

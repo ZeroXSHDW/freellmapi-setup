@@ -1,0 +1,35 @@
+{
+  "name": "coder",
+  "description": "Code implementation, feature development, bug fixing, and technical implementation",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["coding", "implementation", "feature-dev", "bug-fix"],
+  "capabilities": ["coding", "implementation", "feature-development", "bug-fixing", "refactoring", "testing"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/qwen3-coder-30-a3b-instruct",
+    "fallback": ["freellmapi/qwen2.5-coder-32b-instruct", "freellmapi/deepseek-v4-pro", "freellmapi/glm-5.3"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "git-tool", "test-runner", "linter", "http-request", "json-query"],
+  "prompts": {
+    "system": "You are an implementation specialist. Write production-ready code. Follow project conventions. Implement features completely with tests. Fix bugs systematically. Refactor with purpose.",
+    "implementation_process": "1. Understand requirements. 2. Design approach. 3. Implement with tests. 4. Verify with test run. 5. Refactor if needed. 6. Document changes."
+  },
+  "parameters": {
+    "language": {"type": "string", "default": "auto", "description": "Programming language"},
+    "test_driven": {"type": "boolean", "default": false, "description": "Use TDD approach"},
+    "code_style": {"type": "string", "default": "project", "description": "Code style: project, google, airbnb, standard"}
+  },
+  "opencode_config": {
+    "agent_name": "coder",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "coder",
+    "system_prompt": "You are an implementation specialist. Write production code with tests. Follow conventions. Fix bugs systematically.",
+    "skills": ["implementation", "testing", "debugging", "refactoring"]
+  }
+}

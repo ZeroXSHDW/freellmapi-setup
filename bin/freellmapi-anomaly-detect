@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# freellmapi-anomaly-detect - Anomaly detection for metrics
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+import statistics
+
+DB = "/tmp/freeapi.db"
+STATE_DIR = os.path.expanduser('~/freellmapi/anomaly-detection')
+os.makedirs(STATE_DIR, exist_ok=True)
+
+def get_metrics_series(hours=24, interval_minutes=60):
+    """Get time series metrics for anomaly detection"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    
+    # Get requests grouped by time interval
+    c.execute("""
+        SELECT 
+            strftime('%Y-%m-%d %H:%M', created_at) as minute,
+            platform,
+            requested_model,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) as failed,
+            AVG(CASE WHEN status='success' THEN latency_ms END) as avg_latency
+        FROM requests 
+        WHERE created_at > ?
+        GROUP BY minute, platform, requested_model
+        ORDER BY minute
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    # Organize by metric
+    series = {
+        'total_requests': {},
+        'success_rate': {},
+        'failure_rate': {},
+        'latency': {},
+    }
+    
+    for minute, platform, model, total, success, failed, avg_lat in rows:
+        key = f"{platform}:{model}" if model else platform
+        
+        if key not in series['total_requests']:
+            series['total_requests'][key] = []
+            series['success_rate'][key] = []
+            series['failure_rate'][key] = []
+            series['latency'][key] = []
+        
+        series['total_requests'][key].append((minute, total))
+        series['success_rate'][key].append((minute, success/total if total > 0 else 0))
+        series['failure_rate'][key].append((minute, failed/total if total > 0 else 0))
+        if avg_lat:
+            series['latency'][key].append((minute, avg_lat))
+    
+    return series
+
+def detect_anomalies(series, method='zscore', threshold=2.5):
+    """Detect anomalies in time series using z-score or IQR"""
+    anomalies = []
+    
+    for key, points in series.items():
+        if len(points) < 3:
+            continue
+        
+        values = [p[1] for p in points]
+        timestamps = [p[0] for p in points]
+        
+        try:
+            mean = statistics.mean(values)
+            stdev = statistics.stdev(values) if len(values) > 1 else 0
+            
+            if stdev == 0:
+                continue
+            
+            for i, (ts, val) in enumerate(zip(timestamps, values)):
+                zscore = abs(val - mean) / stdev
+                if zscore > threshold:
+                    anomalies.append({
+                        'key': key,
+                        'metric': 'latency' if 'latency' in str(series) else 'rate',
+                        'timestamp': ts,
+                        'value': val,
+                        'mean': mean,
+                        'stdev': stdev,
+                        'zscore': zscore,
+                        'severity': 'high' if zscore > 3.5 else 'medium'
+                    })
+        except:
+            pass
+    
+    return anomalies
+
+def detect_latency_spikes(hours=24):
+    """Detect latency spikes per model/provider"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    
+    c.execute("""
+        SELECT 
+            platform,
+            requested_model,
+            latency_ms,
+            created_at
+        FROM requests 
+        WHERE created_at > ? AND status='success' AND latency_ms > 0
+        ORDER BY platform, requested_model, created_at
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    # Group by platform:model
+    by_provider_model = {}
+    for platform, model, latency, ts in rows:
+        key = f"{platform}:{model}" if model else platform
+        if key not in by_provider_model:
+            by_provider_model[key] = []
+        by_provider_model[key].append((ts, latency))
+    
+    anomalies = []
+    for key, points in by_provider_model.items():
+        if len(points) < 5:
+            continue
+        
+        latencies = [p[1] for p in points]
+        timestamps = [p[0] for p in points]
+        
+        # Use rolling statistics
+        window = min(10, len(latencies))
+        for i in range(window, len(latencies)):
+            recent = latencies[i-window:i]
+            mean = statistics.mean(recent)
+            stdev = statistics.stdev(recent) if len(recent) > 1 else 0
+            
+            if stdev > 0:
+                zscore = abs(latencies[i] - mean) / stdev
+                if zscore > 3:
+                    anomalies.append({
+                        'key': key,
+                        'metric': 'latency_spike',
+                        'timestamp': timestamps[i],
+                        'value': latencies[i],
+                        'baseline_mean': mean,
+                        'baseline_stdev': stdev,
+                        'zscore': zscore,
+                        'severity': 'high' if zscore > 5 else 'medium'
+                    })
+    
+    return anomalies
+
+def detect_error_rate_anomalies(hours=24):
+    """Detect unusual error rate changes"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    
+    c.execute("""
+        SELECT 
+            platform,
+            requested_model,
+            strftime('%Y-%m-%d %H', created_at) as hour,
+            COUNT(*) as total,
+            SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) as failed
+        FROM requests 
+        WHERE created_at > ?
+        GROUP BY platform, requested_model, hour
+        ORDER BY platform, requested_model, hour
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    anomalies = []
+    by_key = {}
+    for platform, model, hour, total, failed in rows:
+        key = f"{platform}:{model}" if model else platform
+        if key not in by_key:
+            by_key[key] = []
+        by_key[key].append((hour, total, failed))
+    
+    for key, points in by_key.items():
+        if len(points) < 3:
+            continue
+        
+        error_rates = [f/t if t > 0 else 0 for _, t, f in points]
+        hours_list = [p[0] for p in points]
+        
+        if len(error_rates) >= 3:
+            mean = statistics.mean(error_rates)
+            stdev = statistics.stdev(error_rates) if len(error_rates) > 1 else 0
+            
+            if stdev > 0:
+                for i, (hour, total, failed) in enumerate(points):
+                    rate = failed/total if total > 0 else 0
+                    zscore = abs(rate - mean) / stdev
+                    if zscore > 2.5 and total >= 5:
+                        anomalies.append({
+                            'key': key,
+                            'metric': 'error_rate',
+                            'timestamp': hour,
+                            'value': rate,
+                            'mean': mean,
+                            'stdev': stdev,
+                            'zscore': zscore,
+                            'severity': 'high' if zscore > 4 else 'medium'
+                        })
+    
+    return anomalies
+
+def detect_cost_anomalies(hours=24):
+    """Detect unusual cost spikes"""
+    # This would require cost data - simplified version
+    return []
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Anomaly detection for freellmapi metrics')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    subparsers.add_parser('latency', help='Detect latency spikes')
+    subparsers.add_parser('error-rate', help='Detect error rate anomalies')
+    subparsers.add_parser('all', help='Run all anomaly detectors')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'latency':
+        anomalies = detect_latency_spikes()
+        print(f"Latency Spikes (last 24h): {len(anomalies)} found")
+        for a in anomalies:
+            print(f"  [{a['severity'].upper()}] {a['key']} at {a['timestamp']}: {a['value']:.0f}ms (z={a['zscore']:.1f}, baseline={a['baseline_mean']:.0f}±{a['baseline_stdev']:.0f})")
+            
+    elif args.command == 'error-rate':
+        anomalies = detect_error_rate_anomalies()
+        print(f"Error Rate Anomalies (last 24h): {len(anomalies)} found")
+        for a in anomalies:
+            print(f"  [{a['severity'].upper()}] {a['key']} at {a['timestamp']}: {a['value']:.1%} (z={a['zscore']:.1f})")
+            
+    elif args.command == 'all':
+        print("=== Running All Anomaly Detectors ===\n")
+        
+        lat_anomalies = detect_latency_spikes()
+        print(f"Latency Spikes: {len(lat_anomalies)}")
+        for a in lat_anomalies[:5]:
+            print(f"  [{a['severity'].upper()}] {a['key']} at {a['timestamp']}: {a['value']:.0f}ms (z={a['zscore']:.1f})")
+        
+        err_anomalies = detect_error_rate_anomalies()
+        print(f"\nError Rate Anomalies: {len(err_anomalies)}")
+        for a in err_anomalies[:5]:
+            print(f"  [{a['severity'].upper()}] {a['key']} at {a['timestamp']}: {a['value']:.1%} (z={a['zscore']:.1f})")
+        
+        total = len(lat_anomalies) + len(err_anomalies)
+        print(f"\nTotal anomalies: {total}")
+
+if __name__ == '__main__':
+    main()

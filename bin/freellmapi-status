@@ -1,0 +1,138 @@
+#!/bin/bash
+# freellmapi-status - Comprehensive system status
+
+GATEWAY="http://localhost:3001"
+KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+echo "╔══════════════════════════════════════════════════════════════════╗"
+echo "║              FreeLLMAPI System Status                            ║"
+echo "╚══════════════════════════════════════════════════════════════════╝"
+echo
+
+# Gateway & Docker
+echo "🔧 Core Services:"
+if curl -sf "$GATEWAY/health" >/dev/null 2>&1; then
+    echo "  ✅ Gateway:       RUNNING (http://localhost:3001)"
+else
+    echo "  ❌ Gateway:       DOWN"
+fi
+
+if docker ps --format '{{.Names}}' | grep -q freellmapi; then
+    echo "  ✅ Docker:        RUNNING (freellmapi-freellmapi-1)"
+else
+    echo "  ❌ Docker:        DOWN"
+fi
+
+# Launch agents
+echo
+echo "🚀 Launch Agents:"
+for agent in com.freellmapi com.freellmapi.alert com.freellmapi.warm com.freellmapi.metrics; do
+    LAUNCHCTL_OUT=$(launchctl list | grep "$agent" | head -1)
+    if [ -n "$LAUNCHCTL_OUT" ]; then
+        PID=$(echo "$LAUNCHCTL_OUT" | awk '{print $1}')
+        if [ "$PID" != "-" ] && [ "$PID" != "0" ] && [ "$PID" != "1" ] && [ "$PID" -gt 1 ] 2>/dev/null; then
+            echo "  ✅ $agent: RUNNING (PID: $PID)"
+        else
+            echo "  ⚠️  $agent: LOADED (not running)"
+        fi
+    else
+        echo "  ❌ $agent: NOT LOADED"
+    fi
+done
+
+# Metrics server check
+if curl -sf http://localhost:9090/metrics >/dev/null 2>&1; then
+    echo "  ✅ metrics-server: RUNNING (port 9090)"
+else
+    echo "  ❌ metrics-server: DOWN"
+fi
+
+# Models
+echo
+echo "🤖 Models:"
+MODELS_JSON=$(curl -sf -H "Authorization: Bearer $KEY" "$GATEWAY/v1/models" 2>/dev/null)
+TOTAL=$(echo "$MODELS_JSON" | jq '.data | length' 2>/dev/null || echo 0)
+AVAILABLE=$(echo "$MODELS_JSON" | jq '[.data[] | select(.available==true)] | length' 2>/dev/null || echo 0)
+TOOLS=$(echo "$MODELS_JSON" | jq '[.data[] | select(.available==true and (.supported_parameters | index("tools")))] | length' 2>/dev/null || echo 0)
+echo "  Total:       $TOTAL"
+echo "  Available:   $AVAILABLE"
+echo "  With Tools:  $TOOLS"
+
+# Top available models by provider
+echo
+echo "  Top Providers (available models):"
+echo "$MODELS_JSON" | jq -r '.data[] | select(.available==true) | .owned_by' | sort | uniq -c | sort -rn | head -8 | while read count provider; do
+    echo "    $provider: $count"
+done
+
+# Provider Keys
+echo
+echo "🔑 Provider Keys:"
+KEYS=$(sqlite3 /tmp/freeapi.db "SELECT platform, status FROM api_keys ORDER BY id;" 2>/dev/null)
+HEALTHY=$(echo "$KEYS" | grep -c "|healthy$" 2>/dev/null || echo 0)
+INVALID=$(echo "$KEYS" | grep -c "|invalid$" 2>/dev/null || echo 0)
+UNKNOWN=$(echo "$KEYS" | grep -c "|unknown$" 2>/dev/null || echo 0)
+TOTAL_KEYS=$((HEALTHY + INVALID + UNKNOWN))
+echo "  ✅ Healthy:   $HEALTHY"
+echo "  ❌ Invalid:   $INVALID"
+echo "  ❓ Unknown:   $UNKNOWN"
+echo "  Total:       $TOTAL_KEYS"
+
+if [ "$INVALID" -gt 0 ]; then
+    echo
+    echo "  Invalid providers:"
+    echo "$KEYS" | grep "|invalid$" | cut -d'|' -f1 | sed 's/^/    - /'
+fi
+
+# Fallback chain
+CHAIN=$(sqlite3 /tmp/freeapi.db "SELECT COUNT(*) FROM fallback_config;" 2>/dev/null)
+echo
+echo "🔄 Fallback Chain Depth: $CHAIN"
+
+# Metrics
+echo
+echo "📊 Metrics (last 100 requests):"
+METRICS_OUT=$(freellmapi-metrics 2>/dev/null)
+LATENCY_P50=$(echo "$METRICS_OUT" | grep 'freellmapi_latency_p50' | awk '{print $2}')
+LATENCY_P99=$(echo "$METRICS_OUT" | grep 'freellmapi_latency_p99' | awk '{print $2}')
+ERROR_RATE=$(echo "$METRICS_OUT" | grep 'freellmapi_error_rate' | awk '{print $2}')
+REQ_TOTAL=$(echo "$METRICS_OUT" | grep 'freellmapi_requests_total' | awk '{print $2}')
+REQ_ERRORS=$(echo "$METRICS_OUT" | grep 'freellmapi_requests_errors' | awk '{print $2}')
+echo "  P50 Latency:  ${LATENCY_P50:-0}ms"
+echo "  P99 Latency:  ${LATENCY_P99:-0}ms"
+echo "  Error Rate:   ${ERROR_RATE:-0}%"
+echo "  Requests:     ${REQ_TOTAL:-0} (Errors: ${REQ_ERRORS:-0})"
+
+# Prometheus endpoint
+echo
+echo "📈 Prometheus Metrics: http://localhost:9090/metrics"
+
+# Opencode
+echo
+echo "💻 Opencode Agents:"
+if [ -f ~/.config/opencode/opencode.json ]; then
+    AGENTS=$(jq -r '.agents | keys[]' ~/.config/opencode/opencode.json 2>/dev/null)
+    for agent in $AGENTS; do
+        MODEL=$(jq -r ".agents[\"$agent\"].model" ~/.config/opencode/opencode.json 2>/dev/null)
+        DESC=$(jq -r ".agents[\"$agent\"].description" ~/.config/opencode/opencode.json 2>/dev/null)
+        echo "  $agent: $MODEL - $DESC"
+    done
+fi
+
+# Backups
+echo
+echo "💾 Backups:"
+BACKUP_COUNT=$(ls -1 ~/freellmapi/backups/*.gz 2>/dev/null | wc -l | tr -d ' ')
+LATEST=$(ls -1t ~/freellmapi/backups/*.gz 2>/dev/null | head -1 | xargs basename 2>/dev/null || echo "none")
+echo "  Count:  $BACKUP_COUNT"
+echo "  Latest: $LATEST"
+
+# Cron jobs
+echo
+echo "⏰ Cron Jobs:"
+crontab -l | grep freellmapi | while read line; do
+    echo "  $line"
+done
+
+echo
+echo "══════════════════════════════════════════════════════════════════"

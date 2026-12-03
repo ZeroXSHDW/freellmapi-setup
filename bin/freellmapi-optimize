@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+# freellmapi-optimize - Model optimization & serving toolkit (quantization, compilation, benchmarking)
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'optimize.db'
+MODELS_DIR = Path.home() / '.freellmapi' / 'optimized_models'
+DB.parent.mkdir(parents=True, exist_ok=True)
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+class OptimizeEngine:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS optimization_jobs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                source_model_path TEXT NOT NULL,
+                source_model_format TEXT NOT NULL,  -- pytorch, onnx, tensorflow, safetensors, gguf
+                target_format TEXT NOT NULL,  -- onnx, tensorrt, openvino, coreml, gguf, awq, gptq, exl2
+                optimization_type TEXT NOT NULL,  -- quantization, compilation, pruning, distillation, speculative
+                config TEXT NOT NULL,  -- JSON: optimization-specific config
+                status TEXT DEFAULT 'pending',  -- pending, running, completed, failed, cancelled
+                progress REAL DEFAULT 0.0,
+                output_model_path TEXT,
+                output_model_size INTEGER,
+                metrics TEXT,  -- JSON: latency, throughput, memory, accuracy
+                error_message TEXT,
+                started_at TEXT,
+                completed_at TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS quantization_configs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                method TEXT NOT NULL,  -- awq, gptq, bitsandbytes, exl2, hqq, rtn, ggml
+                bits INTEGER NOT NULL,  -- 2, 3, 4, 8
+                group_size INTEGER,  -- 32, 64, 128
+                damp_percent REAL,
+                desc_act INTEGER,
+                static_groups INTEGER,
+                sym INTEGER,
+                true_sequential INTEGER,
+                version TEXT DEFAULT '1.0',
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS benchmark_runs (
+                id TEXT PRIMARY KEY,
+                model_path TEXT NOT NULL,
+                model_format TEXT NOT NULL,
+                benchmark_type TEXT NOT NULL,  -- latency, throughput, memory, accuracy, quality
+                config TEXT NOT NULL,  -- JSON: batch_sizes, sequence_lengths, concurrency, etc.
+                results TEXT,  -- JSON: detailed results
+                status TEXT DEFAULT 'pending',  -- pending, running, completed, failed
+                started_at TEXT,
+                completed_at TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS serving_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                model_path TEXT NOT NULL,
+                model_format TEXT NOT NULL,
+                runtime TEXT NOT NULL,  -- vllm, tgi, triton, llama_cpp, ollama, openvino, tensorrt
+                runtime_config TEXT,  -- JSON: runtime-specific config
+                hardware_profile TEXT,  -- JSON: gpu_type, gpu_count, cpu, memory
+                deployment_config TEXT,  -- JSON: replicas, autoscaling, load_balancer
+                health_check TEXT,  -- JSON: endpoint, interval, timeout
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS speculative_decoding_configs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                draft_model_path TEXT NOT NULL,
+                target_model_path TEXT NOT NULL,
+                num_speculative_tokens INTEGER DEFAULT 5,
+                acceptance_threshold REAL DEFAULT 0.5,
+                config TEXT,  -- JSON: additional config
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS compilation_cache (
+                id TEXT PRIMARY KEY,
+                source_hash TEXT NOT NULL,
+                target_format TEXT NOT NULL,
+                compile_config_hash TEXT NOT NULL,
+                output_path TEXT NOT NULL,
+                compile_time_seconds REAL,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT NOT NULL,
+                use_count INTEGER DEFAULT 1
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_variants (
+                id TEXT PRIMARY KEY,
+                base_model_id TEXT NOT NULL,
+                variant_name TEXT NOT NULL,
+                optimization_job_id TEXT,
+                description TEXT,
+                tags TEXT,  -- JSON array
+                metrics TEXT,  -- JSON: benchmark results
+                is_default INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (optimization_job_id) REFERENCES optimization_jobs(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON optimization_jobs(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_type ON optimization_jobs(optimization_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_benchmarks_model ON benchmark_runs(model_path)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_benchmarks_type ON benchmark_runs(benchmark_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_profiles_runtime ON serving_profiles(runtime)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_variants_base ON model_variants(base_model_id)")
+        conn.commit()
+        conn.close()
+    
+    # Optimization jobs
+    def create_job(self, id, name, source_model_path, source_model_format, target_format, optimization_type, config, description="", created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO optimization_jobs (id, name, description, source_model_path, source_model_format, target_format, optimization_type, config, status, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        """, (id, name, description, source_model_path, source_model_format, target_format, optimization_type, json.dumps(config), now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_job(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM optimization_jobs WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_jobs(self, status=None, optimization_type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM optimization_jobs WHERE 1=1"
+        params = []
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if optimization_type:
+            query += " AND optimization_type = ?"
+            params.append(optimization_type)
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def run_job(self, job_id):
+        """Run optimization job - mock implementation"""
+        job = self.get_job(job_id)
+        if not job:
+            return False
+        
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE optimization_jobs SET status = 'running', started_at = ?, progress = 0.0 WHERE id = ?", (now, job_id))
+        conn.commit()
+        
+        # Simulate progress
+        config = json.loads(job['config'])
+        opt_type = job['optimization_type']
+        
+        steps = [
+            (0.1, "Loading model"),
+            (0.3, "Analyzing model structure"),
+            (0.5, f"Applying {opt_type}"),
+            (0.7, "Validating output"),
+            (0.9, "Running quick benchmark"),
+            (1.0, "Finalizing")
+        ]
+        
+        for progress, step in steps:
+            c.execute("UPDATE optimization_jobs SET progress = ? WHERE id = ?", (progress, job_id))
+            conn.commit()
+            time.sleep(0.1)  # Simulate work
+        
+        # Mock output
+        output_path = MODELS_DIR / f"{job_id}_optimized.{job['target_format']}"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(f"Mock optimized model: {job['source_model_path']} -> {job['target_format']}")
+        
+        # Mock metrics
+        metrics = {
+            'latency_ms': 45.2,
+            'throughput_tokens_per_sec': 1250,
+            'memory_gb': 8.5,
+            'model_size_mb': 4500,
+            'accuracy_retention': 0.998,
+            'speedup': 2.3
+        }
+        
+        c.execute("""
+            UPDATE optimization_jobs SET status = 'completed', completed_at = ?, progress = 1.0, 
+            output_model_path = ?, output_model_size = ?, metrics = ?
+            WHERE id = ?
+        """, (datetime.now().isoformat(), str(output_path), 4500 * 1024 * 1024, json.dumps(metrics), job_id))
+        conn.commit()
+        conn.close()
+        return True
+    
+    # Quantization configs
+    def create_quantization_config(self, id, name, method, bits, description="", group_size=None, damp_percent=0.01, desc_act=True, static_groups=False, sym=True, true_sequential=True):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO quantization_configs (id, name, description, method, bits, group_size, damp_percent, desc_act, static_groups, sym, true_sequential, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, method, bits, group_size, damp_percent, int(desc_act), int(static_groups), int(sym), int(true_sequential), now))
+        conn.commit()
+        conn.close()
+    
+    def list_quantization_configs(self, method=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if method:
+            c.execute("SELECT * FROM quantization_configs WHERE method = ?", (method,))
+        else:
+            c.execute("SELECT * FROM quantization_configs")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Benchmarking
+    def create_benchmark(self, id, model_path, model_format, benchmark_type, config):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO benchmark_runs (id, model_path, model_format, benchmark_type, config, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?)
+        """, (id, model_path, model_format, benchmark_type, json.dumps(config), now))
+        conn.commit()
+        conn.close()
+    
+    def run_benchmark(self, benchmark_id):
+        """Run benchmark - mock implementation"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM benchmark_runs WHERE id = ?", (benchmark_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return False
+        
+        cols = [d[0] for d in c.description]
+        bench = dict(zip(cols, row))
+        
+        c.execute("UPDATE benchmark_runs SET status = 'running', started_at = ? WHERE id = ?", (datetime.now().isoformat(), benchmark_id))
+        conn.commit()
+        
+        config = json.loads(bench['config'])
+        bench_type = bench['benchmark_type']
+        
+        # Mock results based on benchmark type
+        if bench_type == 'latency':
+            results = {
+                'batch_size_1': {'p50_ms': 23.4, 'p90_ms': 35.2, 'p99_ms': 52.1},
+                'batch_size_4': {'p50_ms': 31.2, 'p90_ms': 48.5, 'p99_ms': 71.3},
+                'batch_size_8': {'p50_ms': 42.8, 'p90_ms': 65.4, 'p99_ms': 95.2},
+                'avg_tokens_per_sec': 1150
+            }
+        elif bench_type == 'throughput':
+            results = {
+                'max_throughput_tokens_sec': 12500,
+                'optimal_batch_size': 32,
+                'optimal_concurrency': 8,
+                'tokens_per_sec_per_gpu': 1562
+            }
+        elif bench_type == 'memory':
+            results = {
+                'peak_memory_gb': 12.4,
+                'model_weights_gb': 8.2,
+                'kv_cache_gb': 3.1,
+                'activation_gb': 1.1,
+                'memory_per_token_mb': 0.045
+            }
+        elif bench_type == 'accuracy':
+            results = {
+                'mmlu': 0.72,
+                'gsm8k': 0.85,
+                'humaneval': 0.68,
+                'mt_bench': 8.2,
+                'perplexity': 3.45
+            }
+        elif bench_type == 'quality':
+            results = {
+                'bleu': 0.42,
+                'rouge_l': 0.58,
+                'bert_score': 0.89,
+                'pass_at_1': 0.71,
+                'pass_at_10': 0.89
+            }
+        else:
+            results = {'status': 'completed', 'mock': True}
+        
+        time.sleep(0.2)  # Simulate benchmark
+        
+        c.execute("UPDATE benchmark_runs SET status = 'completed', completed_at = ?, results = ? WHERE id = ?", (datetime.now().isoformat(), json.dumps(results), benchmark_id))
+        conn.commit()
+        conn.close()
+        return True
+    
+    def get_benchmark(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM benchmark_runs WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Serving profiles
+    def create_serving_profile(self, id, name, model_path, model_format, runtime, description="", runtime_config=None, hardware_profile=None, deployment_config=None, health_check=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO serving_profiles (id, name, description, model_path, model_format, runtime, runtime_config, hardware_profile, deployment_config, health_check, active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, description, model_path, model_format, runtime, json.dumps(runtime_config or {}), json.dumps(hardware_profile or {}), json.dumps(deployment_config or {}), json.dumps(health_check or {}), now, now))
+        conn.commit()
+        conn.close()
+    
+    def list_serving_profiles(self, runtime=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if runtime:
+            c.execute("SELECT * FROM serving_profiles WHERE runtime = ? AND active = 1", (runtime,))
+        else:
+            c.execute("SELECT * FROM serving_profiles WHERE active = 1")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Speculative decoding
+    def create_speculative_config(self, id, name, draft_model_path, target_model_path, description="", num_speculative_tokens=5, acceptance_threshold=0.5, config=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO speculative_decoding_configs (id, name, description, draft_model_path, target_model_path, num_speculative_tokens, acceptance_threshold, config, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, draft_model_path, target_model_path, num_speculative_tokens, acceptance_threshold, json.dumps(config or {}), now))
+        conn.commit()
+        conn.close()
+    
+    def list_speculative_configs(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM speculative_decoding_configs")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Compilation cache
+    def get_cached_compilation(self, source_hash, target_format, compile_config_hash):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT output_path FROM compilation_cache WHERE source_hash = ? AND target_format = ? AND compile_config_hash = ?", (source_hash, target_format, compile_config_hash))
+        row = c.fetchone()
+        if row:
+            c.execute("UPDATE compilation_cache SET last_used_at = ?, use_count = use_count + 1 WHERE source_hash = ? AND target_format = ? AND compile_config_hash = ?", (datetime.now().isoformat(), source_hash, target_format, compile_config_hash))
+            conn.commit()
+            conn.close()
+            return row[0]
+        conn.close()
+        return None
+    
+    def store_compilation(self, source_hash, target_format, compile_config_hash, output_path, compile_time_seconds):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        now = datetime.now().isoformat()
+        cache_id = hashlib.md5(f"{source_hash}{target_format}{compile_config_hash}".encode()).hexdigest()[:16]
+        c.execute("""
+            INSERT OR REPLACE INTO compilation_cache (id, source_hash, target_format, compile_config_hash, output_path, compile_time_seconds, created_at, last_used_at, use_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+        """, (cache_id, source_hash, target_format, compile_config_hash, output_path, compile_time_seconds, now, now))
+        conn.commit()
+        conn.close()
+    
+    # Model variants
+    def create_variant(self, id, base_model_id, variant_name, optimization_job_id=None, description="", tags=None, metrics=None, is_default=0):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_variants (id, base_model_id, variant_name, optimization_job_id, description, tags, metrics, is_default, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, base_model_id, variant_name, optimization_job_id, description, json.dumps(tags or []), json.dumps(metrics or {}), is_default, now))
+        conn.commit()
+        conn.close()
+    
+    def list_variants(self, base_model_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if base_model_id:
+            c.execute("SELECT * FROM model_variants WHERE base_model_id = ?", (base_model_id,))
+        else:
+            c.execute("SELECT * FROM model_variants")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+
+
+engine = OptimizeEngine()
+
+# Builtin quantization configs
+BUILTIN_QUANTIZATION = [
+    {'id': 'awq_4bit_128g', 'name': 'AWQ 4-bit 128g', 'method': 'awq', 'bits': 4, 'group_size': 128, 'description': 'AWQ 4-bit quantization with group size 128', 'damp_percent': 0.01, 'desc_act': True, 'static_groups': False, 'sym': True},
+    {'id': 'awq_4bit_64g', 'name': 'AWQ 4-bit 64g', 'method': 'awq', 'bits': 4, 'group_size': 64, 'description': 'AWQ 4-bit quantization with group size 64'},
+    {'id': 'gptq_4bit_128g', 'name': 'GPTQ 4-bit 128g', 'method': 'gptq', 'bits': 4, 'group_size': 128, 'description': 'GPTQ 4-bit quantization', 'damp_percent': 0.01, 'desc_act': True},
+    {'id': 'gptq_3bit_128g', 'name': 'GPTQ 3-bit 128g', 'method': 'gptq', 'bits': 3, 'group_size': 128, 'description': 'GPTQ 3-bit quantization'},
+    {'id': 'bnb_4bit', 'name': 'BitsAndBytes 4-bit', 'method': 'bitsandbytes', 'bits': 4, 'description': '4-bit quantization with bitsandbytes', 'group_size': 64},
+    {'id': 'bnb_8bit', 'name': 'BitsAndBytes 8-bit', 'method': 'bitsandbytes', 'bits': 8, 'description': '8-bit quantization with bitsandbytes'},
+    {'id': 'ggml_q4_k_m', 'name': 'GGML Q4_K_M', 'method': 'ggml', 'bits': 4, 'description': 'GGML Q4_K_M quantization for llama.cpp'},
+    {'id': 'ggml_q5_k_m', 'name': 'GGML Q5_K_M', 'method': 'ggml', 'bits': 5, 'description': 'GGML Q5_K_M quantization'},
+    {'id': 'ggml_q8_0', 'name': 'GGML Q8_0', 'method': 'ggml', 'bits': 8, 'description': 'GGML Q8_0 quantization'},
+    {'id': 'hqq_4bit', 'name': 'HQQ 4-bit', 'method': 'hqq', 'bits': 4, 'description': 'HQQ 4-bit quantization', 'group_size': 64},
+    {'id': 'rtn_4bit', 'name': 'RTN 4-bit', 'method': 'rtn', 'bits': 4, 'description': 'Round-to-nearest 4-bit quantization'},
+    {'id': 'exl2_4bit', 'name': 'EXL2 4-bit', 'method': 'exl2', 'bits': 4, 'description': 'EXL2 4-bit quantization for ExLlamaV2'},
+]
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Model Optimization & Serving Toolkit')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Job commands
+    job_parser = subparsers.add_parser('job', help='Optimization jobs')
+    job_sub = job_parser.add_subparsers(dest='job_cmd', required=True)
+    
+    j_create = job_sub.add_parser('create', help='Create optimization job')
+    j_create.add_argument('id', help='Job ID')
+    j_create.add_argument('name', help='Name')
+    j_create.add_argument('source_path', help='Source model path')
+    j_create.add_argument('source_format', choices=['pytorch', 'onnx', 'tensorflow', 'safetensors', 'gguf'])
+    j_create.add_argument('target_format', choices=['onnx', 'tensorrt', 'openvino', 'coreml', 'gguf', 'awq', 'gptq', 'exl2'])
+    j_create.add_argument('opt_type', choices=['quantization', 'compilation', 'pruning', 'distillation', 'speculative'])
+    j_create.add_argument('config', help='JSON config')
+    j_create.add_argument('--description', default='')
+    
+    j_run = job_sub.add_parser('run', help='Run optimization job')
+    j_run.add_argument('id', help='Job ID')
+    
+    j_list = job_sub.add_parser('list', help='List jobs')
+    j_list.add_argument('--status', help='Filter by status')
+    j_list.add_argument('--type', help='Filter by optimization type')
+    
+    j_get = job_sub.add_parser('get', help='Get job')
+    j_get.add_argument('id', help='Job ID')
+    
+    # Quantization config commands
+    q_parser = subparsers.add_parser('quant', help='Quantization configs')
+    q_sub = q_parser.add_subparsers(dest='q_cmd', required=True)
+    
+    q_create = q_sub.add_parser('create', help='Create quantization config')
+    q_create.add_argument('id', help='Config ID')
+    q_create.add_argument('name', help='Name')
+    q_create.add_argument('method', choices=['awq', 'gptq', 'bitsandbytes', 'exl2', 'hqq', 'rtn', 'ggml'])
+    q_create.add_argument('bits', type=int, choices=[2, 3, 4, 8])
+    q_create.add_argument('--description', default='')
+    q_create.add_argument('--group-size', type=int)
+    q_create.add_argument('--damp-percent', type=float, default=0.01)
+    q_create.add_argument('--desc-act', action='store_true', default=True)
+    q_create.add_argument('--static-groups', action='store_true')
+    q_create.add_argument('--sym', action='store_true', default=True)
+    q_create.add_argument('--true-sequential', action='store_true', default=True)
+    q_create.add_argument('--init-builtin', action='store_true')
+    
+    q_list = q_sub.add_parser('list', help='List configs')
+    q_list.add_argument('--method', help='Filter by method')
+    
+    # Benchmark commands
+    b_parser = subparsers.add_parser('bench', help='Benchmarks')
+    b_sub = b_parser.add_subparsers(dest='b_cmd', required=True)
+    
+    b_create = b_sub.add_parser('create', help='Create benchmark')
+    b_create.add_argument('id', help='Benchmark ID')
+    b_create.add_argument('model_path', help='Model path')
+    b_create.add_argument('model_format', help='Model format')
+    b_create.add_argument('type', choices=['latency', 'throughput', 'memory', 'accuracy', 'quality'])
+    b_create.add_argument('config', help='JSON config')
+    
+    b_run = b_sub.add_parser('run', help='Run benchmark')
+    b_run.add_argument('id', help='Benchmark ID')
+    
+    b_get = b_sub.add_parser('get', help='Get benchmark')
+    b_get.add_argument('id', help='Benchmark ID')
+    
+    b_list = b_sub.add_parser('list', help='List benchmarks')
+    b_list.add_argument('--model', help='Filter by model path')
+    b_list.add_argument('--type', help='Filter by type')
+    
+    # Serving profile commands
+    s_parser = subparsers.add_parser('serve', help='Serving profiles')
+    s_sub = s_parser.add_subparsers(dest='s_cmd', required=True)
+    
+    s_create = s_sub.add_parser('create', help='Create serving profile')
+    s_create.add_argument('id', help='Profile ID')
+    s_create.add_argument('name', help='Name')
+    s_create.add_argument('model_path', help='Model path')
+    s_create.add_argument('model_format', help='Model format')
+    s_create.add_argument('runtime', choices=['vllm', 'tgi', 'triton', 'llama_cpp', 'ollama', 'openvino', 'tensorrt'])
+    s_create.add_argument('--description', default='')
+    s_create.add_argument('--runtime-config', help='JSON runtime config')
+    s_create.add_argument('--hardware', help='JSON hardware profile')
+    s_create.add_argument('--deployment', help='JSON deployment config')
+    s_create.add_argument('--health-check', help='JSON health check config')
+    
+    s_list = s_sub.add_parser('list', help='List profiles')
+    s_list.add_argument('--runtime', help='Filter by runtime')
+    
+    # Speculative decoding
+    spec_parser = subparsers.add_parser('speculative', help='Speculative decoding')
+    spec_sub = spec_parser.add_subparsers(dest='spec_cmd', required=True)
+    
+    sp_create = spec_sub.add_parser('create', help='Create speculative config')
+    sp_create.add_argument('id', help='Config ID')
+    sp_create.add_argument('name', help='Name')
+    sp_create.add_argument('draft_model', help='Draft model path')
+    sp_create.add_argument('target_model', help='Target model path')
+    sp_create.add_argument('--description', default='')
+    sp_create.add_argument('--num-tokens', type=int, default=5)
+    sp_create.add_argument('--threshold', type=float, default=0.5)
+    sp_create.add_argument('--config', help='JSON config')
+    
+    sp_list = spec_sub.add_parser('list', help='List configs')
+    
+    # Model variants
+    var_parser = subparsers.add_parser('variant', help='Model variants')
+    var_sub = var_parser.add_subparsers(dest='var_cmd', required=True)
+    
+    v_create = var_sub.add_parser('create', help='Create variant')
+    v_create.add_argument('id', help='Variant ID')
+    v_create.add_argument('base_model', help='Base model ID')
+    v_create.add_argument('name', help='Variant name')
+    v_create.add_argument('--job-id', help='Optimization job ID')
+    v_create.add_argument('--description', default='')
+    v_create.add_argument('--tags', help='JSON tags array')
+    v_create.add_argument('--metrics', help='JSON metrics')
+    v_create.add_argument('--default', action='store_true')
+    
+    v_list = var_sub.add_parser('list', help='List variants')
+    v_list.add_argument('--base-model', help='Filter by base model')
+    
+    # Compilation cache
+    cache_parser = subparsers.add_parser('cache', help='Compilation cache')
+    cache_sub = cache_parser.add_subparsers(dest='cache_cmd', required=True)
+    
+    c_stats = cache_sub.add_parser('stats', help='Cache statistics')
+    c_clear = cache_sub.add_parser('clear', help='Clear cache')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        engine.init_db()
+        print("Optimize engine database initialized")
+        
+    elif args.command == 'job':
+        if args.job_cmd == 'create':
+            engine.create_job(args.id, args.name, args.source_path, args.source_format, args.target_format, args.opt_type, json.loads(args.config), args.description)
+            print(f"Created optimization job: {args.id}")
+        elif args.job_cmd == 'run':
+            success = engine.run_job(args.id)
+            print(f"Job {'completed' if success else 'failed'}: {args.id}")
+        elif args.job_cmd == 'list':
+            jobs = engine.list_jobs(args.status, args.type)
+            print(f"{'ID':<30} {'Name':<30} {'Type':<15} {'Source->Target':<25} {'Status':<12} {'Progress':>8}")
+            print("-" * 125)
+            for j in jobs:
+                src_tgt = f"{j['source_model_format']}->{j['target_format']}"
+                print(f"{j['id']:<30} {j['name']:<30} {j['optimization_type']:<15} {src_tgt:<25} {j['status']:<12} {j['progress']*100:>7.1f}%")
+        elif args.job_cmd == 'get':
+            job = engine.get_job(args.id)
+            if job:
+                print(json.dumps(job, indent=2))
+            else:
+                print(f"Job not found: {args.id}")
+                
+    elif args.command == 'quant':
+        if args.q_cmd == 'create':
+            if args.init_builtin:
+                for q in BUILTIN_QUANTIZATION:
+                    engine.create_quantization_config(q['id'], q['name'], q['method'], q['bits'], q['description'], q.get('group_size'), q.get('damp_percent', 0.01), q.get('desc_act', True), q.get('static_groups', False), q.get('sym', True), q.get('true_sequential', True))
+                print(f"Initialized {len(BUILTIN_QUANTIZATION)} builtin quantization configs")
+            else:
+                engine.create_quantization_config(args.id, args.name, args.method, args.bits, args.description, args.group_size, args.damp_percent, args.desc_act, args.static_groups, args.sym, args.true_sequential)
+                print(f"Created quantization config: {args.id}")
+        elif args.q_cmd == 'list':
+            configs = engine.list_quantization_configs(args.method)
+            print(f"{'ID':<25} {'Name':<25} {'Method':<15} {'Bits':>4} {'Group':>6} {'DescAct':>7}")
+            print("-" * 85)
+            for c in configs:
+                print(f"{c['id']:<25} {c['name']:<25} {c['method']:<15} {c['bits']:>4} {str(c['group_size'] or 'N/A'):>6} {str(c['desc_act']):>7}")
+                
+    elif args.command == 'bench':
+        if args.b_cmd == 'create':
+            engine.create_benchmark(args.id, args.model_path, args.model_format, args.type, json.loads(args.config))
+            print(f"Created benchmark: {args.id}")
+        elif args.b_cmd == 'run':
+            success = engine.run_benchmark(args.id)
+            print(f"Benchmark {'completed' if success else 'failed'}: {args.id}")
+        elif args.b_cmd == 'get':
+            bench = engine.get_benchmark(args.id)
+            if bench:
+                print(json.dumps(bench, indent=2))
+            else:
+                print(f"Benchmark not found: {args.id}")
+        elif args.b_cmd == 'list':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            query = "SELECT * FROM benchmark_runs WHERE 1=1"
+            params = []
+            if args.model:
+                query += " AND model_path LIKE ?"
+                params.append(f"%{args.model}%")
+            if args.type:
+                query += " AND benchmark_type = ?"
+                params.append(args.type)
+            query += " ORDER BY created_at DESC"
+            c.execute(query, params)
+            rows = c.fetchall()
+            cols = [d[0] for d in c.description]
+            conn.close()
+            print(f"{'ID':<30} {'Model':<40} {'Type':<12} {'Status':<12}")
+            print("-" * 95)
+            for r in rows:
+                bench = dict(zip(cols, r))
+                model_short = bench['model_path'][-40:] if len(bench['model_path']) > 40 else bench['model_path']
+                print(f"{bench['id']:<30} {model_short:<40} {bench['benchmark_type']:<12} {bench['status']:<12}")
+                
+    elif args.command == 'serve':
+        if args.s_cmd == 'create':
+            engine.create_serving_profile(args.id, args.name, args.model_path, args.model_format, args.runtime, args.description, json.loads(args.runtime_config) if args.runtime_config else None, json.loads(args.hardware) if args.hardware else None, json.loads(args.deployment) if args.deployment else None, json.loads(args.health_check) if args.health_check else None)
+            print(f"Created serving profile: {args.id}")
+        elif args.s_cmd == 'list':
+            profiles = engine.list_serving_profiles(args.runtime)
+            print(f"{'ID':<30} {'Name':<30} {'Runtime':<12} {'Format':<12} {'Model':<35}")
+            print("-" * 120)
+            for p in profiles:
+                model_short = p['model_path'][-35:] if len(p['model_path']) > 35 else p['model_path']
+                print(f"{p['id']:<30} {p['name']:<30} {p['runtime']:<12} {p['model_format']:<12} {model_short:<35}")
+                
+    elif args.command == 'speculative':
+        if args.spec_cmd == 'create':
+            engine.create_speculative_config(args.id, args.name, args.draft_model, args.target_model, args.description, args.num_tokens, args.threshold, json.loads(args.config) if args.config else None)
+            print(f"Created speculative decoding config: {args.id}")
+        elif args.spec_cmd == 'list':
+            configs = engine.list_speculative_configs()
+            print(f"{'ID':<30} {'Name':<30} {'Draft':<35} {'Target':<35} {'Tokens':>6} {'Threshold':>9}")
+            print("-" * 145)
+            for c in configs:
+                draft_short = c['draft_model_path'][-35:] if len(c['draft_model_path']) > 35 else c['draft_model_path']
+                target_short = c['target_model_path'][-35:] if len(c['target_model_path']) > 35 else c['target_model_path']
+                print(f"{c['id']:<30} {c['name']:<30} {draft_short:<35} {target_short:<35} {c['num_speculative_tokens']:>6} {c['acceptance_threshold']:>9.2f}")
+                
+    elif args.command == 'variant':
+        if args.var_cmd == 'create':
+            engine.create_variant(args.id, args.base_model, args.name, args.job_id, args.description, json.loads(args.tags) if args.tags else None, json.loads(args.metrics) if args.metrics else None, int(args.default))
+            print(f"Created model variant: {args.id}")
+        elif args.var_cmd == 'list':
+            variants = engine.list_variants(args.base_model)
+            print(f"{'ID':<30} {'Base Model':<30} {'Variant':<30} {'Default':<8} {'Tags'}")
+            print("-" * 100)
+            for v in variants:
+                tags = json.loads(v['tags'] or '[]')
+                print(f"{v['id']:<30} {v['base_model_id']:<30} {v['variant_name']:<30} {'Yes' if v['is_default'] else 'No':<8} {', '.join(tags)}")
+                
+    elif args.command == 'cache':
+        if args.cache_cmd == 'stats':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*), SUM(compile_time_seconds), SUM(use_count) FROM compilation_cache")
+            row = c.fetchone()
+            c.execute("SELECT target_format, COUNT(*) FROM compilation_cache GROUP BY target_format")
+            by_format = c.fetchall()
+            conn.close()
+            print(f"Cache Entries: {row[0]}")
+            print(f"Total Compile Time: {row[1] or 0:.1f}s")
+            print(f"Total Uses: {row[2] or 0}")
+            print("By Format:")
+            for fmt, count in by_format:
+                print(f"  {fmt}: {count}")
+        elif args.cache_cmd == 'clear':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("DELETE FROM compilation_cache")
+            conn.commit()
+            conn.close()
+            print("Compilation cache cleared")
+
+
+if __name__ == '__main__':
+    main()

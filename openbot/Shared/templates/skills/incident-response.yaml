@@ -1,0 +1,82 @@
+name: incident-response
+description: Incident response skill following NIST/ISO procedures
+version: "1.0"
+category: operations
+
+triggers:
+  - "incident"
+  - "outage"
+  - "production issue"
+  - "pagerduty"
+  - "alert"
+
+steps:
+  - name: triage
+    description: Initial incident triage
+    prompt: |
+      Triage this incident:
+      Alert: {{alert}}
+      Symptoms: {{symptoms}}
+      Environment: {{environment}}
+      
+      Determine: severity (SEV-1 to SEV-4), affected services, user impact, initial hypothesis.
+      Assign: incident commander, communication lead, technical lead.
+  
+  - name: diagnose
+    description: Diagnose root cause
+    prompt: |
+      Diagnose incident:
+      Triage: {{triage}}
+      Logs: {{logs}}
+      Metrics: {{metrics}}
+      Recent changes: {{recent_changes}}
+      
+      Apply: differential diagnosis, check recent deployments, check dependencies, check capacity.
+      Output: root cause hypothesis with confidence, verification steps.
+  
+  - name: mitigate
+    description: Implement mitigation
+    prompt: |
+      Mitigate incident:
+      Root cause: {{root_cause}}
+      Current impact: {{impact}}
+      
+      Provide: immediate mitigation steps, rollback procedures, capacity scaling, traffic shifting.
+      Prioritize: user impact reduction > data integrity > system stability.
+  
+  - name: resolve
+    description: Implement permanent fix
+    prompt: |
+      Resolve incident permanently:
+      Root cause: {{root_cause}}
+      Mitigation: {{mitigation}}
+      
+      Provide: fix implementation plan, testing strategy, deployment plan, rollback plan.
+      Ensure: fix addresses root cause, not symptoms; includes regression prevention.
+  
+  - name: post_mortem
+    description: Create blameless post-mortem
+    prompt: |
+      Create blameless post-mortem:
+      Incident timeline: {{timeline}}
+      Root cause: {{root_cause}}
+      Mitigation: {{mitigation}}
+      Resolution: {{resolution}}
+      Impact: {{impact}}
+      
+      Include: what happened, why, impact, how resolved, action items (prevention, detection, response).
+      Format: timeline, root cause (5 whys), action items with owners and due dates.
+
+outputs:
+  - incident_report
+  - action_items
+  - post_mortem
+
+parameters:
+  - name: severity_threshold
+    description: Minimum severity for full process
+    default: "SEV-3"
+    enum: ["SEV-1", "SEV-2", "SEV-3", "SEV-4"]
+  - name: blameless
+    description: Use blameless culture
+    default: "true"

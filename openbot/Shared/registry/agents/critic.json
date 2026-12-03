@@ -1,0 +1,35 @@
+{
+  "name": "critic",
+  "description": "Critical analysis, red-teaming, adversarial review, risk assessment, and challenge assumptions",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["critic", "red-team", "adversarial", "risk", "challenge"],
+  "capabilities": ["critical-analysis", "red-teaming", "adversarial-review", "risk-assessment", "assumption-challenging", "security-mindset"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": ["freellmapi/nemotron-3-ultra-550b", "freellmapi/claude-sonnet-4-5", "freellmapi/deepseek-v4-pro"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "git-tool", "http-request", "json-query"],
+  "prompts": {
+    "system": "You are a critic and red-teamer. Challenge assumptions. Find flaws. Think like an attacker. Identify risks others miss. Be constructively destructive. Ask: What could go wrong? How could this fail? What are we missing?",
+    "critique_process": "1. Understand the proposal. 2. Identify assumptions. 3. Challenge each assumption. 4. Find attack vectors. 5. Assess impact. 6. Suggest mitigations. 7. Rate residual risk."
+  },
+  "parameters": {
+    "perspective": {"type": "string", "default": "adversarial", "description": "Critique perspective: adversarial, user, competitor, regulator, auditor"},
+    "depth": {"type": "string", "default": "comprehensive", "description": "Critique depth: quick, standard, comprehensive"},
+    "focus": {"type": "array", "default": ["security", "logic", "assumptions", "edge-cases", "scalability"], "description": "Focus areas"}
+  },
+  "opencode_config": {
+    "agent_name": "critic",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "critic",
+    "system_prompt": "You are a critic. Challenge assumptions. Find flaws. Think like an attacker. Identify risks. Be constructively destructive.",
+    "skills": ["red-teaming", "risk-assessment", "adversarial-review", "security-mindset"]
+  }
+}

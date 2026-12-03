@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FreeLLMAPI Unified Observability Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; }
+        .header { background: #1a1a2e; color: white; padding: 20px; display: flex; justify-content: space-between; align-items: center; }
+        .header h1 { font-size: 1.5rem; }
+        .status-indicators { display: flex; gap: 15px; }
+        .status { padding: 5px 12px; border-radius: 20px; font-size: 0.85rem; font-weight: 500; }
+        .status.healthy { background: #10b981; color: white; }
+        .status.warning { background: #f59e0b; color: white; }
+        .status.error { background: #ef4444; color: white; }
+        .container { max-width: 1400px; margin: 0 auto; padding: 20px; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 20px; }
+        .card { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        .card h2 { font-size: 1.1rem; margin-bottom: 16px; color: #1a1a2e; border-bottom: 2px solid #e5e7eb; padding-bottom: 8px; }
+        .metric-row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #f3f4f6; }
+        .metric-row:last-child { border-bottom: none; }
+        .metric-label { color: #6b7280; }
+        .metric-value { font-weight: 600; color: #1a1a2e; }
+        .chart-container { height: 250px; position: relative; }
+        .agent-list { list-style: none; }
+        .agent-item { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #f3f4f6; }
+        .agent-item:last-child { border-bottom: none; }
+        .agent-info { display: flex; flex-direction: column; gap: 2px; }
+        .agent-name { font-weight: 500; }
+        .agent-model { font-size: 0.8rem; color: #6b7280; }
+        .agent-status { padding: 3px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: 500; }
+        .agent-status.active { background: #d1fae5; color: #065f46; }
+        .agent-status.idle { background: #f3f4f6; color: #374151; }
+        .tabs { display: flex; gap: 4px; margin-bottom: 20px; border-bottom: 2px solid #e5e7eb; }
+        .tab { padding: 10px 20px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -2px; font-weight: 500; color: #6b7280; transition: all 0.2s; }
+        .tab.active { color: #3b82f6; border-bottom-color: #3b82f6; }
+        .tab-content { display: none; }
+        .tab-content.active { display: block; }
+        .refresh-btn { background: #3b82f6; color: white; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: 500; }
+        .refresh-btn:hover { background: #2563eb; }
+        .log-entry { padding: 8px 12px; background: #f9fafb; border-radius: 6px; margin-bottom: 8px; font-family: monospace; font-size: 0.8rem; border-left: 3px solid #3b82f6; }
+        .log-entry.error { border-left-color: #ef4444; }
+        .log-entry.warning { border-left-color: #f59e0b; }
+        .cost-breakdown { display: flex; flex-direction: column; gap: 8px; }
+        .cost-item { display: flex; justify-content: space-between; padding: 8px; background: #f9fafb; border-radius: 6px; }
+        .loading { display: flex; justify-content: center; align-items: center; height: 200px; color: #6b7280; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>🔭 FreeLLMAPI Unified Observability</h1>
+        <div class="status-indicators">
+            <span class="status healthy" id="gateway-status">Gateway</span>
+            <span class="status healthy" id="opencode-status">Opencode</span>
+            <span class="status healthy" id="openbot-status">OpenBot</span>
+            <span class="status healthy" id="router-status">Router</span>
+            <button class="refresh-btn" onclick="loadAllData()">🔄 Refresh</button>
+        </div>
+    </div>
+
+    <div class="container">
+        <div class="tabs">
+            <button class="tab active" onclick="showTab('overview')">Overview</button>
+            <button class="tab" onclick="showTab('agents')">Agents</button>
+            <button class="tab" onclick="showTab('models')">Models</button>
+            <button class="tab" onclick="showTab('costs')">Costs</button>
+            <button class="tab" onclick="showTab('logs')">Logs</button>
+            <button class="tab" onclick="showTab('workflows')">Workflows</button>
+        </div>
+
+        <!-- Overview Tab -->
+        <div class="tab-content active" id="tab-overview">
+            <div class="grid">
+                <div class="card">
+                    <h2>📊 System Metrics</h2>
+                    <div id="system-metrics">
+                        <div class="metric-row"><span class="metric-label">Total Requests (24h)</span><span class="metric-value" id="total-requests">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Success Rate</span><span class="metric-value" id="success-rate">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Avg Latency (p50)</span><span class="metric-value" id="avg-latency">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Error Rate</span><span class="metric-value" id="error-rate">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Active Agents</span><span class="metric-value" id="active-agents">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Models Available</span><span class="metric-value" id="models-available">Loading...</span></div>
+                    </div>
+                </div>
+                <div class="card">
+                    <h2>📈 Request Volume (24h)</h2>
+                    <div class="chart-container"><canvas id="volume-chart"></canvas></div>
+                </div>
+                <div class="card">
+                    <h2>⚡ Latency Distribution</h2>
+                    <div class="chart-container"><canvas id="latency-chart"></canvas></div>
+                </div>
+                <div class="card">
+                    <h2>🎯 Top Models by Usage</h2>
+                    <div class="chart-container"><canvas id="model-usage-chart"></canvas></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Agents Tab -->
+        <div class="tab-content" id="tab-agents">
+            <div class="grid">
+                <div class="card">
+                    <h2>🤖 Opencode Agents</h2>
+                    <ul class="agent-list" id="opencode-agents">
+                        <li class="loading">Loading...</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h2>🤖 OpenBot Agents</h2>
+                    <ul class="agent-list" id="openbot-agents">
+                        <li class="loading">Loading...</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h2>🔄 Hybrid Workflows</h2>
+                    <ul class="agent-list" id="hybrid-workflows">
+                        <li class="loading">Loading...</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <!-- Models Tab -->
+        <div class="tab-content" id="tab-models">
+            <div class="grid">
+                <div class="card">
+                    <h2>📋 Model Registry</h2>
+                    <div id="model-registry">
+                        <div class="loading">Loading models...</div>
+                    </div>
+                </div>
+                <div class="card">
+                    <h2>🎯 Routing Decisions</h2>
+                    <div id="routing-decisions">
+                        <div class="loading">Loading...</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Costs Tab -->
+        <div class="tab-content" id="tab-costs">
+            <div class="grid">
+                <div class="card">
+                    <h2>💰 Cost Summary</h2>
+                    <div id="cost-summary">
+                        <div class="metric-row"><span class="metric-label">Total (24h)</span><span class="metric-value" id="cost-24h">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Total (7d)</span><span class="metric-value" id="cost-7d">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Total (30d)</span><span class="metric-value" id="cost-30d">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Daily Budget</span><span class="metric-value" id="daily-budget">Loading...</span></div>
+                        <div class="metric-row"><span class="metric-label">Budget Used</span><span class="metric-value" id="budget-used">Loading...</span></div>
+                    </div>
+                </div>
+                <div class="card">
+                    <h2>📊 Cost by Model</h2>
+                    <div class="chart-container"><canvas id="cost-model-chart"></canvas></div>
+                </div>
+                <div class="card">
+                    <h2>📈 Cost Trend (7d)</h2>
+                    <div class="chart-container"><canvas id="cost-trend-chart"></canvas></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Logs Tab -->
+        <div class="tab-content" id="tab-logs">
+            <div class="card">
+                <h2>📝 Recent Logs</h2>
+                <div style="display: flex; gap: 10px; margin-bottom: 15px;">
+                    <select id="log-filter-system">
+                        <option value="all">All Systems</option>
+                        <option value="opencode">Opencode</option>
+                        <option value="openbot">OpenBot</option>
+                        <option value="gateway">Gateway</option>
+                        <option value="router">Router</option>
+                    </select>
+                    <select id="log-filter-level">
+                        <option value="all">All Levels</option>
+                        <option value="error">Error</option>
+                        <option value="warning">Warning</option>
+                        <option value="info">Info</option>
+                    </select>
+                    <input type="text" id="log-search" placeholder="Search..." style="flex: 1; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px;">
+                </div>
+                <div id="log-entries" style="max-height: 500px; overflow-y: auto;">
+                    <div class="loading">Loading logs...</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Workflows Tab -->
+        <div class="tab-content" id="tab-workflows">
+            <div class="grid">
+                <div class="card">
+                    <h2>🔄 Active Workflows</h2>
+                    <ul class="agent-list" id="active-workflows">
+                        <li class="loading">Loading...</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h2>📋 Workflow History</h2>
+                    <ul class="agent-list" id="workflow-history">
+                        <li class="loading">Loading...</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let charts = {};
+
+        async function fetchAPI(endpoint) {
+            try {
+                const response = await fetch(`/api${endpoint}`);
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return await response.json();
+            } catch (e) {
+                console.error(`API error for ${endpoint}:`, e);
+                return null;
+            }
+        }
+
+        function showTab(tabName) {
+            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+            document.querySelector(`.tab[onclick="showTab('${tabName}')"]`).classList.add('active');
+            document.getElementById(`tab-${tabName}`).classList.add('active');
+        }
+
+        async function loadSystemMetrics() {
+            const data = await fetchAPI('/metrics/system');
+            if (data) {
+                document.getElementById('total-requests').textContent = data.total_requests?.toLocaleString() || 'N/A';
+                document.getElementById('success-rate').textContent = data.success_rate ? `${data.success_rate.toFixed(2)}%` : 'N/A';
+                document.getElementById('avg-latency').textContent = data.avg_latency ? `${data.avg_latency.toFixed(0)}ms` : 'N/A';
+                document.getElementById('error-rate').textContent = data.error_rate ? `${data.error_rate.toFixed(2)}%` : 'N/A';
+                document.getElementById('active-agents').textContent = data.active_agents || 'N/A';
+                document.getElementById('models-available').textContent = data.models_available || 'N/A';
+            }
+        }
+
+        async function loadCharts() {
+            const volumeData = await fetchAPI('/metrics/volume');
+            if (volumeData && volumeData.labels) {
+                createChart('volume-chart', 'line', {
+                    labels: volumeData.labels,
+                    datasets: [{
+                        label: 'Requests/hour',
+                        data: volumeData.data,
+                        borderColor: '#3b82f6',
+                        backgroundColor: 'rgba(59, 130, 246, 0.1)',
+                        fill: true,
+                        tension: 0.4
+                    }]
+                });
+            }
+
+            const latencyData = await fetchAPI('/metrics/latency');
+            if (latencyData && latencyData.buckets) {
+                createChart('latency-chart', 'bar', {
+                    labels: latencyData.buckets,
+                    datasets: [{
+                        label: 'Request count',
+                        data: latencyData.counts,
+                        backgroundColor: 'rgba(59, 130, 246, 0.7)',
+                        borderColor: '#3b82f6',
+                        borderWidth: 1
+                    }]
+                });
+            }
+
+            const modelData = await fetchAPI('/metrics/model-usage');
+            if (modelData && modelData.models) {
+                createChart('model-usage-chart', 'doughnut', {
+                    labels: modelData.models,
+                    datasets: [{
+                        data: modelData.counts,
+                        backgroundColor: [
+                            '#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6',
+                            '#ec4899', '#06b6d4', '#84cc16', '#f97316', '#6366f1'
+                        ]
+                    }]
+                });
+            }
+
+            const costModelData = await fetchAPI('/metrics/cost-by-model');
+            if (costModelData && costModelData.models) {
+                createChart('cost-model-chart', 'bar', {
+                    labels: costModelData.models,
+                    datasets: [{
+                        label: 'Cost ($)',
+                        data: costModelData.costs,
+                        backgroundColor: 'rgba(16, 185, 129, 0.7)',
+                        borderColor: '#10b981',
+                        borderWidth: 1
+                    }]
+                });
+            }
+
+            const costTrendData = await fetchAPI('/metrics/cost-trend');
+            if (costTrendData && costTrendData.labels) {
+                createChart('cost-trend-chart', 'line', {
+                    labels: costTrendData.labels,
+                    datasets: [{
+                        label: 'Daily Cost ($)',
+                        data: costTrendData.data,
+                        borderColor: '#10b981',
+                        backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                        fill: true,
+                        tension: 0.4
+                    }]
+                });
+            }
+        }
+
+        function createChart(canvasId, type, data) {
+            const ctx = document.getElementById(canvasId);
+            if (!ctx) return;
+            if (charts[canvasId]) charts[canvasId].destroy();
+            charts[canvasId] = new Chart(ctx, {
+                type: type,
+                data: data,
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: { legend: { position: 'bottom', labels: { usePointStyle: true } } },
+                    scales: type !== 'doughnut' ? { y: { beginAtZero: true } } : {}
+                }
+            });
+        }
+
+        async function loadAgents() {
+            const [ocAgents, obAgents, hwWorkflows] = await Promise.all([
+                fetchAPI('/agents/opencode'),
+                fetchAPI('/agents/openbot'),
+                fetchAPI('/workflows/hybrid')
+            ]);
+
+            renderAgentList('opencode-agents', ocAgents, 'opencode');
+            renderAgentList('openbot-agents', obAgents, 'openbot');
+            renderWorkflowList('hybrid-workflows', hwWorkflows);
+        }
+
+        function renderAgentList(elementId, agents, system) {
+            const container = document.getElementById(elementId);
+            if (!agents || agents.length === 0) {
+                container.innerHTML = '<li style="color: #6b7280;">No agents found</li>';
+                return;
+            }
+            container.innerHTML = agents.map(a => `
+                <li class="agent-item">
+                    <div class="agent-info">
+                        <span class="agent-name">${a.name}</span>
+                        <span class="agent-model">${a.model} · ${a.type}</span>
+                    </div>
+                    <span class="agent-status ${a.status === 'active' ? 'active' : 'idle'}">${a.status || 'idle'}</span>
+                </li>
+            `).join('');
+        }
+
+        function renderWorkflowList(elementId, workflows) {
+            const container = document.getElementById(elementId);
+            if (!workflows || workflows.length === 0) {
+                container.innerHTML = '<li style="color: #6b7280;">No workflows found</li>';
+                return;
+            }
+            container.innerHTML = workflows.map(w => `
+                <li class="agent-item">
+                    <div class="agent-info">
+                        <span class="agent-name">${w.name}</span>
+                        <span class="agent-model">${w.type} · ${w.steps} steps</span>
+                    </div>
+                    <span class="agent-status ${w.status === 'running' ? 'active' : 'idle'}">${w.status || 'completed'}</span>
+                </li>
+            `).join('');
+        }
+
+        async function loadModels() {
+            const [registry, routing] = await Promise.all([
+                fetchAPI('/models/registry'),
+                fetchAPI('/models/routing')
+            ]);
+            renderModelRegistry(registry);
+            renderRoutingDecisions(routing);
+        }
+
+        function renderModelRegistry(models) {
+            const container = document.getElementById('model-registry');
+            if (!models || models.length === 0) {
+                container.innerHTML = '<div style="color: #6b7280;">No models found</div>';
+                return;
+            }
+            container.innerHTML = `
+                <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+                    <thead>
+                        <tr style="text-align: left; border-bottom: 2px solid #e5e7eb;">
+                            <th style="padding: 8px;">Model</th>
+                            <th style="padding: 8px;">Tools</th>
+                            <th style="padding: 8px;">Vision</th>
+                            <th style="padding: 8px;">Context</th>
+                            <th style="padding: 8px;">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${models.map(m => `
+                            <tr style="border-bottom: 1px solid #f3f4f6;">
+                                <td style="padding: 8px; font-family: monospace;">${m.id}</td>
+                                <td style="padding: 8px;">${m.tools ? '✅' : '❌'}</td>
+                                <td style="padding: 8px;">${m.vision ? '✅' : '❌'}</td>
+                                <td style="padding: 8px;">${(m.context/1000).toFixed(0)}k</td>
+                                <td style="padding: 8px;"><span class="status ${m.available ? 'healthy' : 'error'}">${m.available ? 'Available' : 'Unavailable'}</span></td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            `;
+        }
+
+        function renderRoutingDecisions(decisions) {
+            const container = document.getElementById('routing-decisions');
+            if (!decisions || decisions.length === 0) {
+                container.innerHTML = '<div style="color: #6b7280;">No routing data</div>';
+                return;
+            }
+            container.innerHTML = `
+                <table style="width: 100%; border-collapse: collapse; font-size: 0.85rem;">
+                    <thead>
+                        <tr style="text-align: left; border-bottom: 2px solid #e5e7eb;">
+                            <th style="padding: 8px;">Task Type</th>
+                            <th style="padding: 8px;">Selected Model</th>
+                            <th style="padding: 8px;">Reason</th>
+                            <th style="padding: 8px;">Score</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${decisions.map(d => `
+                            <tr style="border-bottom: 1px solid #f3f4f6;">
+                                <td style="padding: 8px;">${d.task_type}</td>
+                                <td style="padding: 8px; font-family: monospace;">${d.model}</td>
+                                <td style="padding: 8px;">${d.reason}</td>
+                                <td style="padding: 8px;">${d.score}</td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            `;
+        }
+
+        async function loadCosts() {
+            const [summary, trend] = await Promise.all([
+                fetchAPI('/costs/summary'),
+                fetchAPI('/costs/trend')
+            ]);
+            if (summary) {
+                document.getElementById('cost-24h').textContent = `$${summary.cost_24h?.toFixed(4) || '0.0000'}`;
+                document.getElementById('cost-7d').textContent = `$${summary.cost_7d?.toFixed(4) || '0.0000'}`;
+                document.getElementById('cost-30d').textContent = `$${summary.cost_30d?.toFixed(4) || '0.0000'}`;
+                document.getElementById('daily-budget').textContent = `$${summary.daily_budget?.toFixed(2) || '0.00'}`;
+                document.getElementById('budget-used').textContent = summary.budget_used ? `${summary.budget_used.toFixed(1)}%` : 'N/A';
+            }
+        }
+
+        async function loadLogs() {
+            const system = document.getElementById('log-filter-system').value;
+            const level = document.getElementById('log-filter-level').value;
+            const search = document.getElementById('log-search').value;
+            
+            let endpoint = `/logs?limit=100`;
+            if (system !== 'all') endpoint += `&system=${system}`;
+            if (level !== 'all') endpoint += `&level=${level}`;
+            if (search) endpoint += `&search=${encodeURIComponent(search)}`;
+            
+            const logs = await fetchAPI(endpoint);
+            const container = document.getElementById('log-entries');
+            
+            if (!logs || logs.length === 0) {
+                container.innerHTML = '<div style="color: #6b7280; text-align: center; padding: 40px;">No logs found</div>';
+                return;
+            }
+            
+            container.innerHTML = logs.map(log => `
+                <div class="log-entry ${log.level || ''}">
+                    <strong>[${log.timestamp}]</strong> <span style="color: #6b7280;">${log.system}</span> 
+                    <span style="background: #e5e7eb; padding: 2px 6px; border-radius: 4px; margin: 0 8px;">${log.level || 'INFO'}</span>
+                    ${log.message}
+                </div>
+            `).join('');
+        }
+
+        async function loadWorkflows() {
+            const [active, history] = await Promise.all([
+                fetchAPI('/workflows/active'),
+                fetchAPI('/workflows/history')
+            ]);
+            renderWorkflowList('active-workflows', active);
+            renderWorkflowList('workflow-history', history);
+        }
+
+        async function loadAllData() {
+            await Promise.all([
+                loadSystemMetrics(),
+                loadCharts(),
+                loadAgents(),
+                loadModels(),
+                loadCosts(),
+                loadLogs(),
+                loadWorkflows()
+            ]);
+        }
+
+        // Event listeners
+        document.getElementById('log-filter-system').addEventListener('change', loadLogs);
+        document.getElementById('log-filter-level').addEventListener('change', loadLogs);
+        document.getElementById('log-search').addEventListener('input', debounce(loadLogs, 300));
+
+        function debounce(fn, delay) {
+            let timeoutId;
+            return (...args) => {
+                clearTimeout(timeoutId);
+                timeoutId = setTimeout(() => fn(...args), delay);
+            };
+        }
+
+        // Initial load
+        loadAllData();
+
+        // Auto-refresh every 30 seconds
+        setInterval(loadAllData, 30000);
+    </script>
+</body>
+</html>

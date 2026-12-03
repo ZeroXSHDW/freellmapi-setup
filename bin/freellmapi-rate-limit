@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+# freellmapi-rate-limit - Distributed rate limiter with Redis fallback
+import json
+import os
+import sqlite3
+import sys
+import time
+import threading
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = Path.home() / '.freellmapi' / 'rate_limit.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class RateLimiter:
+    def __init__(self):
+        self.local_cache = defaultdict(list)
+        self.cache_lock = threading.Lock()
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS rate_limit_windows (
+                key TEXT NOT NULL,
+                window_start INTEGER NOT NULL,
+                count INTEGER DEFAULT 0,
+                PRIMARY KEY (key, window_start)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS rate_limit_config (
+                key TEXT PRIMARY KEY,
+                max_requests INTEGER NOT NULL,
+                window_seconds INTEGER NOT NULL,
+                scope TEXT DEFAULT 'global',
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rl_window ON rate_limit_windows(window_start)")
+        conn.commit()
+        conn.close()
+    
+    def _get_window(self, window_seconds):
+        return int(time.time() // window_seconds) * window_seconds
+    
+    def check_limit(self, key, limit, window_seconds, scope='global'):
+        window_start = self._get_window(window_seconds)
+        full_key = f"{scope}:{key}"
+        
+        # Check local cache first (fast path)
+        with self.cache_lock:
+            cached = self.local_cache[full_key]
+            # Remove expired entries
+            now = time.time()
+            self.local_cache[full_key] = [ts for ts in cached if ts > now - window_seconds]
+            if len(self.local_cache[full_key]) < limit:
+                self.local_cache[full_key].append(now)
+                return True, len(self.local_cache[full_key])
+        
+        # Fallback to persistent storage
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        
+        c.execute("""
+            SELECT count FROM rate_limit_windows 
+            WHERE key = ? AND window_start = ?
+        """, (full_key, window_start))
+        
+        row = c.fetchone()
+        current = row[0] if row else 0
+        
+        if current >= limit:
+            conn.close()
+            return False, current
+        
+        # Increment
+        c.execute("""
+            INSERT INTO rate_limit_windows (key, window_start, count)
+            VALUES (?, ?, 1)
+            ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1
+        """, (full_key, window_start))
+        
+        conn.commit()
+        conn.close()
+        
+        # Update local cache
+        with self.cache_lock:
+            self.local_cache[full_key].append(time.time())
+        
+        return True, current + 1
+    
+    def set_limit(self, key, limit, window_seconds, scope='global'):
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO rate_limit_config (key, max_requests, window_seconds, scope, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (f"{scope}:{key}", limit, window_seconds, scope, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def get_limit(self, key, scope='global'):
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("SELECT max_requests, window_seconds FROM rate_limit_config WHERE key = ?", (f"{scope}:{key}",))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            return {'limit': row[0], 'window_seconds': row[1]}
+        return None
+    
+    def get_usage(self, key, window_seconds, scope='global', minutes=60):
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        since = self._get_window(window_seconds) - (minutes * 60)
+        c.execute("""
+            SELECT window_start, count FROM rate_limit_windows
+            WHERE key = ? AND window_start >= ?
+            ORDER BY window_start
+        """, (f"{scope}:{key}", since))
+        rows = c.fetchall()
+        conn.close()
+        return [{'window': datetime.fromtimestamp(r[0]).isoformat(), 'count': r[1]} for r in rows]
+    
+    def reset(self, key, scope='global'):
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("DELETE FROM rate_limit_windows WHERE key = ?", (f"{scope}:{key}",))
+        conn.commit()
+        conn.close()
+        with self.cache_lock:
+            if f"{scope}:{key}" in self.local_cache:
+                del self.local_cache[f"{scope}:{key}"]
+
+# Global instance
+limiter = RateLimiter()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Distributed rate limiter')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    check_parser = subparsers.add_parser('check', help='Check rate limit')
+    check_parser.add_argument('key', help='Rate limit key')
+    check_parser.add_argument('--limit', type=int, default=60, help='Max requests')
+    check_parser.add_argument('--window', type=int, default=60, help='Window in seconds')
+    check_parser.add_argument('--scope', default='global', help='Scope (global, tenant, user, ip)')
+    
+    set_parser = subparsers.add_parser('set', help='Set rate limit config')
+    set_parser.add_argument('key', help='Rate limit key')
+    set_parser.add_argument('--limit', type=int, required=True, help='Max requests')
+    set_parser.add_argument('--window', type=int, required=True, help='Window in seconds')
+    set_parser.add_argument('--scope', default='global', help='Scope')
+    
+    get_parser = subparsers.add_parser('get', help='Get rate limit config')
+    get_parser.add_argument('key', help='Rate limit key')
+    get_parser.add_argument('--scope', default='global')
+    
+    usage_parser = subparsers.add_parser('usage', help='Get usage history')
+    usage_parser.add_argument('key', help='Rate limit key')
+    usage_parser.add_argument('--window', type=int, default=60)
+    usage_parser.add_argument('--scope', default='global')
+    usage_parser.add_argument('--minutes', type=int, default=60)
+    
+    reset_parser = subparsers.add_parser('reset', help='Reset rate limit')
+    reset_parser.add_argument('key', help='Rate limit key')
+    reset_parser.add_argument('--scope', default='global')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        limiter.init_db()
+        print("Rate limit database initialized")
+        
+    elif args.command == 'check':
+        allowed, count = limiter.check_limit(args.key, args.limit, args.window, args.scope)
+        status = "ALLOWED" if allowed else "DENIED"
+        print(f"{status}: {count}/{args.limit} in {args.window}s window")
+        if not allowed:
+            sys.exit(1)
+            
+    elif args.command == 'set':
+        limiter.set_limit(args.key, args.limit, args.window, args.scope)
+        print(f"Set limit: {args.limit} requests per {args.window}s for {args.scope}:{args.key}")
+        
+    elif args.command == 'get':
+        config = limiter.get_limit(args.key, args.scope)
+        if config:
+            print(f"Limit: {config['limit']} requests per {config['window_seconds']}s")
+        else:
+            print("No limit configured")
+            
+    elif args.command == 'usage':
+        usage = limiter.get_usage(args.key, args.window, args.scope, args.minutes)
+        print(f"Usage for {args.scope}:{args.key} (last {args.minutes} min):")
+        for u in usage:
+            print(f"  {u['window']}: {u['count']} requests")
+            
+    elif args.command == 'reset':
+        limiter.reset(args.key, args.scope)
+        print(f"Reset rate limit for {args.scope}:{args.key}")
+
+if __name__ == '__main__':
+    main()

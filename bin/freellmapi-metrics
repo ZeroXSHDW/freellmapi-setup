@@ -1,0 +1,91 @@
+#!/bin/bash
+# freellmapi-metrics - Prometheus-compatible metrics endpoint
+
+GATEWAY="http://localhost:3001"
+KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+# Gateway up
+if curl -sf "$GATEWAY/health" >/dev/null 2>&1; then
+    echo "freellmapi_gateway_up 1"
+else
+    echo "freellmapi_gateway_up 0"
+fi
+
+# Docker container
+if docker ps --format '{{.Names}}' | grep -q freellmapi; then
+    echo "freellmapi_docker_up 1"
+else
+    echo "freellmapi_docker_up 0"
+fi
+
+# Models
+MODELS_JSON=$(curl -sf -H "Authorization: Bearer $KEY" "$GATEWAY/v1/models" 2>/dev/null)
+TOTAL=$(echo "$MODELS_JSON" | jq '.data | length')
+AVAILABLE=$(echo "$MODELS_JSON" | jq '[.data[] | select(.available==true)] | length')
+echo "freellmapi_models_total $TOTAL"
+echo "freellmapi_models_available $AVAILABLE"
+
+# Keys
+KEYS=$(sqlite3 /tmp/freeapi.db "SELECT platform, status FROM api_keys ORDER BY id;" 2>/dev/null)
+HEALTHY=$(echo "$KEYS" | grep -c "|healthy$")
+INVALID=$(echo "$KEYS" | grep -c "|invalid$")
+UNKNOWN=$(echo "$KEYS" | grep -c "|unknown$")
+echo "freellmapi_keys_healthy $HEALTHY"
+echo "freellmapi_keys_invalid $INVALID"
+echo "freellmapi_keys_unknown $UNKNOWN"
+echo "freellmapi_keys_total $((HEALTHY + INVALID + UNKNOWN))"
+
+# Fallback chain
+CHAIN=$(sqlite3 /tmp/freeapi.db "SELECT COUNT(*) FROM fallback_config;" 2>/dev/null)
+echo "freellmapi_fallback_depth $CHAIN"
+
+# Per-provider model counts (top 10)
+echo "$MODELS_JSON" | jq -r '.data[] | select(.available==true) | .owned_by' | sort | uniq -c | sort -rn | head -10 | while read count provider; do
+    echo "freellmapi_models_by_provider{provider=\"$provider\"} $count"
+done
+
+# Latency metrics from gateway logs (last 100 successful requests)
+python3 << 'PYEOF' 2>/dev/null || true
+import sqlite3, sys
+conn = sqlite3.connect('/tmp/freeapi.db')
+c = conn.cursor()
+
+# Get last 100 successful requests
+c.execute("""SELECT latency_ms FROM requests 
+    WHERE status = 'success' AND latency_ms > 0
+    ORDER BY id DESC LIMIT 100""")
+latencies = [row[0] for row in c.fetchall()]
+if latencies:
+    latencies.sort()
+    p50 = latencies[len(latencies)//2]
+    p99 = latencies[int(len(latencies)*0.99)]
+    print(f"freellmapi_latency_p50 {p50}")
+    print(f"freellmapi_latency_p99 {p99}")
+else:
+    print("freellmapi_latency_p50 0")
+    print("freellmapi_latency_p99 0")
+
+# Error rate (last 100 requests) - EXCLUDE rate limits (expected on free tiers)
+c.execute("""SELECT status, error FROM requests ORDER BY id DESC LIMIT 100""")
+rows = c.fetchall()
+if rows:
+    total = len(rows)
+    # Count errors excluding rate limits
+    errors = sum(1 for s, e in rows if s != 'success' and (e is None or 'rate_limit' not in e.lower()))
+    rate_limited = sum(1 for s, e in rows if e and 'rate_limit' in e.lower())
+    error_rate = (errors * 100.0 / total) if total > 0 else 0
+    rate_limit_rate = (rate_limited * 100.0 / total) if total > 0 else 0
+    print(f"freellmapi_error_rate {error_rate:.2f}")
+    print(f"freellmapi_rate_limit_rate {rate_limit_rate:.2f}")
+    print(f"freellmapi_requests_total {total}")
+    print(f"freellmapi_requests_errors {errors}")
+    print(f"freellmapi_requests_rate_limited {rate_limited}")
+else:
+    print("freellmapi_error_rate 0.00")
+    print("freellmapi_rate_limit_rate 0.00")
+    print("freellmapi_requests_total 0")
+    print("freellmapi_requests_errors 0")
+    print("freellmapi_requests_rate_limited 0")
+
+conn.close()
+PYEOF

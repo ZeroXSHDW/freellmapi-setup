@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+# freellmapi-transform - Request/Response transformation middleware
+import json
+import os
+import re
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Any, Callable, List, Optional
+
+DB = Path.home() / '.freellmapi' / 'transforms.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class TransformManager:
+    def __init__(self):
+        self.init_db()
+        self.transformers = {}
+        self._load_transformers()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS transformers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                type TEXT NOT NULL,  -- request, response, both
+                match_type TEXT NOT NULL,  -- all, model, provider, path, header
+                match_value TEXT,
+                priority INTEGER DEFAULT 0,
+                enabled INTEGER DEFAULT 1,
+                config TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS transform_functions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                code TEXT NOT NULL,
+                language TEXT DEFAULT 'python',
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_transformers_type ON transformers(type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_transformers_enabled ON transformers(enabled)")
+        conn.commit()
+        conn.close()
+    
+    def _load_transformers(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM transformers WHERE enabled = 1 ORDER BY priority DESC")
+        rows = c.fetchall()
+        conn.close()
+        
+        for row in rows:
+            transformer = {
+                'id': row[0], 'name': row[1], 'description': row[2],
+                'type': row[3], 'match_type': row[4], 'match_value': row[5],
+                'priority': row[6], 'enabled': bool(row[7]),
+                'config': json.loads(row[8]) if row[8] else {},
+                'created_at': row[9], 'updated_at': row[10]
+            }
+            self.transformers[transformer['id']] = transformer
+    
+    def create_transformer(self, id, name, description, type, match_type, match_value, config, priority=0):
+        """Create a new transformer"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO transformers 
+            (id, name, description, type, match_type, match_value, priority, enabled, config, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        """, (id, name, description, type, match_type, match_value, priority, json.dumps(config), datetime.now().isoformat(), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+        self._load_transformers()
+    
+    def get_matching_transformers(self, request_type, context):
+        """Get transformers matching the request/response context"""
+        matches = []
+        for t in self.transformers.values():
+            if t['type'] not in [request_type, 'both']:
+                continue
+            
+            if self._matches(t, context):
+                matches.append(t)
+        
+        # Sort by priority (higher first)
+        matches.sort(key=lambda x: x['priority'], reverse=True)
+        return matches
+    
+    def _matches(self, transformer, context):
+        """Check if transformer matches context"""
+        match_type = transformer['match_type']
+        match_value = transformer['match_value']
+        
+        if match_type == 'all':
+            return True
+        elif match_type == 'model':
+            return context.get('model') == match_value
+        elif match_type == 'provider':
+            return context.get('provider') == match_value
+        elif match_type == 'path':
+            path = context.get('path', '')
+            return match_value in path or re.search(match_value, path)
+        elif match_type == 'header':
+            header_name, header_value = match_value.split(':', 1) if ':' in match_value else (match_value, None)
+            headers = context.get('headers', {})
+            if header_name not in headers:
+                return False
+            if header_value is None:
+                return True
+            return headers[header_name] == header_value
+        
+        return False
+    
+    def transform_request(self, request_data, context):
+        """Apply request transformations"""
+        transformers = self.get_matching_transformers('request', context)
+        
+        for t in transformers:
+            request_data = self._apply_transform(request_data, t['config'], 'request')
+            context['applied_transformers'] = context.get('applied_transformers', []) + [t['id']]
+        
+        return request_data
+    
+    def transform_response(self, response_data, context):
+        """Apply response transformations"""
+        transformers = self.get_matching_transformers('response', context)
+        
+        for t in transformers:
+            response_data = self._apply_transform(response_data, t['config'], 'response')
+            context['applied_transformers'] = context.get('applied_transformers', []) + [t['id']]
+        
+        return response_data
+    
+    def _apply_transform(self, data, config, direction):
+        """Apply transformation config to data"""
+        if not isinstance(data, dict):
+            return data
+        
+        # Field mapping
+        if 'field_map' in config:
+            new_data = {}
+            for old_key, new_key in config['field_map'].items():
+                if old_key in data:
+                    new_data[new_key] = data[old_key]
+            # Keep unmapped fields
+            for key, value in data.items():
+                if key not in config['field_map']:
+                    new_data[key] = value
+            data = new_data
+        
+        # Field removal
+        if 'remove_fields' in config:
+            for field in config['remove_fields']:
+                data.pop(field, None)
+        
+        # Field addition
+        if 'add_fields' in config:
+            for field, value in config['add_fields'].items():
+                data[field] = value
+        
+        # Value transformation
+        if 'transform_values' in config:
+            for field, transform in config['transform_values'].items():
+                if field in data:
+                    data[field] = self._apply_value_transform(data[field], transform)
+        
+        # Nested field transformation
+        if 'transform_nested' in config:
+            for path, transform in config['transform_nested'].items():
+                self._set_nested(data, path, self._apply_value_transform(self._get_nested(data, path), transform))
+        
+        # Template rendering
+        if 'template' in config:
+            data = self._render_template(data, config['template'])
+        
+        # Custom function
+        if 'function' in config:
+            data = self._call_function(config['function'], data, direction)
+        
+        return data
+    
+    def _apply_value_transform(self, value, transform):
+        """Apply a value transformation"""
+        if isinstance(transform, str):
+            # Simple string operations
+            if transform == 'upper':
+                return str(value).upper()
+            elif transform == 'lower':
+                return str(value).lower()
+            elif transform == 'strip':
+                return str(value).strip()
+            elif transform.startswith('replace:'):
+                old, new = transform[8:].split(':', 1)
+                return str(value).replace(old, new)
+            elif transform.startswith('regex_replace:'):
+                pattern, replacement = transform[14:].split(':', 1)
+                return re.sub(pattern, replacement, str(value))
+        elif isinstance(transform, dict):
+            transform_type = transform.get('type')
+            if transform_type == 'map':
+                return transform.get('mapping', {}).get(value, value)
+            elif transform_type == 'format':
+                return transform.get('template', '{}').format(value)
+            elif transform_type == 'multiply':
+                return float(value) * transform.get('factor', 1)
+            elif transform_type == 'divide':
+                return float(value) / transform.get('divisor', 1)
+            elif transform_type == 'round':
+                return round(float(value), transform.get('decimals', 2))
+        
+        return value
+    
+    def _get_nested(self, data, path):
+        """Get nested value by dot notation path"""
+        keys = path.split('.')
+        current = data
+        for key in keys:
+            if isinstance(current, dict) and key in current:
+                current = current[key]
+            else:
+                return None
+        return current
+    
+    def _set_nested(self, data, path, value):
+        """Set nested value by dot notation path"""
+        keys = path.split('.')
+        current = data
+        for key in keys[:-1]:
+            if key not in current:
+                current[key] = {}
+            current = current[key]
+        current[keys[-1]] = value
+    
+    def _render_template(self, data, template):
+        """Render template with data"""
+        if isinstance(template, str):
+            return template.format(**data)
+        elif isinstance(template, dict):
+            result = {}
+            for key, value in template.items():
+                if isinstance(value, str):
+                    result[key] = value.format(**data)
+                else:
+                    result[key] = value
+            return result
+        return data
+    
+    def _call_function(self, function_name, data, direction):
+        """Call registered custom function"""
+        if function_name in self.transform_functions:
+            return self.transform_functions[function_name](data, direction)
+        return data
+    
+    def register_function(self, name, func):
+        """Register a custom transform function"""
+        self.transform_functions[name] = func
+    
+    def list_transformers(self, type_filter=None):
+        result = []
+        for t in self.transformers.values():
+            if type_filter and t['type'] != type_filter:
+                continue
+            result.append({
+                'id': t['id'], 'name': t['name'], 'type': t['type'],
+                'match_type': t['match_type'], 'match_value': t['match_value'],
+                'priority': t['priority'], 'enabled': t['enabled']
+            })
+        return result
+    
+    def delete_transformer(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("DELETE FROM transformers WHERE id = ?", (id,))
+        conn.commit()
+        conn.close()
+        if id in self.transformers:
+            del self.transformers[id]
+    
+    def enable_transformer(self, id, enabled=True):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE transformers SET enabled = ?, updated_at = ? WHERE id = ?", (1 if enabled else 0, datetime.now().isoformat(), id))
+        conn.commit()
+        conn.close()
+        self._load_transformers()
+
+
+# Built-in transformers for common provider adaptations
+BUILTIN_TRANSFORMERS = {
+    'openai_to_anthropic': {
+        'id': 'openai_to_anthropic',
+        'name': 'OpenAI to Anthropic Format',
+        'type': 'request',
+        'match_type': 'provider',
+        'match_value': 'anthropic',
+        'priority': 100,
+        'config': {
+            'field_map': {
+                'model': 'model',
+                'messages': 'messages',
+                'max_tokens': 'max_tokens',
+                'temperature': 'temperature',
+                'system': 'system'
+            }
+        }
+    },
+    'anthropic_to_openai': {
+        'id': 'anthropic_to_openai',
+        'name': 'Anthropic to OpenAI Format',
+        'type': 'response',
+        'match_type': 'provider',
+        'match_value': 'anthropic',
+        'priority': 100,
+        'config': {
+            'field_map': {
+                'content': 'choices[0].message.content',
+                'role': 'choices[0].message.role',
+                'usage.input_tokens': 'usage.prompt_tokens',
+                'usage.output_tokens': 'usage.completion_tokens'
+            }
+        }
+    },
+    'normalize_streaming': {
+        'id': 'normalize_streaming',
+        'name': 'Normalize Streaming Response',
+        'type': 'response',
+        'match_type': 'all',
+        'match_value': '',
+        'priority': 50,
+        'config': {
+            'transform_values': {
+                'choices': {
+                    'type': 'map',
+                    'mapping': {}
+                }
+            }
+        }
+    },
+    'add_request_id': {
+        'id': 'add_request_id',
+        'name': 'Add Request ID Header',
+        'type': 'request',
+        'match_type': 'all',
+        'match_value': '',
+        'priority': 10,
+        'config': {
+            'add_fields': {
+                'metadata.request_id': '{{request_id}}',
+                'metadata.timestamp': '{{timestamp}}'
+            }
+        }
+    },
+    'strip_internal_fields': {
+        'id': 'strip_internal_fields',
+        'name': 'Strip Internal Fields',
+        'type': 'response',
+        'match_type': 'all',
+        'match_value': '',
+        'priority': 200,
+        'config': {
+            'remove_fields': ['internal_id', 'debug_info', 'provider_metadata', '_internal']
+        }
+    }
+}
+
+
+manager = TransformManager()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Request/Response transformer')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    create_parser = subparsers.add_parser('create', help='Create transformer')
+    create_parser.add_argument('id', help='Transformer ID')
+    create_parser.add_argument('name', help='Name')
+    create_parser.add_argument('type', choices=['request', 'response', 'both'])
+    create_parser.add_argument('match_type', choices=['all', 'model', 'provider', 'path', 'header'])
+    create_parser.add_argument('match_value', help='Match value')
+    create_parser.add_argument('config', help='JSON config')
+    create_parser.add_argument('--priority', type=int, default=0)
+    
+    list_parser = subparsers.add_parser('list', help='List transformers')
+    list_parser.add_argument('--type', choices=['request', 'response', 'both'])
+    list_parser.add_argument('--json', action='store_true')
+    
+    test_parser = subparsers.add_parser('test', help='Test transformer')
+    test_parser.add_argument('type', choices=['request', 'response'])
+    test_parser.add_argument('data', help='JSON data')
+    test_parser.add_argument('--context', help='JSON context')
+    
+    builtin_parser = subparsers.add_parser('builtin', help='List built-in transformers')
+    builtin_parser.add_argument('--install', help='Install built-in by ID')
+    
+    delete_parser = subparsers.add_parser('delete', help='Delete transformer')
+    delete_parser.add_argument('id', help='Transformer ID')
+    
+    enable_parser = subparsers.add_parser('enable', help='Enable/disable transformer')
+    enable_parser.add_argument('id', help='Transformer ID')
+    enable_parser.add_argument('--disable', action='store_true')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        manager.init_db()
+        print("Transform database initialized")
+        
+    elif args.command == 'create':
+        config = json.loads(args.config)
+        manager.create_transformer(args.id, args.name, '', args.type, args.match_type, args.match_value, config, args.priority)
+        print(f"Created transformer: {args.id}")
+        
+    elif args.command == 'list':
+        transformers = manager.list_transformers(args.type)
+        if args.json:
+            print(json.dumps(transformers, indent=2))
+        else:
+            print(f"{'ID':<30} {'Name':<30} {'Type':<10} {'Match':<15} {'Value':<20} {'Priority':<8}")
+            print("-" * 120)
+            for t in transformers:
+                print(f"{t['id']:<30} {t['name']:<30} {t['type']:<10} {t['match_type']:<15} {t['match_value'] or '':<20} {t['priority']:<8}")
+                
+    elif args.command == 'test':
+        data = json.loads(args.data)
+        context = json.loads(args.context) if args.context else {}
+        
+        if args.type == 'request':
+            result = manager.transform_request(data, context)
+        else:
+            result = manager.transform_response(data, context)
+        
+        print(json.dumps(result, indent=2))
+        print(f"\nApplied transformers: {context.get('applied_transformers', [])}")
+        
+    elif args.command == 'builtin':
+        if args.install:
+            if args.install in BUILTIN_TRANSFORMERS:
+                t = BUILTIN_TRANSFORMERS[args.install]
+                manager.create_transformer(t['id'], t['name'], '', t['type'], t['match_type'], t['match_value'], t['config'], t['priority'])
+                print(f"Installed built-in: {args.install}")
+            else:
+                print(f"Built-in not found: {args.install}")
+        else:
+            print("Built-in transformers:")
+            for k, v in BUILTIN_TRANSFORMERS.items():
+                print(f"  {k}: {v['name']} ({v['type']})")
+                
+    elif args.command == 'delete':
+        manager.delete_transformer(args.id)
+        print(f"Deleted transformer: {args.id}")
+        
+    elif args.command == 'enable':
+        manager.enable_transformer(args.id, not args.disable)
+        print(f"{'Disabled' if args.disable else 'Enabled'} transformer: {args.id}")
+
+
+if __name__ == '__main__':
+    main()

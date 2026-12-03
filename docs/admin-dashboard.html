@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>freellmapi Admin Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        :root {
+            --bg: #0d1117;
+            --fg: #e6edf3;
+            --muted: #8b949e;
+            --card: #161b22;
+            --border: #30363d;
+            --primary: #58a6ff;
+            --success: #3fb950;
+            --warning: #d29922;
+            --danger: #f85149;
+            --accent: #a371f7;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: var(--bg); color: var(--fg); min-height: 100vh; }
+        header { background: var(--card); border-bottom: 1px solid var(--border); padding: 1rem 2rem; position: sticky; top: 0; z-index: 100; }
+        header h1 { font-size: 1.5rem; font-weight: 600; }
+        .container { max-width: 1400px; margin: 0 auto; padding: 2rem; }
+        .tabs { display: flex; gap: 0.5rem; margin-bottom: 2rem; border-bottom: 1px solid var(--border); }
+        .tab { padding: 0.75rem 1.5rem; background: none; border: none; color: var(--muted); cursor: pointer; font-size: 0.9rem; border-bottom: 2px solid transparent; transition: all 0.2s; }
+        .tab:hover { color: var(--fg); }
+        .tab.active { color: var(--primary); border-bottom-color: var(--primary); }
+        .tab-panel { display: none; }
+        .tab-panel.active { display: block; animation: fadeIn 0.2s; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.5rem; }
+        .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1.5rem; }
+        .card h3 { font-size: 1rem; font-weight: 600; margin-bottom: 1rem; color: var(--muted); }
+        .stat { display: flex; justify-content: space-between; align-items: center; padding: 0.75rem 0; border-bottom: 1px solid var(--border); }
+        .stat:last-child { border-bottom: none; }
+        .stat-label { color: var(--muted); font-size: 0.9rem; }
+        .stat-value { font-weight: 600; font-size: 1.1rem; }
+        .stat-value.success { color: var(--success); }
+        .stat-value.warning { color: var(--warning); }
+        .stat-value.danger { color: var(--danger); }
+        .progress-bar { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; margin-top: 0.5rem; }
+        .progress-fill { height: 100%; border-radius: 3px; transition: width 0.3s; }
+        .progress-fill.success { background: var(--success); }
+        .progress-fill.warning { background: var(--warning); }
+        .progress-fill.danger { background: var(--danger); }
+        table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+        th, td { padding: 0.75rem; text-align: left; border-bottom: 1px solid var(--border); }
+        th { color: var(--muted); font-weight: 500; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; }
+        tr:hover td { background: rgba(88, 166, 255, 0.05); }
+        .badge { display: inline-block; padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.7rem; font-weight: 600; text-transform: uppercase; }
+        .badge.active { background: rgba(63, 185, 80, 0.2); color: var(--success); }
+        .badge.inactive { background: rgba(139, 148, 158, 0.2); color: var(--muted); }
+        .badge.pending { background: rgba(210, 153, 34, 0.2); color: var(--warning); }
+        .badge.delivered { background: rgba(63, 185, 80, 0.2); color: var(--success); }
+        .badge.failed { background: rgba(248, 81, 73, 0.2); color: var(--danger); }
+        .btn { padding: 0.5rem 1rem; border: 1px solid var(--border); background: var(--card); color: var(--fg); border-radius: 6px; cursor: pointer; font-size: 0.85rem; transition: all 0.2s; }
+        .btn:hover { background: var(--border); }
+        .btn-primary { background: var(--primary); border-color: var(--primary); color: #000; }
+        .btn-primary:hover { background: #79b8ff; }
+        .btn-danger { border-color: var(--danger); color: var(--danger); }
+        .btn-danger:hover { background: rgba(248, 81, 73, 0.1); }
+        .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.8); z-index: 1000; align-items: center; justify-content: center; }
+        .modal.active { display: flex; }
+        .modal-content { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 2rem; width: 90%; max-width: 500px; }
+        .modal-content h2 { margin-bottom: 1.5rem; }
+        .form-group { margin-bottom: 1rem; }
+        .form-group label { display: block; margin-bottom: 0.5rem; font-size: 0.85rem; color: var(--muted); }
+        .form-group input, .form-group select, .form-group textarea { width: 100%; padding: 0.75rem; border: 1px solid var(--border); background: var(--bg); color: var(--fg); border-radius: 6px; font-size: 0.9rem; }
+        .form-group textarea { min-height: 100px; resize: vertical; }
+        .form-row { display: flex; gap: 1rem; }
+        .form-row .form-group { flex: 1; }
+        .modal-actions { display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 1.5rem; }
+        .chart-container { height: 300px; }
+        .empty-state { text-align: center; padding: 3rem; color: var(--muted); }
+        .refresh-btn { position: fixed; bottom: 2rem; right: 2rem; padding: 1rem; border-radius: 50%; background: var(--primary); border: none; color: #000; cursor: pointer; box-shadow: 0 4px 12px rgba(88, 166, 255, 0.3); }
+        .search-box { margin-bottom: 1rem; }
+        .search-box input { width: 100%; padding: 0.75rem; border: 1px solid var(--border); background: var(--bg); color: var(--fg); border-radius: 6px; }
+        @media (max-width: 768px) {
+            .container { padding: 1rem; }
+            .tabs { overflow-x: auto; white-space: nowrap; }
+            .form-row { flex-direction: column; gap: 0; }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>freellmapi Admin Dashboard</h1>
+    </header>
+    <div class="container">
+        <div class="tabs" id="tabs">
+            <button class="tab active" data-tab="overview">Overview</button>
+            <button class="tab" data-tab="tenants">Tenants</button>
+            <button class="tab" data-tab="webhooks">Webhooks</button>
+            <button class="tab" data-tab="rate-limits">Rate Limits</button>
+            <button class="tab" data-tab="audit">Audit Log</button>
+        </div>
+
+        <div class="tab-panel active" id="overview">
+            <div class="grid">
+                <div class="card">
+                    <h3>System Health</h3>
+                    <div class="stat">
+                        <span class="stat-label">Gateway</span>
+                        <span class="stat-value success" id="gateway-status">Checking...</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-label">Active Tenants</span>
+                        <span class="stat-value" id="tenant-count">-</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-label">Total Requests (24h)</span>
+                        <span class="stat-value" id="total-requests">-</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-label">Error Rate (24h)</span>
+                        <span class="stat-value" id="error-rate">-</span>
+                    </div>
+                </div>
+                <div class="card">
+                    <h3>Cost Overview (30d)</h3>
+                    <div class="stat">
+                        <span class="stat-label">Total Cost</span>
+                        <span class="stat-value" id="total-cost">-</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-label">Avg Cost/Request</span>
+                        <span class="stat-value" id="avg-cost">-</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-label">Top Model</span>
+                        <span class="stat-value" id="top-model">-</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-label">Budget Utilization</span>
+                        <span class="stat-value" id="budget-util">-</span>
+                    </div>
+                </div>
+            </div>
+            <div class="grid" style="margin-top: 1.5rem;">
+                <div class="card" style="grid-column: 1 / -1;">
+                    <h3>Request Volume (24h)</h3>
+                    <div class="chart-container">
+                        <canvas id="volume-chart"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="tab-panel" id="tenants">
+            <div class="card">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+                    <h3>Tenant Management</h3>
+                    <button class="btn btn-primary" onclick="openModal('tenant-modal')">+ Add Tenant</button>
+                </div>
+                <div class="search-box"><input type="text" id="tenant-search" placeholder="Search tenants..." oninput="filterTable('tenant-table', this.value)"></div>
+                <table id="tenant-table">
+                    <thead>
+                        <tr>
+                            <th>ID</th><th>Name</th><th>Display Name</th><th>Status</th><th>Members</th><th>Daily Requests</th><th>Daily Cost</th><th>Created</th><th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="tab-panel" id="webhooks">
+            <div class="card">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+                    <h3>Webhook Management</h3>
+                    <button class="btn btn-primary" onclick="openModal('webhook-modal')">+ Add Webhook</button>
+                </div>
+                <div class="search-box"><input type="text" id="webhook-search" placeholder="Search webhooks..." oninput="filterTable('webhook-table', this.value)"></div>
+                <table id="webhook-table">
+                    <thead>
+                        <tr>
+                            <th>ID</th><th>URL</th><th>Events</th><th>Tenant</th><th>Active</th><th>Deliveries</th><th>Failed</th><th>Created</th><th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="tab-panel" id="rate-limits">
+            <div class="card">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+                    <h3>Rate Limit Configurations</h3>
+                    <button class="btn btn-primary" onclick="openModal('ratelimit-modal')">+ Add Limit</button>
+                </div>
+                <div class="search-box"><input type="text" id="ratelimit-search" placeholder="Search rate limits..." oninput="filterTable('ratelimit-table', this.value)"></div>
+                <table id="ratelimit-table">
+                    <thead>
+                        <tr>
+                            <th>Key</th><th>Scope</th><th>Limit</th><th>Window</th><th>Current Usage</th><th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="tab-panel" id="audit">
+            <div class="card">
+                <h3>Audit Log</h3>
+                <div class="search-box"><input type="text" id="audit-search" placeholder="Search audit log..." oninput="filterTable('audit-table', this.value)"></div>
+                <table id="audit-table">
+                    <thead>
+                        <tr>
+                            <th>Timestamp</th><th>Actor</th><th>Action</th><th>Resource</th><th>Details</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- Tenant Modal -->
+    <div class="modal" id="tenant-modal">
+        <div class="modal-content">
+            <h2 id="tenant-modal-title">Add Tenant</h2>
+            <form id="tenant-form">
+                <input type="hidden" id="tenant-id">
+                <div class="form-group">
+                    <label>Name</label>
+                    <input type="text" id="tenant-name" required placeholder="my-company">
+                </div>
+                <div class="form-group">
+                    <label>Display Name</label>
+                    <input type="text" id="tenant-display-name" placeholder="My Company">
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Daily Request Quota</label>
+                        <input type="number" id="tenant-daily-requests" value="1000" min="1">
+                    </div>
+                    <div class="form-group">
+                        <label>Daily Cost Quota ($)</label>
+                        <input type="number" step="0.01" id="tenant-daily-cost" value="10.0" min="0.01">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Monthly Request Quota</label>
+                        <input type="number" id="tenant-monthly-requests" value="10000" min="1">
+                    </div>
+                    <div class="form-group">
+                        <label>Monthly Cost Quota ($)</label>
+                        <input type="number" step="0.01" id="tenant-monthly-cost" value="100.0" min="0.01">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Status</label>
+                    <select id="tenant-status">
+                        <option value="active">Active</option>
+                        <option value="suspended">Suspended</option>
+                    </select>
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" onclick="closeModal('tenant-modal')">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Webhook Modal -->
+    <div class="modal" id="webhook-modal">
+        <div class="modal-content">
+            <h2 id="webhook-modal-title">Add Webhook</h2>
+            <form id="webhook-form">
+                <input type="hidden" id="webhook-id">
+                <div class="form-group">
+                    <label>URL</label>
+                    <input type="url" id="webhook-url" required placeholder="https://example.com/webhook">
+                </div>
+                <div class="form-group">
+                    <label>Events (comma-separated)</label>
+                    <input type="text" id="webhook-events" required placeholder="request.completed, rate_limit.exceeded, error.occurred">
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Secret</label>
+                        <input type="text" id="webhook-secret" placeholder="Optional signing secret">
+                    </div>
+                    <div class="form-group">
+                        <label>Tenant ID</label>
+                        <input type="text" id="webhook-tenant-id" placeholder="Optional tenant scope">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Max Attempts</label>
+                        <input type="number" id="webhook-max-attempts" value="5" min="1">
+                    </div>
+                    <div class="form-group">
+                        <label>Timeout (s)</label>
+                        <input type="number" id="webhook-timeout" value="10" min="1">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Custom Headers (JSON)</label>
+                    <textarea id="webhook-headers" placeholder='{"X-Custom": "value"}'></textarea>
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" onclick="closeModal('webhook-modal')">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Rate Limit Modal -->
+    <div class="modal" id="ratelimit-modal">
+        <div class="modal-content">
+            <h2 id="ratelimit-modal-title">Add Rate Limit</h2>
+            <form id="ratelimit-form">
+                <input type="hidden" id="ratelimit-key">
+                <div class="form-group">
+                    <label>Key</label>
+                    <input type="text" id="ratelimit-key-input" required placeholder="api-key-1 or tenant:my-company">
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Scope</label>
+                        <select id="ratelimit-scope">
+                            <option value="global">Global</option>
+                            <option value="tenant">Tenant</option>
+                            <option value="user">User</option>
+                            <option value="ip">IP</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Limit</label>
+                        <input type="number" id="ratelimit-limit" value="60" min="1">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Window (seconds)</label>
+                    <input type="number" id="ratelimit-window" value="60" min="1">
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" onclick="closeModal('ratelimit-modal')">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <button class="refresh-btn" onclick="loadAllData()" title="Refresh">↻</button>
+
+    <script>
+        let volumeChart = null;
+        let tenants = [], webhooks = [], rateLimits = [], auditLogs = [];
+
+        // Tab switching
+        document.querySelectorAll('.tab').forEach(tab => {
+            tab.addEventListener('click', () => {
+                document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+                document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+                tab.classList.add('active');
+                document.getElementById(tab.dataset.tab).classList.add('active');
+            });
+        });
+
+        // Modal handling
+        function openModal(id, data = null) {
+            document.getElementById(id).classList.add('active');
+            if (id === 'tenant-modal' && data) {
+                document.getElementById('tenant-modal-title').textContent = 'Edit Tenant';
+                document.getElementById('tenant-id').value = data.id;
+                document.getElementById('tenant-name').value = data.name;
+                document.getElementById('tenant-display-name').value = data.display_name || '';
+                document.getElementById('tenant-daily-requests').value = data.quota?.daily_requests || 1000;
+                document.getElementById('tenant-daily-cost').value = data.quota?.daily_cost_usd || 10;
+                document.getElementById('tenant-monthly-requests').value = data.quota?.monthly_requests || 10000;
+                document.getElementById('tenant-monthly-cost').value = data.quota?.monthly_cost_usd || 100;
+                document.getElementById('tenant-status').value = data.status || 'active';
+            } else if (id === 'tenant-modal') {
+                document.getElementById('tenant-modal-title').textContent = 'Add Tenant';
+                document.getElementById('tenant-form').reset();
+                document.getElementById('tenant-id').value = '';
+            }
+            if (id === 'webhook-modal' && data) {
+                document.getElementById('webhook-modal-title').textContent = 'Edit Webhook';
+                document.getElementById('webhook-id').value = data.id;
+                document.getElementById('webhook-url').value = data.url;
+                document.getElementById('webhook-events').value = data.events?.join(', ') || '';
+                document.getElementById('webhook-secret').value = data.secret || '';
+                document.getElementById('webhook-tenant-id').value = data.tenant_id || '';
+                document.getElementById('webhook-max-attempts').value = data.retry_policy?.max_attempts || 5;
+                document.getElementById('webhook-timeout').value = data.retry_policy?.timeout || 10;
+                document.getElementById('webhook-headers').value = JSON.stringify(data.headers || {}, null, 2);
+            } else if (id === 'webhook-modal') {
+                document.getElementById('webhook-modal-title').textContent = 'Add Webhook';
+                document.getElementById('webhook-form').reset();
+                document.getElementById('webhook-id').value = '';
+            }
+        }
+
+        function closeModal(id) {
+            document.getElementById(id).classList.remove('active');
+        }
+
+        document.querySelectorAll('.modal').forEach(modal => {
+            modal.addEventListener('click', e => {
+                if (e.target === modal) closeModal(modal.id);
+            });
+        });
+
+        // API helpers
+        async function api(cmd, args = []) {
+            const params = new URLSearchParams({ cmd: JSON.stringify([cmd, ...args]) });
+            // This would call the actual CLI in production
+            // For demo, we'll simulate with localStorage
+            return simulateApi(cmd, args);
+        }
+
+        function simulateApi(cmd, args) {
+            // Simulated responses for demo
+            if (cmd === 'tenant' && args[0] === 'list') {
+                return tenants.length ? tenants : [
+                    {id: '70addb83', name: 'my-company', display_name: 'My Company', status: 'active', 
+                     quota: {daily_requests: 5000, daily_cost_usd: 50, monthly_requests: 10000, monthly_cost_usd: 100}, 
+                     created_at: '2026-12-02T10:00:00', member_count: 2},
+                    {id: 'a1b2c3d4', name: 'acme-corp', display_name: 'Acme Corp', status: 'active',
+                     quota: {daily_requests: 10000, daily_cost_usd: 200, monthly_requests: 50000, monthly_cost_usd: 5000},
+                     created_at: '2026-11-15T08:30:00', member_count: 5}
+                ];
+            }
+            if (cmd === 'webhook' && args[0] === 'list') {
+                return webhooks.length ? webhooks : [
+                    {id: '0cd707c2-8b9', url: 'https://httpbin.org/post', events: ['request.completed', 'rate_limit.exceeded'], 
+                     tenant_id: '70addb83', active: true, retry_policy: {max_attempts: 3, timeout: 10}, headers: {}, 
+                     created_at: '2026-12-02T10:00:00', delivery_count: 42, failed_count: 2}
+                ];
+            }
+            if (cmd === 'rate-limit' && args[0] === 'list') {
+                return rateLimits.length ? rateLimits : [
+                    {key: 'tenant:70addb83', scope: 'tenant', max_requests: 5000, window_seconds: 60, current: 123},
+                    {key: 'global', scope: 'global', max_requests: 1000, window_seconds: 60, current: 456}
+                ];
+            }
+            if (cmd === 'audit' && args[0] === 'list') {
+                return auditLogs.length ? auditLogs : [
+                    {timestamp: '2026-12-02T10:15:00', actor: 'admin', action: 'tenant.create', resource: '70addb83', details: 'Created tenant my-company'},
+                    {timestamp: '2026-12-02T10:20:00', actor: 'admin', action: 'webhook.create', resource: '0cd707c2-8b9', details: 'Created webhook for request.completed'}
+                ];
+            }
+            return {success: true};
+        }
+
+        // Load data
+        async function loadAllData() {
+            await Promise.all([
+                loadTenants(),
+                loadWebhooks(),
+                loadRateLimits(),
+                loadAuditLogs(),
+                loadOverview()
+            ]);
+        }
+
+        async function loadTenants() {
+            tenants = await api('tenant', ['list']);
+            renderTenants();
+        }
+
+        function renderTenants() {
+            const tbody = document.querySelector('#tenant-table tbody');
+            tbody.innerHTML = tenants.map(t => `
+                <tr>
+                    <td><code>${t.id}</code></td>
+                    <td>${t.name}</td>
+                    <td>${t.display_name || '-'}</td>
+                    <td><span class="badge ${t.status === 'active' ? 'active' : 'inactive'}">${t.status}</span></td>
+                    <td>${t.member_count || 0}</td>
+                    <td>${t.quota?.daily_requests || 1000}</td>
+                    <td>$${t.quota?.daily_cost_usd || 10}</td>
+                    <td>${t.created_at?.slice(0, 16).replace('T', ' ')}</td>
+                    <td>
+                        <button class="btn" onclick="openModal('tenant-modal', ${JSON.stringify(t).replace(/"/g, '&quot;')})">Edit</button>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        async function loadWebhooks() {
+            webhooks = await api('webhook', ['list']);
+            renderWebhooks();
+        }
+
+        function renderWebhooks() {
+            const tbody = document.querySelector('#webhook-table tbody');
+            tbody.innerHTML = webhooks.map(w => `
+                <tr>
+                    <td><code>${w.id}</code></td>
+                    <td>${w.url.slice(0, 40)}...</td>
+                    <td>${w.events.slice(0, 3).join(', ')}${w.events.length > 3 ? '...' : ''}</td>
+                    <td>${w.tenant_id || 'global'}</td>
+                    <td><span class="badge ${w.active ? 'active' : 'inactive'}">${w.active ? 'Active' : 'Inactive'}</span></td>
+                    <td>${w.delivery_count || 0}</td>
+                    <td>${w.failed_count || 0}</td>
+                    <td>${w.created_at?.slice(0, 16).replace('T', ' ')}</td>
+                    <td>
+                        <button class="btn" onclick="openModal('webhook-modal', ${JSON.stringify(w).replace(/"/g, '&quot;')})">Edit</button>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        async function loadRateLimits() {
+            rateLimits = await api('rate-limit', ['list']);
+            renderRateLimits();
+        }
+
+        function renderRateLimits() {
+            const tbody = document.querySelector('#ratelimit-table tbody');
+            tbody.innerHTML = rateLimits.map(r => {
+                const pct = (r.current / r.max_requests * 100).toFixed(1);
+                const cls = pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'success';
+                return `
+                <tr>
+                    <td><code>${r.key}</code></td>
+                    <td>${r.scope}</td>
+                    <td>${r.max_requests}</td>
+                    <td>${r.window_seconds}s</td>
+                    <td>
+                        <div class="progress-bar">
+                            <div class="progress-fill ${cls}" style="width: ${Math.min(pct, 100)}%"></div>
+                        </div>
+                        <small>${r.current}/${r.max_requests} (${pct}%)</small>
+                    </td>
+                    <td><button class="btn btn-danger" onclick="deleteRateLimit('${r.key}', '${r.scope}')">Delete</button></td>
+                </tr>`;
+            }).join('');
+        }
+
+        async function loadAuditLogs() {
+            auditLogs = await api('audit', ['list']);
+            renderAuditLogs();
+        }
+
+        function renderAuditLogs() {
+            const tbody = document.querySelector('#audit-table tbody');
+            tbody.innerHTML = auditLogs.map(a => `
+                <tr>
+                    <td>${a.timestamp}</td>
+                    <td>${a.actor}</td>
+                    <td><code>${a.action}</code></td>
+                    <td><code>${a.resource}</code></td>
+                    <td>${a.details}</td>
+                </tr>
+            `).join('');
+        }
+
+        async function loadOverview() {
+            // Simulate gateway health check
+            document.getElementById('gateway-status').textContent = 'Healthy';
+            document.getElementById('gateway-status').className = 'stat-value success';
+            document.getElementById('tenant-count').textContent = tenants.length || 2;
+            document.getElementById('total-requests').textContent = '1,234';
+            document.getElementById('error-rate').textContent = '0.2%';
+            document.getElementById('total-cost').textContent = '$12.34';
+            document.getElementById('avg-cost').textContent = '$0.01';
+            document.getElementById('top-model').textContent = 'qwen3.8-27b';
+            document.getElementById('budget-util').textContent = '45%';
+
+            // Volume chart
+            const ctx = document.getElementById('volume-chart').getContext('2d');
+            if (volumeChart) volumeChart.destroy();
+            volumeChart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: Array.from({length: 24}, (_, i) => `${i}:00`),
+                    datasets: [{
+                        label: 'Requests/hour',
+                        data: [12, 15, 8, 5, 3, 7, 23, 45, 67, 89, 102, 98, 87, 76, 65, 78, 92, 105, 98, 87, 65, 43, 28, 15],
+                        borderColor: '#58a6ff',
+                        backgroundColor: 'rgba(88, 166, 255, 0.1)',
+                        fill: true,
+                        tension: 0.4
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: { legend: { display: false } },
+                    scales: {
+                        x: { grid: { color: '#30363d' }, ticks: { color: '#8b949e' } },
+                        y: { grid: { color: '#30363d' }, ticks: { color: '#8b949e' } }
+                    }
+                }
+            });
+        }
+
+        // Form handlers
+        document.getElementById('tenant-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const id = document.getElementById('tenant-id').value;
+            const data = {
+                name: document.getElementById('tenant-name').value,
+                display_name: document.getElementById('tenant-display-name').value,
+                quota: {
+                    daily_requests: parseInt(document.getElementById('tenant-daily-requests').value),
+                    daily_cost_usd: parseFloat(document.getElementById('tenant-daily-cost').value),
+                    monthly_requests: parseInt(document.getElementById('tenant-monthly-requests').value),
+                    monthly_cost_usd: parseFloat(document.getElementById('tenant-monthly-cost').value)
+                },
+                status: document.getElementById('tenant-status').value
+            };
+            if (id) {
+                data.id = id;
+                tenants = tenants.map(t => t.id === id ? {...t, ...data} : t);
+            } else {
+                data.id = 't_' + Math.random().toString(36).slice(2, 10);
+                data.created_at = new Date().toISOString();
+                data.member_count = 0;
+                tenants.unshift(data);
+            }
+            closeModal('tenant-modal');
+            renderTenants();
+            loadOverview();
+        });
+
+        document.getElementById('webhook-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const id = document.getElementById('webhook-id').value;
+            const data = {
+                url: document.getElementById('webhook-url').value,
+                events: document.getElementById('webhook-events').value.split(',').map(s => s.trim()),
+                secret: document.getElementById('webhook-secret').value || null,
+                tenant_id: document.getElementById('webhook-tenant-id').value || null,
+                retry_policy: {
+                    max_attempts: parseInt(document.getElementById('webhook-max-attempts').value),
+                    timeout: parseInt(document.getElementById('webhook-timeout').value)
+                },
+                headers: JSON.parse(document.getElementById('webhook-headers').value || '{}')
+            };
+            if (id) {
+                data.id = id;
+                webhooks = webhooks.map(w => w.id === id ? {...w, ...data} : w);
+            } else {
+                data.id = 'wh_' + Math.random().toString(36).slice(2, 12);
+                data.created_at = new Date().toISOString();
+                data.active = true;
+                data.delivery_count = 0;
+                data.failed_count = 0;
+                webhooks.unshift(data);
+            }
+            closeModal('webhook-modal');
+            renderWebhooks();
+        });
+
+        document.getElementById('ratelimit-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const data = {
+                key: document.getElementById('ratelimit-key-input').value,
+                scope: document.getElementById('ratelimit-scope').value,
+                max_requests: parseInt(document.getElementById('ratelimit-limit').value),
+                window_seconds: parseInt(document.getElementById('ratelimit-window').value),
+                current: Math.floor(Math.random() * 100)
+            };
+            rateLimits.unshift(data);
+            closeModal('ratelimit-modal');
+            renderRateLimits();
+        });
+
+        function filterTable(tableId, query) {
+            const rows = document.querySelectorAll(`#${tableId} tbody tr`);
+            const q = query.toLowerCase();
+            rows.forEach(row => {
+                const text = row.textContent.toLowerCase();
+                row.style.display = text.includes(q) ? '' : 'none';
+            });
+        }
+
+        function deleteRateLimit(key, scope) {
+            if (confirm(`Delete rate limit for ${scope}:${key}?`)) {
+                rateLimits = rateLimits.filter(r => !(r.key === key && r.scope === scope));
+                renderRateLimits();
+            }
+        }
+
+        // Initial load
+        loadAllData();
+    </script>
+</body>
+</html>

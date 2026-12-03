@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+# freellmapi-capability-matrix - Model capability tracking
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+
+DB = "/tmp/freeapi.db"
+CAPABILITY_FILE = Path.home() / '.freellmapi' / 'capability_matrix.json'
+
+CAPABILITIES = [
+    'tools', 'vision', 'audio', 'video', 'code_execution',
+    'web_search', 'file_upload', 'long_context', 'reasoning',
+    'structured_output', 'parallel_calls', 'streaming',
+    'json_mode', 'function_calling', 'embeddings'
+]
+
+def load_capabilities():
+    if CAPABILITY_FILE.exists():
+        with open(CAPABILITY_FILE) as f:
+            return json.load(f)
+    return {}
+
+def save_capabilities(caps):
+    CAPABILITY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(CAPABILITY_FILE, 'w') as f:
+        json.dump(caps, f, indent=2)
+
+def scan_gateway_capabilities():
+    """Scan gateway for model capabilities"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    
+    c.execute("""
+        SELECT model_id, platform, display_name, context_window,
+               supports_vision, supports_tools, intelligence_rank,
+               speed_rank, size_label, endpoint_scope
+        FROM models
+        WHERE enabled = 1
+        ORDER BY platform, model_id
+    """)
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    capabilities = {}
+    
+    for row in rows:
+        model_id, platform, display_name, context_window, supports_vision, supports_tools, intelligence_rank, speed_rank, size_label, endpoint_scope = row
+        
+        caps = {
+            'model_id': model_id,
+            'platform': platform,
+            'display_name': display_name,
+            'context_window': context_window or 4096,
+            'supports_vision': bool(supports_vision),
+            'supports_tools': bool(supports_tools),
+            'intelligence_rank': intelligence_rank,
+            'speed_rank': speed_rank,
+            'size_label': size_label,
+            'endpoint_scope': endpoint_scope,
+            'capabilities': {
+                'tools': bool(supports_tools),
+                'vision': bool(supports_vision),
+                'audio': False,
+                'video': False,
+                'code_execution': False,
+                'web_search': False,
+                'file_upload': False,
+                'long_context': (context_window or 4096) >= 100000,
+                'reasoning': intelligence_rank <= 3,
+                'structured_output': bool(supports_tools),
+                'parallel_calls': bool(supports_tools),
+                'streaming': True,
+                'json_mode': bool(supports_tools),
+                'function_calling': bool(supports_tools),
+                'embeddings': False
+            },
+            'last_updated': datetime.now().isoformat()
+        }
+        
+        capabilities[model_id] = caps
+    
+    return capabilities
+
+def merge_capabilities(existing, scanned):
+    """Merge scanned capabilities with existing (preserve manual overrides)"""
+    merged = scanned.copy()
+    
+    for model_id, caps in existing.items():
+        if model_id in merged:
+            # Preserve manual capability overrides
+            if 'manual_overrides' in caps:
+                merged[model_id]['capabilities'].update(caps['manual_overrides'])
+            # Preserve notes
+            if 'notes' in caps:
+                merged[model_id]['notes'] = caps['notes']
+        else:
+            # Keep models no longer in gateway
+            merged[model_id] = caps
+    
+    return merged
+
+def get_model_recommendations(capabilities, required=None, preferred=None):
+    """Get model recommendations based on capabilities"""
+    required = required or []
+    preferred = preferred or []
+    
+    scored = []
+    
+    for model_id, caps in capabilities.items():
+        score = 0
+        model_caps = caps.get('capabilities', {})
+        
+        # Required capabilities (hard filter)
+        missing_required = [c for c in required if not model_caps.get(c, False)]
+        if missing_required:
+            continue
+        
+        # Preferred capabilities (scoring)
+        for cap in preferred:
+            if model_caps.get(cap, False):
+                score += 10
+        
+        # Bonus for intelligence and speed
+        score += (10 - caps.get('intelligence_rank', 10)) * 2
+        score += (10 - caps.get('speed_rank', 10))
+        
+        # Bonus for long context
+        if model_caps.get('long_context', False):
+            score += 5
+        
+        scored.append({
+            'model_id': model_id,
+            'platform': caps['platform'],
+            'score': score,
+            'context_window': caps['context_window'],
+            'intelligence_rank': caps['intelligence_rank'],
+            'speed_rank': caps['speed_rank'],
+            'capabilities': {k: v for k, v in model_caps.items() if v}
+        })
+    
+    scored.sort(key=lambda x: -x['score'])
+    return scored
+
+def print_matrix(capabilities, filter_platform=None, filter_capability=None):
+    """Print capability matrix"""
+    models = list(capabilities.values())
+    
+    if filter_platform:
+        models = [m for m in models if m['platform'] == filter_platform]
+    
+    if filter_capability:
+        models = [m for m in models if m['capabilities'].get(filter_capability, False)]
+    
+    if not models:
+        print("No models match filter")
+        return
+    
+    # Header
+    caps_to_show = [c for c in CAPABILITIES if any(m['capabilities'].get(c, False) for m in models)]
+    
+    header = f"{'Model':<40} {'Platform':<15} {'Ctx':>8} {'IQ':>4} {'Speed':>6} " + " ".join(f"{c[:4]:>4}" for c in caps_to_show)
+    print(header)
+    print("-" * len(header))
+    
+    for m in models:
+        caps = m['capabilities']
+        model_name = m['model_id'][:38]
+        platform = m['platform'][:13]
+        ctx = f"{m['context_window']//1000}k" if m['context_window'] >= 1000 else str(m['context_window'])
+        iq = m['intelligence_rank']
+        speed = m['speed_rank']
+        
+        cap_str = " ".join("✓" if caps.get(c, False) else "✗" for c in caps_to_show)
+        print(f"{model_name:<40} {platform:<15} {ctx:>8} {iq:>4} {speed:>6} {cap_str}")
+
+def main():
+    import argparse
+    from datetime import datetime
+    
+    parser = argparse.ArgumentParser(description='Model capability matrix')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    scan_parser = subparsers.add_parser('scan', help='Scan gateway for capabilities')
+    scan_parser.add_argument('--merge', action='store_true', help='Merge with existing')
+    
+    show_parser = subparsers.add_parser('show', help='Show capability matrix')
+    show_parser.add_argument('--platform', help='Filter by platform')
+    show_parser.add_argument('--capability', help='Filter by capability')
+    show_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    recommend_parser = subparsers.add_parser('recommend', help='Get recommendations')
+    recommend_parser.add_argument('--require', nargs='+', help='Required capabilities')
+    recommend_parser.add_argument('--prefer', nargs='+', help='Preferred capabilities')
+    recommend_parser.add_argument('-n', type=int, default=5, help='Number of results')
+    recommend_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    set_parser = subparsers.add_parser('set', help='Set manual capability override')
+    set_parser.add_argument('model', help='Model ID')
+    set_parser.add_argument('capability', help='Capability name')
+    set_parser.add_argument('value', type=lambda x: x.lower() == 'true', help='true/false')
+    
+    notes_parser = subparsers.add_parser('notes', help='Add notes to model')
+    notes_parser.add_argument('model', help='Model ID')
+    notes_parser.add_argument('text', help='Notes text')
+    
+    subparsers.add_parser('list', help='List all capabilities')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'scan':
+        scanned = scan_gateway_capabilities()
+        
+        if args.merge:
+            existing = load_capabilities()
+            merged = merge_capabilities(existing, scanned)
+            save_capabilities(merged)
+            print(f"Merged {len(scanned)} models with existing data")
+        else:
+            save_capabilities(scanned)
+            print(f"Scanned {len(scanned)} models")
+            
+    elif args.command == 'show':
+        caps = load_capabilities()
+        
+        if args.json:
+            print(json.dumps(caps, indent=2))
+        else:
+            print_matrix(caps, args.platform, args.capability)
+            
+    elif args.command == 'recommend':
+        caps = load_capabilities()
+        results = get_model_recommendations(caps, args.require, args.prefer)
+        
+        if args.json:
+            print(json.dumps(results[:args.n], indent=2))
+        else:
+            print(f"Recommendations (require: {args.require or 'none'}, prefer: {args.prefer or 'none'}):")
+            print(f"{'Rank':<4} {'Model':<40} {'Platform':<15} {'Score':>6} {'Capabilities'}")
+            print("-" * 90)
+            for i, r in enumerate(results[:args.n], 1):
+                cap_str = ", ".join(r['capabilities'].keys())[:60]
+                print(f"{i:<4} {r['model_id']:<40} {r['platform']:<15} {r['score']:>6} {cap_str}")
+                
+    elif args.command == 'set':
+        caps = load_capabilities()
+        
+        if args.model not in caps:
+            print(f"Model {args.model} not found")
+            return
+        
+        if 'manual_overrides' not in caps[args.model]:
+            caps[args.model]['manual_overrides'] = {}
+        
+        caps[args.model]['manual_overrides'][args.capability] = args.value
+        caps[args.model]['capabilities'][args.capability] = args.value
+        save_capabilities(caps)
+        print(f"Set {args.capability} = {args.value} for {args.model}")
+        
+    elif args.command == 'notes':
+        caps = load_capabilities()
+        
+        if args.model not in caps:
+            print(f"Model {args.model} not found")
+            return
+        
+        caps[args.model]['notes'] = args.text
+        save_capabilities(caps)
+        print(f"Added notes to {args.model}")
+        
+    elif args.command == 'list':
+        caps = load_capabilities()
+        
+        if caps:
+            all_caps = set()
+            for m in caps.values():
+                all_caps.update(m['capabilities'].keys())
+            
+            print("Available capabilities:")
+            for c in sorted(all_caps):
+                count = sum(1 for m in caps.values() if m['capabilities'].get(c, False))
+                print(f"  {c}: {count}/{len(caps)} models")
+        else:
+            print("No capability data. Run 'freellmapi-capability-matrix scan' first.")
+
+if __name__ == '__main__':
+    main()

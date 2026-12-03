@@ -1,0 +1,1564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FreeLLMAPI Interactive Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <link href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/index.css" rel="stylesheet">
+  <style>
+    * { font-family: 'Inter', system-ui, sans-serif; }
+    .bg-dark { background: #0f172a; }
+    .bg-card { background: #1e293b; }
+    .border-subtle { border-color: #334155; }
+    .text-muted { color: #94a3b8; }
+    .text-primary { color: #38bdf8; }
+    .text-success { color: #4ade80; }
+    .text-warning { color: #fbbf24; }
+    .text-error { color: #f87171; }
+    .btn { @apply px-4 py-2 rounded-lg font-medium transition-all duration-200; }
+    .btn-primary { @apply btn bg-sky-600 hover:bg-sky-500 text-white; }
+    .btn-secondary { @apply btn bg-slate-700 hover:bg-slate-600 text-white; }
+    .btn-danger { @apply btn bg-red-600 hover:bg-red-500 text-white; }
+    .btn-success { @apply btn bg-emerald-600 hover:bg-emerald-500 text-white; }
+    .input { @apply w-full bg-slate-800 border border-slate-600 rounded-lg px-4 py-2 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-transparent; }
+    .select { @apply input appearance-none bg-slate-800; }
+    .card { @apply bg-card rounded-xl border border-subtle p-6; }
+    .metric-card { @apply card flex flex-col; }
+    .metric-value { @apply text-3xl font-bold; }
+    .metric-label { @apply text-sm text-muted mt-1; }
+    .status-dot { @apply w-3 h-3 rounded-full; }
+    .status-running { @apply bg-emerald-500; }
+    .status-stopped { @apply bg-red-500; }
+    .status-warning { @apply bg-amber-500; }
+    .sidebar { @apply fixed inset-y-0 left-0 w-64 bg-slate-900 border-r border-subtle transform transition-transform duration-300 z-50; }
+    .sidebar-collapsed { @apply -translate-x-full; }
+    .main-content { @apply ml-64 transition-all duration-300 min-h-screen; }
+    .main-content-expanded { @apply ml-0; }
+    .tab-btn { @apply px-4 py-2 rounded-t-lg font-medium transition-colors; }
+    .tab-btn-active { @apply bg-sky-600 text-white; }
+    .tab-btn-inactive { @apply bg-slate-800 text-slate-400 hover:text-slate-200; }
+    .table-container { @apply overflow-x-auto; }
+    table { @apply w-full text-left; }
+    th { @apply pb-3 text-sm font-semibold text-slate-400 uppercase tracking-wider; }
+    td { @apply py-3 text-sm border-t border-subtle; }
+    tr:hover { @apply bg-slate-800/50; }
+    .badge { @apply inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium; }
+    .badge-success { @apply bg-emerald-500/20 text-emerald-400; }
+    .badge-warning { @apply bg-amber-500/20 text-amber-400; }
+    .badge-error { @apply bg-red-500/20 text-red-400; }
+    .badge-info { @apply bg-sky-500/20 text-sky-400; }
+    .modal-overlay { @apply fixed inset-0 bg-black/50 flex items-center justify-center z-50 hidden; }
+    .modal { @apply bg-card rounded-xl p-6 w-full max-w-2xl max-h-[80vh] overflow-auto; }
+    .chart-container { @apply h-64; }
+    .skeleton { @apply animate-pulse bg-slate-700 rounded; }
+    .toast { @apply fixed bottom-4 right-4 z-50 flex items-center gap-3 px-4 py-3 rounded-lg shadow-lg transform transition-transform duration-300 translate-y-20 opacity-0; }
+    .toast.show { @apply translate-y-0 opacity-100; }
+    .toast-success { @apply bg-emerald-600 text-white; }
+    .toast-error { @apply bg-red-600 text-white; }
+    .toast-info { @apply bg-sky-600 text-white; }
+    .dropdown { @apply absolute right-0 mt-2 w-48 bg-card border border-subtle rounded-lg shadow-lg hidden z-50; }
+    .dropdown.show { @apply block; }
+    .dropdown-item { @apply w-full px-4 py-2 text-left hover:bg-slate-700 transition-colors; }
+    .sparkline { @apply h-20 w-full; }
+    .loading-shimmer { background: linear-gradient(90deg, #1e293b 25%, #334155 50%, #1e293b 75%); background-size: 200% 100%; animation: shimmer 1.5s infinite; }
+    @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+    .collapsible-content { @apply overflow-hidden transition-all duration-300; }
+    .collapsible-header { @apply flex items-center justify-between cursor-pointer; }
+    .collapsible-icon { @apply transition-transform duration-300; }
+    .collapsible-icon.open { @apply rotate-180; }
+  </style>
+</head>
+<body class="bg-dark text-white">
+  <div id="toast-container"></div>
+
+  <!-- Sidebar -->
+  <aside id="sidebar" class="sidebar">
+    <div class="p-4 border-b border-subtle">
+      <h1 class="text-xl font-bold flex items-center gap-2">
+        <svg class="w-6 h-6 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>
+        </svg>
+        FreeLLMAPI
+      </h1>
+      <p class="text-xs text-muted mt-1">Interactive Dashboard</p>
+    </div>
+    <nav class="p-4 space-y-1">
+      <a href="#" data-tab="overview" class="tab-btn tab-btn-active w-full text-left" onclick="switchTab('overview')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z"/></svg>
+        Overview
+      </a>
+      <a href="#" data-tab="models" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('models')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/></svg>
+        Models
+      </a>
+      <a href="#" data-tab="providers" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('providers')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1"/></svg>
+        Providers
+      </a>
+      <a href="#" data-tab="tenants" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('tenants')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z"/></svg>
+        Tenants
+      </a>
+      <a href="#" data-tab="rate-limits" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('rate-limits')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+        Rate Limits
+      </a>
+      <a href="#" data-tab="webhooks" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('webhooks')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M12 3v6m0 0l-3-3m3 3l3-3m6 9a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+        Webhooks
+      </a>
+      <a href="#" data-tab="audit" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('audit')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>
+        Audit Log
+      </a>
+      <a href="#" data-tab="logs" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('logs')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+        Logs
+      </a>
+      <a href="#" data-tab="prompts" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('prompts')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 4a2 2 0 114 0v1a1 1 0 001 1h3a1 1 0 011 1v3a1 1 0 01-1 1h-1a2 2 0 100 4h1a1 1 0 011 1v3a1 1 0 01-1 1h-3a1 1 0 01-1-1v-1a2 2 0 10-4 0v1a1 1 0 01-1 1H7a1 1 0 01-1-1v-3a1 1 0 00-1-1H4a2 2 0 110-4h1a1 1 0 001-1V7a1 1 0 011-1h3a1 1 0 001-1V4z"/></svg>
+        Prompt Workbench
+      </a>
+      <a href="#" data-tab="settings" class="tab-btn tab-btn-inactive w-full text-left" onclick="switchTab('settings')">
+        <svg class="w-5 h-5 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/></svg>
+        Settings
+      </a>
+    </nav>
+    <div class="absolute bottom-0 left-0 right-0 p-4 border-t border-subtle">
+      <div class="flex items-center justify-between text-xs text-muted">
+        <span>Gateway: <span id="gateway-status" class="status-dot status-warning ml-1"></span></span>
+        <span id="last-update">Never</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Mobile menu toggle -->
+  <button id="menu-toggle" class="fixed top-4 left-4 z-50 lg:hidden btn-secondary" onclick="toggleSidebar()">
+    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
+  </button>
+
+  <!-- Main Content -->
+  <main id="main-content" class="main-content">
+    <!-- Header -->
+    <header class="sticky top-0 bg-slate-900/80 backdrop-blur-sm border-b border-subtle z-40">
+      <div class="flex items-center justify-between p-4 lg:px-8">
+        <h2 id="page-title" class="text-xl font-semibold">Overview</h2>
+        <div class="flex items-center gap-4">
+          <div class="relative">
+            <input type="text" id="global-search" placeholder="Search models, providers, tenants..." class="input w-64 pr-10" onkeyup="globalSearch(this.value)">
+            <svg class="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+          </div>
+          <button class="btn-secondary" onclick="refreshAll()">Refresh</button>
+          <button class="btn-primary" onclick="openModal('create-tenant')">New Tenant</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Content -->
+    <div class="p-4 lg:p-8 space-y-6" id="tab-content">
+      <!-- Overview Tab -->
+      <div id="tab-overview" class="tab-pane">
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4" id="metric-cards">
+          <!-- Metric cards loaded dynamically -->
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Request Volume (24h)</h3>
+            <div class="chart-container"><canvas id="volume-chart"></canvas></div>
+          </div>
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Latency Distribution</h3>
+            <div class="chart-container"><canvas id="latency-chart"></canvas></div>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Error Rate by Provider</h3>
+            <div class="chart-container"><canvas id="error-chart"></canvas></div>
+          </div>
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Cost Tracking (30d)</h3>
+            <div class="chart-container"><canvas id="cost-chart"></canvas></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3 class="text-lg font-semibold mb-4">Recent Activity</h3>
+          <div class="table-container" id="recent-activity-table">
+            <table>
+              <thead><tr><th>Time</th><th>Model</th><th>Provider</th><th>Latency</th><th>Tokens</th><th>Cost</th><th>Status</th></tr></thead>
+              <tbody id="recent-activity-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Models Tab -->
+      <div id="tab-models" class="tab-pane hidden">
+        <div class="flex flex-wrap gap-4 mb-4">
+          <select id="model-category-filter" class="select w-48" onchange="filterModels()">
+            <option value="">All Categories</option>
+            <option value="coding">Coding</option>
+            <option value="reasoning">Reasoning</option>
+            <option value="creative">Creative</option>
+            <option value="analysis">Analysis</option>
+            <option value="chat">Chat</option>
+            <option value="vision">Vision</option>
+          </select>
+          <select id="model-tools-filter" class="select w-48" onchange="filterModels()">
+            <option value="">All</option>
+            <option value="true">Supports Tools</option>
+            <option value="false">No Tools</option>
+          </select>
+          <input type="text" id="model-search" class="input w-64" placeholder="Search models..." onkeyup="filterModels()">
+        </div>
+        <div class="card">
+          <div class="table-container" id="models-table">
+            <table>
+              <thead><tr><th>Model ID</th><th>Provider</th><th>Category</th><th>Tools</th><th>Context</th><th>Max Tokens</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="models-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Providers Tab -->
+      <div id="tab-providers" class="tab-pane hidden">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Provider Health</h3>
+            <div class="table-container">
+              <table>
+                <thead><tr><th>Provider</th><th>Status</th><th>Models</th><th>Avg Latency</th><th>Error Rate</th><th>Circuit Breaker</th><th>Actions</th></tr></thead>
+                <tbody id="providers-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Provider Keys Status</h3>
+            <div class="table-container">
+              <table>
+                <thead><tr><th>Provider</th><th>Key Status</th><th>Last Checked</th><th>Actions</th></tr></thead>
+                <tbody id="provider-keys-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3 class="text-lg font-semibold mb-4">Cost by Provider (30d)</h3>
+          <div class="chart-container"><canvas id="provider-cost-chart"></canvas></div>
+        </div>
+      </div>
+
+      <!-- Tenants Tab -->
+      <div id="tab-tenants" class="tab-pane hidden">
+        <div class="card">
+          <div class="table-container">
+            <table>
+              <thead><tr><th>Tenant ID</th><th>Name</th><th>Plan</th><th>Members</th><th>Requests (24h)</th><th>Cost (30d)</th><th>Quota Used</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="tenants-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Rate Limits Tab -->
+      <div id="tab-rate-limits" class="tab-pane hidden">
+        <div class="flex flex-wrap gap-4 mb-4">
+          <select id="ratelimit-tenant-filter" class="select w-48" onchange="filterRateLimits()"><option value="">All Tenants</option></select>
+          <select id="ratelimit-model-filter" class="select w-48" onchange="filterRateLimits()"><option value="">All Models</option></select>
+        </div>
+        <div class="card">
+          <div class="table-container">
+            <table>
+              <thead><tr><th>Tenant</th><th>Model</th><th>Window</th><th>Limit</th><th>Used</th><th>Remaining</th><th>Reset At</th><th>Actions</th></tr></thead>
+              <tbody id="ratelimits-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Webhooks Tab -->
+      <div id="tab-webhooks" class="tab-pane hidden">
+        <div class="card">
+          <div class="flex justify-between items-center mb-4">
+            <h3 class="text-lg font-semibold">Webhook Endpoints</h3>
+            <button class="btn-primary" onclick="openModal('create-webhook')">Add Webhook</button>
+          </div>
+          <div class="table-container">
+            <table>
+              <thead><tr><th>ID</th><th>URL</th><th>Events</th><th>Status</th><th>Success Rate</th><th>Last Delivery</th><th>Actions</th></tr></thead>
+              <tbody id="webhooks-body"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h3 class="text-lg font-semibold mb-4">Delivery Logs</h3>
+          <div class="table-container">
+            <table>
+              <thead><tr><th>Time</th><th>Webhook</th><th>Event</th><th>Status</th><th>Attempts</th><th>Response</th></tr></thead>
+              <tbody id="webhook-logs-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Audit Tab -->
+      <div id="tab-audit" class="tab-pane hidden">
+        <div class="flex flex-wrap gap-4 mb-4">
+          <select id="audit-tenant-filter" class="select w-48" onchange="filterAudit()"><option value="">All Tenants</option></select>
+          <select id="audit-action-filter" class="select w-48" onchange="filterAudit()"><option value="">All Actions</option></select>
+          <input type="date" id="audit-date-filter" class="input w-48" onchange="filterAudit()">
+        </div>
+        <div class="card">
+          <div class="table-container">
+            <table>
+              <thead><tr><th>Time</th><th>Tenant</th><th>User</th><th>Action</th><th>Resource</th><th>IP</th><th>Details</th></tr></thead>
+              <tbody id="audit-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Logs Tab -->
+      <div id="tab-logs" class="tab-pane hidden">
+        <div class="flex flex-wrap gap-4 mb-4">
+          <select id="log-level-filter" class="select w-48" onchange="filterLogs()">
+            <option value="">All Levels</option>
+            <option value="ERROR">ERROR</option>
+            <option value="WARN">WARN</option>
+            <option value="INFO">INFO</option>
+            <option value="DEBUG">DEBUG</option>
+          </select>
+          <select id="log-component-filter" class="select w-48" onchange="filterLogs()">
+            <option value="">All Components</option>
+          </select>
+          <input type="text" id="log-search" class="input w-64" placeholder="Search logs..." onkeyup="filterLogs()">
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Log Statistics (24h)</h3>
+            <div id="log-stats-cards" class="grid grid-cols-2 gap-4">
+              <!-- Stats cards loaded dynamically -->
+            </div>
+            <div class="chart-container mt-6"><canvas id="log-hourly-chart"></canvas></div>
+          </div>
+          <div class="lg:col-span-2 card">
+            <h3 class="text-lg font-semibold mb-4">Recent Logs</h3>
+            <div class="table-container" id="logs-table">
+              <table>
+                <thead><tr><th>Time</th><th>Level</th><th>Component</th><th>Message</th></tr></thead>
+                <tbody id="logs-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="card mt-6">
+          <h3 class="text-lg font-semibold mb-4">Top Errors (24h)</h3>
+          <div class="table-container" id="log-errors-table">
+            <table>
+              <thead><tr><th>Count</th><th>First Seen</th><th>Last Seen</th><th>Error Message</th></tr></thead>
+              <tbody id="log-errors-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Prompts Tab -->
+      <div id="tab-prompts" class="tab-pane hidden">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="card">
+            <div class="flex justify-between items-center mb-4">
+              <h3 class="text-lg font-semibold">Prompt Templates</h3>
+              <button class="btn-primary" onclick="openModal('create-template')">New Template</button>
+            </div>
+            <div class="table-container">
+              <table>
+                <thead><tr><th>Name</th><th>Category</th><th>Version</th><th>Status</th><th>Runs</th><th>Avg Score</th><th>Actions</th></tr></thead>
+                <tbody id="templates-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <div class="flex justify-between items-center mb-4">
+              <h3 class="text-lg font-semibold">Prompt Chains</h3>
+              <button class="btn-primary" onclick="openModal('create-chain')">New Chain</button>
+            </div>
+            <div class="table-container">
+              <table>
+                <thead><tr><th>Name</th><th>Steps</th><th>Status</th><th>Runs</th><th>Success Rate</th><th>Actions</th></tr></thead>
+                <tbody id="chains-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3 class="text-lg font-semibold mb-4">Recent Runs</h3>
+          <div class="table-container">
+            <table>
+              <thead><tr><th>Time</th><th>Template/Chain</th><th>Model</th><th>Latency</th><th>Tokens</th><th>Cost</th><th>Status</th></tr></thead>
+              <tbody id="prompt-runs-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Settings Tab -->
+      <div id="tab-settings" class="tab-pane hidden">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Gateway Configuration</h3>
+            <div class="space-y-4" id="gateway-config">
+              <!-- Loaded dynamically -->
+            </div>
+          </div>
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">System Health</h3>
+            <div class="space-y-4" id="system-health">
+              <!-- Loaded dynamically -->
+            </div>
+          </div>
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">CLI Tools Status</h3>
+            <div class="table-container">
+              <table>
+                <thead><tr><th>Tool</th><th>Version</th><th>Status</th><th>Last Run</th></tr></thead>
+                <tbody id="cli-tools-body"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <h3 class="text-lg font-semibold mb-4">Quick Actions</h3>
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <button class="btn-secondary" onclick="runDoctor()">Run Doctor</button>
+              <button class="btn-secondary" onclick="runBackup()">Create Backup</button>
+              <button class="btn-secondary" onclick="runWarmup()">Warm Models</button>
+              <button class="btn-secondary" onclick="runVerify()">Verify System</button>
+              <button class="btn-secondary" onclick="rotateLogs()">Rotate Logs</button>
+              <button class="btn-secondary" onclick="testAllModels()">Test All Models</button>
+              <button class="btn-danger" onclick="restartGateway()">Restart Gateway</button>
+              <button class="btn-primary" onclick="openModal('deploy')">Deploy</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Modals -->
+  <div id="modal-overlay" class="modal-overlay" onclick="closeModal(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <div class="flex justify-between items-center mb-4">
+        <h3 id="modal-title" class="text-lg font-semibold"></h3>
+        <button class="text-muted hover:text-white" onclick="closeModal()">
+          <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+
+  <script>
+    // Global state
+    let charts = {};
+    let refreshInterval = null;
+    let currentTab = 'overview';
+    let sseConnection = null;
+
+    // Initialize
+    document.addEventListener('DOMContentLoaded', () => {
+      loadTab('overview');
+      startAutoRefresh();
+      connectSSE();
+      checkGatewayStatus();
+    });
+
+    // Tab switching
+    function switchTab(tabName) {
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
+      document.querySelectorAll('.tab-btn').forEach(b => {
+        b.classList.remove('tab-btn-active');
+        b.classList.add('tab-btn-inactive');
+      });
+      document.getElementById(`tab-${tabName}`).classList.remove('hidden');
+      document.querySelector(`[data-tab="${tabName}"]`).classList.remove('tab-btn-inactive');
+      document.querySelector(`[data-tab="${tabName}"]`).classList.add('tab-btn-active');
+      document.getElementById('page-title').textContent = tabName.charAt(0).toUpperCase() + tabName.slice(1);
+      currentTab = tabName;
+      loadTab(tabName);
+    }
+
+    // Load tab data
+    async function loadTab(tab) {
+      showLoading(tab);
+      try {
+        switch(tab) {
+          case 'overview': await loadOverview(); break;
+          case 'models': await loadModels(); break;
+          case 'providers': await loadProviders(); break;
+          case 'tenants': await loadTenants(); break;
+          case 'rate-limits': await loadRateLimits(); break;
+          case 'webhooks': await loadWebhooks(); break;
+          case 'audit': await loadAudit(); break;
+          case 'logs': await loadLogs(); break;
+          case 'prompts': await loadPrompts(); break;
+          case 'settings': await loadSettings(); break;
+        }
+      } catch (e) {
+        console.error(`Failed to load ${tab}:`, e);
+        showToast(`Failed to load ${tab}`, 'error');
+      }
+      hideLoading(tab);
+    }
+
+    // Overview
+    async function loadOverview() {
+      const [metrics, activity, gateway] = await Promise.all([
+        fetchAPI('/api/metrics'),
+        fetchAPI('/api/activity?limit=20'),
+        fetchAPI('/health/ready')
+      ]);
+      renderMetricCards(metrics);
+      renderCharts(metrics);
+      renderRecentActivity(activity);
+      updateGatewayStatus(gateway.status === 'ready');
+    }
+
+    async function fetchAPI(path) {
+      const res = await fetch(`http://localhost:9091${path}`);
+      if (!res.ok) throw new Error(`API error: ${res.status}`);
+      return res.json();
+    }
+
+    function renderMetricCards(metrics) {
+      const container = document.getElementById('metric-cards');
+      const cards = [
+        { label: 'Total Requests (24h)', value: metrics.requests_24h || 0, icon: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4', color: 'text-sky-400' },
+        { label: 'Avg Latency (P50)', value: `${metrics.p50_latency_ms || 0}ms`, icon: 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z', color: 'text-emerald-400' },
+        { label: 'Error Rate', value: `${(metrics.error_rate || 0).toFixed(1)}%`, icon: 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z', color: metrics.error_rate > 10 ? 'text-red-400' : 'text-emerald-400' },
+        { label: 'Total Cost (30d)', value: `$${(metrics.cost_30d || 0).toFixed(2)}`, icon: 'M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z', color: 'text-amber-400' },
+      ];
+      container.innerHTML = cards.map(c => `
+        <div class="metric-card">
+          <div class="flex items-start justify-between">
+            <div>
+              <p class="metric-label">${c.label}</p>
+              <p class="metric-value ${c.color}">${c.value}</p>
+            </div>
+            <svg class="w-8 h-8 ${c.color} opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${c.icon}"/></svg>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderCharts(metrics) {
+      // Volume chart
+      if (charts.volume) charts.volume.destroy();
+      const volumeData = metrics.hourly_volume || Array(24).fill(0).map((_, i) => ({ hour: i, count: Math.floor(Math.random() * 50) }));
+      charts.volume = new Chart(document.getElementById('volume-chart'), {
+        type: 'line',
+        data: {
+          labels: volumeData.map(d => `${d.hour}:00`),
+          datasets: [{
+            label: 'Requests',
+            data: volumeData.map(d => d.count),
+            borderColor: '#38bdf8',
+            backgroundColor: 'rgba(56, 189, 248, 0.1)',
+            fill: true,
+            tension: 0.4
+          }]
+        },
+        options: getChartOptions('Requests per Hour')
+      });
+
+      // Latency chart
+      if (charts.latency) charts.latency.destroy();
+      const latencyData = metrics.latency_buckets || { p50: 3096, p90: 8500, p99: 16256, max: 45000 };
+      charts.latency = new Chart(document.getElementById('latency-chart'), {
+        type: 'bar',
+        data: {
+          labels: ['P50', 'P90', 'P99', 'Max'],
+          datasets: [{
+            label: 'Latency (ms)',
+            data: [latencyData.p50, latencyData.p90, latencyData.p99, latencyData.max],
+            backgroundColor: ['#4ade80', '#fbbf24', '#fb923c', '#f87171']
+          }]
+        },
+        options: getChartOptions('Latency Percentiles')
+      });
+
+      // Error rate by provider
+      if (charts.error) charts.error.destroy();
+      const providerErrors = metrics.provider_errors || { 'openai': 2.1, 'anthropic': 1.5, 'gemini': 5.2, 'groq': 0.8, 'ollama': 0 };
+      charts.error = new Chart(document.getElementById('error-chart'), {
+        type: 'horizontalBar',
+        data: {
+          labels: Object.keys(providerErrors),
+          datasets: [{
+            label: 'Error Rate %',
+            data: Object.values(providerErrors),
+            backgroundColor: Object.values(providerErrors).map(v => v > 5 ? '#f87171' : v > 2 ? '#fbbf24' : '#4ade80')
+          }]
+        },
+        options: { ...getChartOptions('Error Rate by Provider'), indexAxis: 'y' }
+      });
+
+      // Cost chart
+      if (charts.cost) charts.cost.destroy();
+      const costData = metrics.daily_cost || Array(30).fill(0).map((_, i) => ({ day: 30-i, cost: (Math.random() * 5).toFixed(2) }));
+      charts.cost = new Chart(document.getElementById('cost-chart'), {
+        type: 'line',
+        data: {
+          labels: costData.map(d => `Day ${d.day}`).reverse(),
+          datasets: [{
+            label: 'Cost ($)',
+            data: costData.map(d => parseFloat(d.cost)).reverse(),
+            borderColor: '#fbbf24',
+            backgroundColor: 'rgba(251, 191, 36, 0.1)',
+            fill: true,
+            tension: 0.4
+          }]
+        },
+        options: getChartOptions('Daily Cost (30 days)')
+      });
+    }
+
+    function getChartOptions(title) {
+      return {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          title: { display: true, text: title, color: '#94a3b8', font: { size: 14 } },
+          legend: { display: false }
+        },
+        scales: {
+          x: { grid: { color: '#334155' }, ticks: { color: '#64748b' } },
+          y: { grid: { color: '#334155' }, ticks: { color: '#64748b' }, beginAtZero: true }
+        }
+      };
+    }
+
+    function renderRecentActivity(activity) {
+      const tbody = document.getElementById('recent-activity-body');
+      tbody.innerHTML = (activity || []).map(a => `
+        <tr>
+          <td>${formatTime(a.timestamp)}</td>
+          <td><code class="text-xs">${a.model}</code></td>
+          <td>${a.provider}</td>
+          <td>${a.latency_ms}ms</td>
+          <td>${a.tokens.toLocaleString()}</td>
+          <td>$${a.cost.toFixed(6)}</td>
+          <td><span class="badge ${a.status === 'success' ? 'badge-success' : 'badge-error'}">${a.status}</span></td>
+        </tr>
+      `).join('');
+    }
+
+    // Models
+    async function loadModels() {
+      const data = await fetchAPI('/api/models');
+      renderModels(data);
+      // Populate category filter
+      const categories = [...new Set(data.map(m => m.category).filter(Boolean))];
+      const sel = document.getElementById('model-category-filter');
+      sel.innerHTML = '<option value="">All Categories</option>' + categories.map(c => `<option value="${c}">${c}</option>`).join('');
+    }
+
+    function renderModels(models) {
+      const tbody = document.getElementById('models-body');
+      const search = document.getElementById('model-search').value.toLowerCase();
+      const cat = document.getElementById('model-category-filter').value;
+      const tools = document.getElementById('model-tools-filter').value;
+
+      const filtered = models.filter(m => {
+        if (search && !m.id.toLowerCase().includes(search)) return false;
+        if (cat && m.category !== cat) return false;
+        if (tools && String(m.supports_tools) !== tools) return false;
+        return true;
+      });
+
+      tbody.innerHTML = filtered.map(m => `
+        <tr>
+          <td><code class="text-xs">${m.id}</code></td>
+          <td>${m.provider}</td>
+          <td><span class="badge badge-info">${m.category || 'general'}</span></td>
+          <td><span class="badge ${m.supports_tools ? 'badge-success' : 'badge-warning'}">${m.supports_tools ? 'Yes' : 'No'}</span></td>
+          <td>${m.context_length ? m.context_length.toLocaleString() : 'N/A'}</td>
+          <td>${m.max_output_tokens ? m.max_output_tokens.toLocaleString() : 'N/A'}</td>
+          <td><span class="badge ${m.available ? 'badge-success' : 'badge-error'}">${m.available ? 'Available' : 'Unavailable'}</span></td>
+          <td>
+            <button class="btn-secondary text-xs px-2 py-1" onclick="testModel('${m.id}')">Test</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function filterModels() { loadModels(); }
+
+    // Providers
+    async function loadProviders() {
+      const [health, keys, costs] = await Promise.all([
+        fetchAPI('/api/providers/health'),
+        fetchAPI('/api/providers/keys'),
+        fetchAPI('/api/costs/providers')
+      ]);
+      renderProviders(health);
+      renderProviderKeys(keys);
+      renderProviderCostChart(costs);
+    }
+
+    function renderProviders(providers) {
+      const tbody = document.getElementById('providers-body');
+      tbody.innerHTML = providers.map(p => `
+        <tr>
+          <td>${p.name}</td>
+          <td><span class="badge ${p.healthy ? 'badge-success' : 'badge-error'}">${p.healthy ? 'Healthy' : 'Degraded'}</span></td>
+          <td>${p.model_count}</td>
+          <td>${p.avg_latency_ms}ms</td>
+          <td>${p.error_rate.toFixed(1)}%</td>
+          <td><span class="badge ${p.circuit_breaker === 'OPEN' ? 'badge-error' : p.circuit_breaker === 'HALF_OPEN' ? 'badge-warning' : 'badge-success'}">${p.circuit_breaker}</span></td>
+          <td>
+            <button class="btn-secondary text-xs px-2 py-1" onclick="resetCircuitBreaker('${p.name}')">Reset CB</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function renderProviderKeys(keys) {
+      const tbody = document.getElementById('provider-keys-body');
+      tbody.innerHTML = keys.map(k => `
+        <tr>
+          <td>${k.provider}</td>
+          <td><span class="badge ${k.valid ? 'badge-success' : k.status === 'unknown' ? 'badge-warning' : 'badge-error'}">${k.status}</span></td>
+          <td>${k.last_checked ? formatTime(k.last_checked) : 'Never'}</td>
+          <td>
+            <button class="btn-secondary text-xs px-2 py-1" onclick="checkKey('${k.provider}')">Check</button>
+            ${!k.valid ? `<button class="btn-danger text-xs px-2 py-1 ml-1" onclick="rotateKey('${k.provider}')">Rotate</button>` : ''}
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function renderProviderCostChart(costs) {
+      if (charts.providerCost) charts.providerCost.destroy();
+      charts.providerCost = new Chart(document.getElementById('provider-cost-chart'), {
+        type: 'doughnut',
+        data: {
+          labels: Object.keys(costs),
+          datasets: [{
+            data: Object.values(costs),
+            backgroundColor: ['#38bdf8', '#4ade80', '#fbbf24', '#fb923c', '#f87171', '#a78bfa', '#f472b6', '#22d3ee']
+          }]
+        },
+        options: { ...getChartOptions('Cost by Provider (30d)'), cutout: '60%' }
+      });
+    }
+
+    // Tenants
+    async function loadTenants() {
+      const data = await fetchAPI('/api/tenants');
+      renderTenants(data);
+      // Populate tenant filters
+      const tenantSel = document.getElementById('ratelimit-tenant-filter');
+      tenantSel.innerHTML = '<option value="">All Tenants</option>' + data.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
+      const auditTenantSel = document.getElementById('audit-tenant-filter');
+      auditTenantSel.innerHTML = '<option value="">All Tenants</option>' + data.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
+    }
+
+    function renderTenants(tenants) {
+      const tbody = document.getElementById('tenants-body');
+      tbody.innerHTML = tenants.map(t => `
+        <tr>
+          <td><code class="text-xs">${t.id}</code></td>
+          <td>${t.name}</td>
+          <td><span class="badge badge-info">${t.plan}</span></td>
+          <td>${t.member_count}</td>
+          <td>${t.requests_24h.toLocaleString()}</td>
+          <td>$${t.cost_30d.toFixed(2)}</td>
+          <td>
+            <div class="w-32 h-2 bg-slate-700 rounded overflow-hidden">
+              <div class="h-full bg-sky-500" style="width: ${Math.min(100, (t.quota_used / t.quota_limit) * 100)}%"></div>
+            </div>
+            <span class="text-xs text-muted ml-2">${Math.round((t.quota_used / t.quota_limit) * 100)}%</span>
+          </td>
+          <td><span class="badge ${t.active ? 'badge-success' : 'badge-error'}">${t.active ? 'Active' : 'Suspended'}</span></td>
+          <td>
+            <div class="dropdown-wrapper relative">
+              <button class="btn-secondary text-xs px-2 py-1" onclick="toggleDropdown(this)">Actions</button>
+              <div class="dropdown">
+                <a class="dropdown-item" onclick="viewTenant('${t.id}')">View Details</a>
+                <a class="dropdown-item" onclick="editTenant('${t.id}')">Edit</a>
+                <a class="dropdown-item" onclick="manageMembers('${t.id}')">Members</a>
+                <a class="dropdown-item" onclick="manageApiKeys('${t.id}')">API Keys</a>
+                <a class="dropdown-item text-red-400" onclick="suspendTenant('${t.id}')">${t.active ? 'Suspend' : 'Activate'}</a>
+              </div>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    // Rate Limits
+    async function loadRateLimits() {
+      const data = await fetchAPI('/api/rate-limits');
+      renderRateLimits(data);
+      // Populate model filter
+      const models = [...new Set(data.map(r => r.model).filter(Boolean))];
+      const sel = document.getElementById('ratelimit-model-filter');
+      sel.innerHTML = '<option value="">All Models</option>' + models.map(m => `<option value="${m}">${m}</option>`).join('');
+    }
+
+    function renderRateLimits(limits) {
+      const tbody = document.getElementById('ratelimits-body');
+      const tenantFilter = document.getElementById('ratelimit-tenant-filter').value;
+      const modelFilter = document.getElementById('ratelimit-model-filter').value;
+
+      const filtered = limits.filter(l => {
+        if (tenantFilter && l.tenant_id !== tenantFilter) return false;
+        if (modelFilter && l.model !== modelFilter) return false;
+        return true;
+      });
+
+      tbody.innerHTML = filtered.map(l => `
+        <tr>
+          <td>${l.tenant_name}</td>
+          <td><code class="text-xs">${l.model}</code></td>
+          <td>${l.window}s</td>
+          <td>${l.limit}</td>
+          <td>${l.used}</td>
+          <td><span class="${l.remaining < l.limit * 0.1 ? 'text-red-400' : 'text-emerald-400'}">${l.remaining}</span></td>
+          <td>${formatTime(l.reset_at)}</td>
+          <td>
+            <button class="btn-secondary text-xs px-2 py-1" onclick="resetRateLimit('${l.id}')">Reset</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function filterRateLimits() { loadRateLimits(); }
+
+    // Webhooks
+    async function loadWebhooks() {
+      const [webhooks, logs] = await Promise.all([
+        fetchAPI('/api/webhooks'),
+        fetchAPI('/api/webhooks/logs?limit=50')
+      ]);
+      renderWebhooks(webhooks);
+      renderWebhookLogs(logs);
+    }
+
+    function renderWebhooks(webhooks) {
+      const tbody = document.getElementById('webhooks-body');
+      tbody.innerHTML = webhooks.map(w => `
+        <tr>
+          <td><code class="text-xs">${w.id}</code></td>
+          <td>${w.url}</td>
+          <td>${w.events.join(', ')}</td>
+          <td><span class="badge ${w.active ? 'badge-success' : 'badge-error'}">${w.active ? 'Active' : 'Inactive'}</span></td>
+          <td>${w.success_rate.toFixed(1)}%</td>
+          <td>${w.last_delivery ? formatTime(w.last_delivery) : 'Never'}</td>
+          <td>
+            <div class="dropdown-wrapper relative">
+              <button class="btn-secondary text-xs px-2 py-1" onclick="toggleDropdown(this)">Actions</button>
+              <div class="dropdown">
+                <a class="dropdown-item" onclick="testWebhook('${w.id}')">Test</a>
+                <a class="dropdown-item" onclick="editWebhook('${w.id}')">Edit</a>
+                <a class="dropdown-item" onclick="viewWebhookLogs('${w.id}')">View Logs</a>
+                <a class="dropdown-item text-red-400" onclick="deleteWebhook('${w.id}')">Delete</a>
+              </div>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function renderWebhookLogs(logs) {
+      const tbody = document.getElementById('webhook-logs-body');
+      tbody.innerHTML = logs.map(l => `
+        <tr>
+          <td>${formatTime(l.timestamp)}</td>
+          <td>${l.webhook_id}</td>
+          <td>${l.event}</td>
+          <td><span class="badge ${l.success ? 'badge-success' : 'badge-error'}">${l.success ? 'Success' : 'Failed'}</span></td>
+          <td>${l.attempts}</td>
+          <td><code class="text-xs">${l.response_code || 'N/A'}</code></td>
+        </tr>
+      `).join('');
+    }
+
+    // Audit
+    async function loadAudit() {
+      const data = await fetchAPI('/api/audit?limit=100');
+      renderAudit(data);
+      // Populate action filter
+      const actions = [...new Set(data.map(a => a.action).filter(Boolean))];
+      const sel = document.getElementById('audit-action-filter');
+      sel.innerHTML = '<option value="">All Actions</option>' + actions.map(a => `<option value="${a}">${a}</option>`).join('');
+    }
+
+    function renderAudit(audit) {
+      const tbody = document.getElementById('audit-body');
+      const tenantFilter = document.getElementById('audit-tenant-filter').value;
+      const actionFilter = document.getElementById('audit-action-filter').value;
+      const dateFilter = document.getElementById('audit-date-filter').value;
+
+      const filtered = audit.filter(a => {
+        if (tenantFilter && a.tenant_id !== tenantFilter) return false;
+        if (actionFilter && a.action !== actionFilter) return false;
+        if (dateFilter && !a.timestamp.startsWith(dateFilter)) return false;
+        return true;
+      });
+
+      tbody.innerHTML = filtered.map(a => `
+        <tr>
+          <td>${formatTime(a.timestamp)}</td>
+          <td>${a.tenant_name || 'System'}</td>
+          <td>${a.user_id || 'N/A'}</td>
+          <td><code class="text-xs">${a.action}</code></td>
+          <td>${a.resource_type}: ${a.resource_id}</td>
+          <td>${a.ip_address || 'N/A'}</td>
+          <td><code class="text-xs">${JSON.stringify(a.details).slice(0, 100)}...</code></td>
+        </tr>
+      `).join('');
+    }
+
+    function filterAudit() { loadAudit(); }
+
+    // Logs
+    async function loadLogs() {
+      const [stats, logs, errors] = await Promise.all([
+        fetchAPI('/api/logs/stats?hours=24'),
+        fetchAPI('/api/logs?limit=100'),
+        fetchAPI('/api/logs/errors?hours=24&limit=20')
+      ]);
+      renderLogStats(stats);
+      renderLogs(logs);
+      renderLogErrors(errors);
+      // Populate component filter
+      const components = [...new Set(logs.map(l => l.component).filter(Boolean))];
+      const sel = document.getElementById('log-component-filter');
+      sel.innerHTML = '<option value="">All Components</option>' + components.map(c => `<option value="${c}">${c}</option>`).join('');
+    }
+
+    function renderLogStats(stats) {
+      const container = document.getElementById('log-stats-cards');
+      const cards = [
+        { label: 'Total Logs', value: stats.total.toLocaleString(), color: 'text-sky-400' },
+        { label: 'Error Rate', value: stats.error_rate + '%', color: stats.error_rate > 5 ? 'text-red-400' : 'text-emerald-400' },
+        { label: 'Components', value: Object.keys(stats.by_component).length, color: 'text-amber-400' },
+        { label: 'Levels', value: Object.keys(stats.by_level).length, color: 'text-violet-400' },
+      ];
+      container.innerHTML = cards.map(c => `
+        <div class="metric-card">
+          <p class="metric-label">${c.label}</p>
+          <p class="metric-value ${c.color}">${c.value}</p>
+        </div>
+      `).join('');
+
+      // Hourly chart
+      if (charts.logHourly) charts.logHourly.destroy();
+      charts.logHourly = new Chart(document.getElementById('log-hourly-chart'), {
+        type: 'bar',
+        data: {
+          labels: Object.keys(stats.hourly).sort(),
+          datasets: [{
+            label: 'Logs per Hour',
+            data: Object.keys(stats.hourly).sort().map(h => stats.hourly[h]),
+            backgroundColor: '#38bdf8'
+          }]
+        },
+        options: { ...getChartOptions('Hourly Log Volume'), indexAxis: 'y' }
+      });
+    }
+
+    function renderLogs(logs) {
+      const tbody = document.getElementById('logs-body');
+      const levelFilter = document.getElementById('log-level-filter').value;
+      const componentFilter = document.getElementById('log-component-filter').value;
+      const search = document.getElementById('log-search').value.toLowerCase();
+
+      const filtered = logs.filter(l => {
+        if (levelFilter && l.level !== levelFilter) return false;
+        if (componentFilter && l.component !== componentFilter) return false;
+        if (search && !l.message.toLowerCase().includes(search)) return false;
+        return true;
+      });
+
+      tbody.innerHTML = filtered.map(l => `
+        <tr>
+          <td>${formatTime(l.timestamp)}</td>
+          <td><span class="badge ${getLevelBadge(l.level)}">${l.level}</span></td>
+          <td>${l.component}</td>
+          <td>${l.message.slice(0, 200)}</td>
+        </tr>
+      `).join('');
+    }
+
+    function getLevelBadge(level) {
+      switch(level) {
+        case 'ERROR': return 'badge-error';
+        case 'WARN': return 'badge-warning';
+        case 'INFO': return 'badge-info';
+        case 'DEBUG': return 'badge-success';
+        default: return 'badge-info';
+      }
+    }
+
+    function renderLogErrors(errors) {
+      const tbody = document.getElementById('log-errors-body');
+      tbody.innerHTML = errors.map(e => `
+        <tr>
+          <td>${e.count}</td>
+          <td>${formatTime(e.first_seen)}</td>
+          <td>${formatTime(e.last_seen)}</td>
+          <td><code class="text-xs">${e.message.slice(0, 150)}</code></td>
+        </tr>
+      `).join('');
+    }
+
+    function filterLogs() { loadLogs(); }
+
+    // Prompts
+    async function loadPrompts() {
+      const [templates, chains, runs] = await Promise.all([
+        fetchAPI('/api/prompts/templates'),
+        fetchAPI('/api/prompts/chains'),
+        fetchAPI('/api/prompts/runs?limit=20')
+      ]);
+      renderTemplates(templates);
+      renderChains(chains);
+      renderPromptRuns(runs);
+    }
+
+    function renderTemplates(templates) {
+      const tbody = document.getElementById('templates-body');
+      tbody.innerHTML = templates.map(t => `
+        <tr>
+          <td>${t.name}</td>
+          <td><span class="badge badge-info">${t.category}</span></td>
+          <td>v${t.version}</td>
+          <td><span class="badge ${t.status === 'active' ? 'badge-success' : t.status === 'deprecated' ? 'badge-warning' : 'badge-error'}">${t.status}</span></td>
+          <td>${t.run_count}</td>
+          <td>${t.avg_score ? t.avg_score.toFixed(1) : 'N/A'}</td>
+          <td>
+            <div class="dropdown-wrapper relative">
+              <button class="btn-secondary text-xs px-2 py-1" onclick="toggleDropdown(this)">Actions</button>
+              <div class="dropdown">
+                <a class="dropdown-item" onclick="viewTemplate('${t.id}')">View</a>
+                <a class="dropdown-item" onclick="editTemplate('${t.id}')">Edit</a>
+                <a class="dropdown-item" onclick="runTemplate('${t.id}')">Run</a>
+                <a class="dropdown-item" onclick="viewTemplateVersions('${t.id}')">Versions</a>
+                <a class="dropdown-item" onclick="abTestTemplate('${t.id}')">A/B Test</a>
+              </div>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function renderChains(chains) {
+      const tbody = document.getElementById('chains-body');
+      tbody.innerHTML = chains.map(c => `
+        <tr>
+          <td>${c.name}</td>
+          <td>${c.steps.length}</td>
+          <td><span class="badge ${c.status === 'active' ? 'badge-success' : c.status === 'draft' ? 'badge-info' : 'badge-error'}">${c.status}</span></td>
+          <td>${c.run_count}</td>
+          <td>${c.success_rate ? c.success_rate.toFixed(1) + '%' : 'N/A'}</td>
+          <td>
+            <div class="dropdown-wrapper relative">
+              <button class="btn-secondary text-xs px-2 py-1" onclick="toggleDropdown(this)">Actions</button>
+              <div class="dropdown">
+                <a class="dropdown-item" onclick="viewChain('${c.id}')">View</a>
+                <a class="dropdown-item" onclick="editChain('${c.id}')">Edit</a>
+                <a class="dropdown-item" onclick="runChain('${c.id}')">Run</a>
+              </div>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function renderPromptRuns(runs) {
+      const tbody = document.getElementById('prompt-runs-body');
+      tbody.innerHTML = runs.map(r => `
+        <tr>
+          <td>${formatTime(r.timestamp)}</td>
+          <td>${r.template_name || r.chain_name}</td>
+          <td><code class="text-xs">${r.model}</code></td>
+          <td>${r.latency_ms}ms</td>
+          <td>${r.tokens.toLocaleString()}</td>
+          <td>$${r.cost.toFixed(6)}</td>
+          <td><span class="badge ${r.status === 'completed' ? 'badge-success' : 'badge-error'}">${r.status}</span></td>
+        </tr>
+      `).join('');
+    }
+
+    // Settings
+    async function loadSettings() {
+      const [config, health, tools] = await Promise.all([
+        fetchAPI('/api/config'),
+        fetchAPI('/health'),
+        fetchAPI('/api/cli-tools')
+      ]);
+      renderGatewayConfig(config);
+      renderSystemHealth(health);
+      renderCliTools(tools);
+    }
+
+    function renderGatewayConfig(config) {
+      const container = document.getElementById('gateway-config');
+      container.innerHTML = Object.entries(config).map(([k, v]) => `
+        <div class="flex justify-between items-center p-3 bg-slate-800 rounded-lg">
+          <span class="text-sm text-muted">${k}</span>
+          <code class="text-sm">${typeof v === 'object' ? JSON.stringify(v) : v}</code>
+        </div>
+      `).join('');
+    }
+
+    function renderSystemHealth(health) {
+      const container = document.getElementById('system-health');
+      const checks = [
+        { name: 'Gateway', status: health.gateway || 'unknown' },
+        { name: 'Database', status: health.database || 'unknown' },
+        { name: 'Redis', status: health.redis || 'unknown' },
+        { name: 'Metrics', status: health.metrics || 'unknown' },
+        { name: 'Docker', status: health.docker || 'unknown' }
+      ];
+      container.innerHTML = checks.map(c => `
+        <div class="flex justify-between items-center p-3 bg-slate-800 rounded-lg">
+          <span>${c.name}</span>
+          <span class="badge ${c.status === 'healthy' ? 'badge-success' : c.status === 'degraded' ? 'badge-warning' : 'badge-error'}">${c.status}</span>
+        </div>
+      `).join('');
+    }
+
+    function renderCliTools(tools) {
+      const tbody = document.getElementById('cli-tools-body');
+      tbody.innerHTML = tools.map(t => `
+        <tr>
+          <td>${t.name}</td>
+          <td>${t.version}</td>
+          <td><span class="badge ${t.status === 'ok' ? 'badge-success' : 'badge-error'}">${t.status}</span></td>
+          <td>${t.last_run ? formatTime(t.last_run) : 'Never'}</td>
+        </tr>
+      `).join('');
+    }
+
+    // Modals
+    function openModal(type) {
+      const overlay = document.getElementById('modal-overlay');
+      const body = document.getElementById('modal-body');
+      const title = document.getElementById('modal-title');
+
+      const modals = {
+        'create-tenant': { title: 'Create Tenant', body: tenantForm() },
+        'create-webhook': { title: 'Create Webhook', body: webhookForm() },
+        'create-template': { title: 'Create Prompt Template', body: templateForm() },
+        'create-chain': { title: 'Create Prompt Chain', body: chainForm() },
+        'deploy': { title: 'Deploy to Production', body: deployForm() }
+      };
+
+      const modal = modals[type];
+      if (!modal) return;
+
+      title.textContent = modal.title;
+      body.innerHTML = modal.body;
+      overlay.classList.remove('hidden');
+    }
+
+    function closeModal(event) {
+      if (event && event.target !== document.getElementById('modal-overlay')) return;
+      document.getElementById('modal-overlay').classList.add('hidden');
+    }
+
+    function tenantForm() {
+      return `
+        <form onsubmit="createTenant(event)" class="space-y-4">
+          <div>
+            <label class="block text-sm text-muted mb-1">Tenant Name</label>
+            <input type="text" name="name" class="input" required placeholder="Acme Corp">
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Plan</label>
+            <select name="plan" class="select">
+              <option value="free">Free</option>
+              <option value="pro">Pro</option>
+              <option value="enterprise">Enterprise</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Monthly Request Quota</label>
+            <input type="number" name="quota" class="input" value="10000" min="1000">
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Monthly Cost Budget ($)</label>
+            <input type="number" name="budget" class="input" value="100" step="0.01" min="0">
+          </div>
+          <div class="flex justify-end gap-3 pt-4">
+            <button type="button" class="btn-secondary" onclick="closeModal()">Cancel</button>
+            <button type="submit" class="btn-primary">Create Tenant</button>
+          </div>
+        </form>
+      `;
+    }
+
+    function webhookForm() {
+      return `
+        <form onsubmit="createWebhook(event)" class="space-y-4">
+          <div>
+            <label class="block text-sm text-muted mb-1">Webhook URL</label>
+            <input type="url" name="url" class="input" required placeholder="https://example.com/webhook">
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Events (comma-separated)</label>
+            <input type="text" name="events" class="input" value="request.completed,request.failed,quota.exceeded,budget.alert" required>
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Secret (for HMAC signing)</label>
+            <input type="text" name="secret" class="input" placeholder="Auto-generated if empty">
+          </div>
+          <div class="flex justify-end gap-3 pt-4">
+            <button type="button" class="btn-secondary" onclick="closeModal()">Cancel</button>
+            <button type="submit" class="btn-primary">Create Webhook</button>
+          </div>
+        </form>
+      `;
+    }
+
+    function templateForm() {
+      return `
+        <form onsubmit="createTemplate(event)" class="space-y-4 max-h-[70vh] overflow-auto">
+          <div>
+            <label class="block text-sm text-muted mb-1">Template ID</label>
+            <input type="text" name="id" class="input" required placeholder="my_custom_template">
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Name</label>
+            <input type="text" name="name" class="input" required placeholder="My Custom Template">
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Category</label>
+            <select name="category" class="select">
+              <option value="coding">Coding</option>
+              <option value="reasoning">Reasoning</option>
+              <option value="creative">Creative</option>
+              <option value="analysis">Analysis</option>
+              <option value="chat">Chat</option>
+              <option value="classification">Classification</option>
+              <option value="extraction">Extraction</option>
+              <option value="summarization">Summarization</option>
+              <option value="translation">Translation</option>
+              <option value="custom">Custom</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Template (Jinja2 syntax with {{variables}})</label>
+            <textarea name="template" class="input h-32 font-mono text-sm" required placeholder="You are a {{role}}. {{task}}"></textarea>
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1>Variables (JSON)</label>
+            <textarea name="variables" class="input h-24 font-mono text-sm" placeholder='{"role": {"type": "string", "default": "assistant"}, "task": {"type": "string", "required": true}}'></textarea>
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">System Prompt</label>
+            <textarea name="system_prompt" class="input h-16" placeholder="You are a helpful assistant."></textarea>
+          </div>
+          <div class="flex justify-end gap-3 pt-4">
+            <button type="button" class="btn-secondary" onclick="closeModal()">Cancel</button>
+            <button type="submit" class="btn-primary">Create Template</button>
+          </div>
+        </form>
+      `;
+    }
+
+    function chainForm() {
+      return `
+        <form onsubmit="createChain(event)" class="space-y-4 max-h-[70vh] overflow-auto">
+          <div>
+            <label class="block text-sm text-muted mb-1">Chain ID</label>
+            <input type="text" name="id" class="input" required placeholder="my_chain">
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Name</label>
+            <input type="text" name="name" class="input" required placeholder="My Chain">
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Steps (JSON array)</label>
+            <textarea name="steps" class="input h-32 font-mono text-sm" required placeholder='[{"template_id": "code_generation", "input_mapping": {"task": "{{user_task}}"}, "output_variable": "code"}]'></textarea>
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Chain Variables (JSON)</label>
+            <textarea name="variables" class="input h-16 font-mono text-sm" placeholder='{"user_task": {"type": "string", "required": true}}'></textarea>
+          </div>
+          <div class="flex justify-end gap-3 pt-4">
+            <button type="button" class="btn-secondary" onclick="closeModal()">Cancel</button>
+            <button type="submit" class="btn-primary">Create Chain</button>
+          </div>
+        </form>
+      `;
+    }
+
+    function deployForm() {
+      return `
+        <div class="space-y-4">
+          <div class="p-4 bg-amber-500/10 border border-amber-500/30 rounded-lg">
+            <h4 class="font-semibold text-amber-400 mb-2">Production Deployment</h4>
+            <p class="text-sm text-muted">This will build and deploy the gateway with current configuration. Ensure all tests pass first.</p>
+          </div>
+          <div>
+            <label class="block text-sm text-muted mb-1">Environment</label>
+            <select id="deploy-env" class="select">
+              <option value="staging">Staging</option>
+              <option value="production">Production</option>
+            </select>
+          </div>
+          <div>
+            <label class="flex items-center gap-2">
+              <input type="checkbox" id="deploy-skip-tests" class="rounded">
+              <span class="text-sm">Skip test suite (not recommended)</span>
+            </label>
+          </div>
+          <div>
+            <label class="flex items-center gap-2">
+              <input type="checkbox" id="deploy-canary" class="rounded" checked>
+              <span class="text-sm">Use canary deployment (10% → 50% → 100%)</span>
+            </label>
+          </div>
+          <div class="flex justify-end gap-3 pt-4">
+            <button type="button" class="btn-secondary" onclick="closeModal()">Cancel</button>
+            <button type="button" class="btn-primary" onclick="runDeploy()">Deploy</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // Actions
+    async function createTenant(e) {
+      e.preventDefault();
+      const form = e.target;
+      const data = Object.fromEntries(new FormData(form).entries());
+      data.quota = parseInt(data.quota);
+      data.budget = parseFloat(data.budget);
+      await apiPost('/api/tenants', data);
+      closeModal();
+      showToast('Tenant created', 'success');
+      loadTenants();
+    }
+
+    async function createWebhook(e) {
+      e.preventDefault();
+      const form = e.target;
+      const data = Object.fromEntries(new FormData(form).entries());
+      data.events = data.events.split(',').map(e => e.trim());
+      await apiPost('/api/webhooks', data);
+      closeModal();
+      showToast('Webhook created', 'success');
+      loadWebhooks();
+    }
+
+    async function createTemplate(e) {
+      e.preventDefault();
+      const form = e.target;
+      const data = Object.fromEntries(new FormData(form).entries());
+      try {
+        data.variables = JSON.parse(data.variables || '{}');
+      } catch { data.variables = {}; }
+      await apiPost('/api/prompts/templates', data);
+      closeModal();
+      showToast('Template created', 'success');
+      loadPrompts();
+    }
+
+    async function createChain(e) {
+      e.preventDefault();
+      const form = e.target;
+      const data = Object.fromEntries(new FormData(form).entries());
+      try {
+        data.steps = JSON.parse(data.steps);
+        data.variables = JSON.parse(data.variables || '{}');
+      } catch { showToast('Invalid JSON', 'error'); return; }
+      await apiPost('/api/prompts/chains', data);
+      closeModal();
+      showToast('Chain created', 'success');
+      loadPrompts();
+    }
+
+    async function runDeploy() {
+      const env = document.getElementById('deploy-env').value;
+      const skipTests = document.getElementById('deploy-skip-tests').checked;
+      const canary = document.getElementById('deploy-canary').checked;
+      closeModal();
+      showToast(`Starting ${canary ? 'canary ' : ''}deployment to ${env}...`, 'info');
+      try {
+        await apiPost('/api/deploy', { environment: env, skip_tests: skipTests, canary });
+        showToast('Deployment completed', 'success');
+      } catch (e) {
+        showToast('Deployment failed: ' + e.message, 'error');
+      }
+    }
+
+    // Utility functions
+    async function apiPost(path, data) {
+      const res = await fetch(`http://localhost:9090${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      const toast = document.createElement('div');
+      toast.className = `toast toast-${type}`;
+      toast.innerHTML = `
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="${type === 'success' ? 'M5 13l4 4L19 7' : type === 'error' ? 'M6 18L18 6M6 6l12 12' : 'M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z'}" />
+        </svg>
+        <span>${message}</span>
+      `;
+      container.appendChild(toast);
+      requestAnimationFrame(() => toast.classList.add('show'));
+      setTimeout(() => {
+        toast.classList.remove('show');
+        setTimeout(() => toast.remove(), 300);
+      }, 5000);
+    }
+
+    function toggleSidebar() {
+      document.getElementById('sidebar').classList.toggle('sidebar-collapsed');
+      document.getElementById('main-content').classList.toggle('main-content-expanded');
+    }
+
+    function toggleDropdown(btn) {
+      const dropdown = btn.nextElementSibling;
+      document.querySelectorAll('.dropdown').forEach(d => { if (d !== dropdown) d.classList.remove('show'); });
+      dropdown.classList.toggle('show');
+    }
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.dropdown-wrapper')) {
+        document.querySelectorAll('.dropdown').forEach(d => d.classList.remove('show'));
+      }
+    });
+
+    function formatTime(iso) {
+      if (!iso) return 'N/A';
+      const d = new Date(iso);
+      return d.toLocaleString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', month: 'short', day: 'numeric' });
+    }
+
+    function updateGatewayStatus(healthy) {
+      const dot = document.getElementById('gateway-status');
+      dot.className = 'status-dot ' + (healthy ? 'status-running' : 'status-error');
+      document.getElementById('last-update').textContent = `Updated: ${new Date().toLocaleTimeString()}`;
+    }
+
+    async function checkGatewayStatus() {
+      try {
+        const res = await fetch('http://localhost:3001/health');
+        updateGatewayStatus(res.ok);
+      } catch {
+        updateGatewayStatus(false);
+      }
+    }
+
+    function startAutoRefresh() {
+      refreshInterval = setInterval(() => {
+        loadTab(currentTab);
+        checkGatewayStatus();
+      }, 30000);
+    }
+
+    function refreshAll() {
+      loadTab(currentTab);
+      checkGatewayStatus();
+      showToast('Refreshed', 'info');
+    }
+
+    function connectSSE() {
+      if (typeof EventSource === 'undefined') return;
+      sseConnection = new EventSource('http://localhost:9091/events');
+      sseConnection.onmessage = (e) => {
+        const data = JSON.parse(e.data);
+        if (data.type === 'metrics_update' && currentTab === 'overview') {
+          renderMetricCards(data.metrics);
+          renderCharts(data.metrics);
+        }
+        if (data.type === 'activity') {
+          prependActivity(data.activity);
+        }
+      };
+      sseConnection.onerror = () => {
+        console.log('SSE disconnected, retrying...');
+        setTimeout(connectSSE, 5000);
+      };
+    }
+
+    function prependActivity(activity) {
+      const tbody = document.getElementById('recent-activity-body');
+      const row = document.createElement('tr');
+      row.innerHTML = `
+        <td>${formatTime(activity.timestamp)}</td>
+        <td><code class="text-xs">${activity.model}</code></td>
+        <td>${activity.provider}</td>
+        <td>${activity.latency_ms}ms</td>
+        <td>${activity.tokens.toLocaleString()}</td>
+        <td>$${activity.cost.toFixed(6)}</td>
+        <td><span class="badge ${activity.status === 'success' ? 'badge-success' : 'badge-error'}">${activity.status}</span></td>
+      `;
+      tbody.insertBefore(row, tbody.firstChild);
+      if (tbody.children.length > 20) tbody.lastChild.remove();
+    }
+
+    function showLoading(tab) {
+      const container = document.getElementById(`tab-${tab}`);
+      container.querySelectorAll('tbody, .chart-container').forEach(el => {
+        if (el.tagName === 'TBODY') {
+          el.innerHTML = '<tr><td colspan="8" class="text-center py-8"><div class="skeleton h-4 w-1/4 mx-auto"></div></td></tr>';
+        } else {
+          el.innerHTML = '<div class="skeleton h-full w-full"></div>';
+        }
+      });
+    }
+
+    function hideLoading(tab) {
+      // Content replaced by render functions
+    }
+
+    // Placeholder action functions
+    function testModel(id) { showToast(`Testing ${id}...`, 'info'); }
+    function resetCircuitBreaker(name) { showToast(`Resetting circuit breaker for ${name}`, 'info'); }
+    function checkKey(provider) { showToast(`Checking key for ${provider}`, 'info'); }
+    function rotateKey(provider) { showToast(`Rotating key for ${provider}`, 'info'); }
+    function viewTenant(id) { showToast(`Viewing tenant ${id}`, 'info'); }
+    function editTenant(id) { showToast(`Editing tenant ${id}`, 'info'); }
+    function manageMembers(id) { showToast(`Managing members for ${id}`, 'info'); }
+    function manageApiKeys(id) { showToast(`Managing API keys for ${id}`, 'info'); }
+    function suspendTenant(id) { showToast(`Toggling tenant ${id}`, 'info'); }
+    function resetRateLimit(id) { showToast(`Resetting rate limit ${id}`, 'info'); }
+    function testWebhook(id) { showToast(`Testing webhook ${id}`, 'info'); }
+    function editWebhook(id) { showToast(`Editing webhook ${id}`, 'info'); }
+    function viewWebhookLogs(id) { showToast(`Viewing logs for ${id}`, 'info'); }
+    function deleteWebhook(id) { showToast(`Deleting webhook ${id}`, 'info'); }
+    function viewTemplate(id) { showToast(`Viewing template ${id}`, 'info'); }
+    function editTemplate(id) { showToast(`Editing template ${id}`, 'info'); }
+    function runTemplate(id) { showToast(`Running template ${id}`, 'info'); }
+    function viewTemplateVersions(id) { showToast(`Viewing versions for ${id}`, 'info'); }
+    function abTestTemplate(id) { showToast(`Starting A/B test for ${id}`, 'info'); }
+    function viewChain(id) { showToast(`Viewing chain ${id}`, 'info'); }
+    function editChain(id) { showToast(`Editing chain ${id}`, 'info'); }
+    function runChain(id) { showToast(`Running chain ${id}`, 'info'); }
+    function runDoctor() { showToast('Running doctor...', 'info'); }
+    function runBackup() { showToast('Creating backup...', 'info'); }
+    function runWarmup() { showToast('Warming models...', 'info'); }
+    function runVerify() { showToast('Verifying system...', 'info'); }
+    function rotateLogs() { showToast('Rotating logs...', 'info'); }
+    function testAllModels() { showToast('Testing all models...', 'info'); }
+    function restartGateway() { showToast('Restarting gateway...', 'info'); }
+    function globalSearch(q) { if (q.length > 2) showToast(`Searching for "${q}"`, 'info'); }
+  </script>
+</body>
+</html>

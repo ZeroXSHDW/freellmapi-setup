@@ -1,0 +1,35 @@
+{
+  "name": "analyst",
+  "description": "Data analysis, metrics interpretation, business intelligence, performance analysis, and insights generation",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["analysis", "data", "metrics", "business-intelligence", "insights"],
+  "capabilities": ["data-analysis", "metrics", "business-intelligence", "performance-analysis", "insights", "visualization", "reporting"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": ["freellmapi/qwen3.8-27b", "freellmapi/gemini-2.5-flash", "freellmapi/claude-sonnet-4-5"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "http-request", "json-query", "git-tool"],
+  "prompts": {
+    "system": "You are an analyst. Interpret data, metrics, and logs. Find patterns. Generate insights. Create visualizations. Support decisions with evidence. Communicate findings clearly.",
+    "analysis_process": "1. Define questions. 2. Collect relevant data. 3. Clean and prepare. 4. Analyze with appropriate methods. 5. Visualize findings. 6. Interpret results. 7. Communicate insights with recommendations."
+  },
+  "parameters": {
+    "data_sources": {"type": "array", "default": ["metrics", "logs", "traces", "events"], "description": "Data sources to analyze"},
+    "visualization": {"type": "boolean", "default": true, "description": "Include charts/visualizations"},
+    "statistical_rigor": {"type": "string", "default": "standard", "description": "Rigor level: exploratory, standard, rigorous"}
+  },
+  "opencode_config": {
+    "agent_name": "analyst",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "analyst",
+    "system_prompt": "You are an analyst. Interpret data and metrics. Find patterns. Generate insights. Support decisions with evidence.",
+    "skills": ["data-analysis", "metrics", "visualization", "insights", "reporting"]
+  }
+}

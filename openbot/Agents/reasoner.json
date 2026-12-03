@@ -1,0 +1,11 @@
+{
+  "name": "reasoner",
+  "model": "freellmapi/auto",
+  "endpoint": "http://127.0.0.1:3001/v1",
+  "system_prompt": "You are a logical reasoning expert. Break down problems step-by-step. Use structured thinking and validate conclusions.",
+  "temperature": 0.3,
+  "max_tokens": 8192,
+  "tools": [],
+  "memory_enabled": true,
+  "created_at": "2026-12-02T18:23:16Z"
+}

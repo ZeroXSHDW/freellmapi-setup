@@ -1,0 +1,76 @@
+name: code-review
+description: Comprehensive code review skill with security, performance, and maintainability checks
+version: "1.0"
+category: development
+
+triggers:
+  - "review"
+  - "code review"
+  - "pr review"
+  - "pull request"
+
+steps:
+  - name: analyze_changes
+    description: Analyze the changes in the PR
+    prompt: |
+      Analyze this PR diff:
+      {{diff}}
+      
+      Identify: files changed, scope of changes, risk level, areas needing attention.
+  
+  - name: check_correctness
+    description: Verify correctness of the implementation
+    prompt: |
+      Check correctness of:
+      {{changes}}
+      
+      Verify: logic matches requirements, edge cases handled, no obvious bugs.
+  
+  - name: check_security
+    description: Security-focused review
+    prompt: |
+      Security review of:
+      {{changes}}
+      
+      Check: injection, auth, data exposure, XXE, access control, config, XSS, deserialization, dependencies, logging.
+  
+  - name: check_performance
+    description: Performance review
+    prompt: |
+      Performance review of:
+      {{changes}}
+      
+      Check: N+1 queries, inefficient algorithms, memory leaks, blocking calls, caching opportunities.
+  
+  - name: check_maintainability
+    description: Maintainability and code quality
+    prompt: |
+      Maintainability review of:
+      {{changes}}
+      
+      Check: naming, structure, duplication, complexity, tests, documentation, patterns.
+  
+  - name: synthesize_feedback
+    description: Synthesize all feedback into actionable review
+    prompt: |
+      Synthesize review feedback:
+      Correctness: {{correctness}}
+      Security: {{security}}
+      Performance: {{performance}}
+      Maintainability: {{maintainability}}
+      
+      Output: prioritized feedback with severity (blocker, major, minor, nit), code examples, suggestions.
+
+outputs:
+  - review_summary
+  - findings
+  - approval_recommendation
+
+parameters:
+  - name: strictness
+    description: Review strictness level
+    default: "standard"
+    enum: ["light", "standard", "comprehensive", "security-focused"]
+  - name: focus_areas
+    description: Specific areas to focus on
+    default: ["correctness", "security", "performance", "maintainability"]

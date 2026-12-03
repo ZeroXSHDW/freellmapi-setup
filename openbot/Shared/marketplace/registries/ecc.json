@@ -1,0 +1,17 @@
+{
+  "registry": "ecc",
+  "source": "https://github.com/affaan-m/ECC",
+  "version": "2.2.3",
+  "license": "MIT",
+  "installs": {
+    "opencode": "~/.config/opencode",
+    "openbot": "~/freellmapi-system/openbot"
+  },
+  "counts": {
+    "skills": 341,
+    "agents": 27,
+    "commands": 26
+  },
+  "provider": "freellmapi",
+  "entry": "registry/agents/ecc.json"
+}

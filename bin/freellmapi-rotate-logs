@@ -1,0 +1,24 @@
+#!/bin/bash
+# freellmapi-rotate-logs - Rotate freellmapi logs (run via cron weekly)
+
+LOG_DIR="$HOME/freellmapi"
+DATE=$(date +%Y%m%d)
+
+# Rotate main log
+if [ -f "$LOG_DIR/freellmapi.log" ]; then
+    mv "$LOG_DIR/freellmapi.log" "$LOG_DIR/freellmapi.log.$DATE"
+    touch "$LOG_DIR/freellmapi.log"
+    gzip "$LOG_DIR/freellmapi.log.$DATE"
+fi
+
+# Rotate error log
+if [ -f "$LOG_DIR/freellmapi-error.log" ]; then
+    mv "$LOG_DIR/freellmapi-error.log" "$LOG_DIR/freellmapi-error.log.$DATE"
+    touch "$LOG_DIR/freellmapi-error.log"
+    gzip "$LOG_DIR/freellmapi-error.log.$DATE"
+fi
+
+# Keep only last 8 weeks
+find "$LOG_DIR" -name "freellmapi*.log.*.gz" -mtime +56 -delete
+
+echo "Logs rotated: $(date)"

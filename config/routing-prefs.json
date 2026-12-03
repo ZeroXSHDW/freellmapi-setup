@@ -1,0 +1,115 @@
+{
+  "routing_preferences": {
+    "by_task": {
+      "coding": {
+        "preferred_models": [
+          "qwen3.8-27b",
+          "deepseek-v4-pro",
+          "qwen3-coder-30-a3b-instruct",
+          "qwen2.5-coder-32b-instruct",
+          "glm-4.7-flash",
+          "gpt-oss-20b"
+        ],
+        "require_tools": true,
+        "min_context": 32000
+      },
+      "reasoning": {
+        "preferred_models": [
+          "nemotron-3.5-lightning",
+          "nemotron-3-ultra-550b",
+          "glm-5.3",
+          "glm-4.7-flash",
+          "qwen3.8-27b",
+          "gemini-2.5-flash"
+        ],
+        "require_tools": false,
+        "min_context": 64000
+      },
+      "vision": {
+        "preferred_models": [
+          "gemini-2.5-flash",
+          "gemini-3.5-flash",
+          "qwen3.8-omni-flash",
+          "qwen3-omni-flash",
+          "qwen3-vl-plus",
+          "llama-4-scout-17b-16e-instruct"
+        ],
+        "require_vision": true,
+        "min_context": 32000
+      },
+      "fast": {
+        "preferred_models": [
+          "gpt-oss-20b",
+          "qwen3.8-flash",
+          "gemini-2.5-flash-lite",
+          "deepseek-v4-flash",
+          "glm-5.3-flash",
+          "qwen3.7-flash"
+        ],
+        "require_tools": false,
+        "max_latency_ms": 5000
+      },
+      "long_context": {
+        "preferred_models": [
+          "glm-5.3",
+          "glm-5.3-flash",
+          "gemini-2.5-flash",
+          "qwen3.8-27b",
+          "nemotron-3-ultra-550b",
+          "llama-3.3-70b"
+        ],
+        "min_context": 200000
+      },
+      "creative": {
+        "preferred_models": [
+          "gemini-2.5-flash",
+          "gemini-3.5-flash",
+          "glm-5.3",
+          "gpt-oss-20b",
+          "nemotron-3.5-lightning",
+          "qwen3.8-27b"
+        ],
+        "require_tools": false,
+        "min_context": 32000
+      },
+      "analysis": {
+        "preferred_models": [
+          "gemini-2.5-flash",
+          "gemini-3.5-flash",
+          "glm-5.3",
+          "qwen3.8-27b",
+          "nemotron-3.5-lightning",
+          "gpt-oss-120b"
+        ],
+        "require_tools": false,
+        "min_context": 64000
+      }
+    },
+    "provider_priority": [
+      "groq",
+      "openrouter",
+      "nvidia",
+      "google",
+      "electronhub",
+      "aclide",
+      "bazaarlink",
+      "inferbase",
+      "unorouter",
+      "kilo",
+      "ovh",
+      "requesty",
+      "xkiro",
+      "tokenreply",
+      "cerebras",
+      "fireworks",
+      "together",
+      "deepinfra"
+    ],
+    "fallback_behavior": {
+      "skip_invalid_keys": true,
+      "retry_on_rate_limit": true,
+      "max_retries": 3,
+      "retry_delay_ms": 1000
+    }
+  }
+}

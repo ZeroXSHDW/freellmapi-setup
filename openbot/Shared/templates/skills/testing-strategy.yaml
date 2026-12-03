@@ -1,0 +1,65 @@
+name: testing-strategy
+description: Test strategy and test plan creation skill
+version: "1.0"
+category: quality
+
+triggers:
+  - "test strategy"
+  - "test plan"
+  - "testing approach"
+  - "qa strategy"
+
+steps:
+  - name: analyze_requirements
+    description: Analyze requirements for testability
+    prompt: |
+      Analyze testability of requirements:
+      Requirements: {{requirements}}
+      Architecture: {{architecture}}
+      
+      Identify: testable requirements, risk areas, critical paths, integration points, non-functional requirements.
+  
+  - name: define_strategy
+    description: Define testing strategy
+    prompt: |
+      Define testing strategy for:
+      Requirements analysis: {{analysis}}
+      Context: {{context}}
+      
+      Define: test levels (unit, integration, contract, e2e, performance, security), test types, tools, environments, data strategy, automation strategy.
+      Apply: testing pyramid, risk-based testing, shift-left.
+  
+  - name: create_test_plan
+    description: Create detailed test plan
+    prompt: |
+      Create test plan:
+      Strategy: {{strategy}}
+      Release: {{release_info}}
+      
+      Include: scope, objectives, test items, features to test/not test, approach, pass/fail criteria, suspension/resumption criteria, deliverables, tasks, schedule, resources, risks, approvals.
+  
+  - name: design_test_cases
+    description: Design test cases for critical paths
+    prompt: |
+      Design test cases for:
+      Critical paths: {{critical_paths}}
+      Requirements: {{requirements}}
+      
+      Apply: equivalence partitioning, boundary value analysis, decision tables, state transition, use case based.
+      Include: positive, negative, edge cases, security, performance.
+
+outputs:
+  - test_strategy
+  - test_plan
+  - test_cases
+
+parameters:
+  - name: test_levels
+    description: Test levels to include
+    default: ["unit", "integration", "contract", "e2e", "performance", "security"]
+  - name: automation_target
+    description: Automation coverage target
+    default: "80%"
+  - name: risk_based
+    description: Use risk-based prioritization
+    default: "true"

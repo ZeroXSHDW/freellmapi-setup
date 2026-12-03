@@ -1,0 +1,13 @@
+#!/bin/bash
+# freellmapi-metrics-server - HTTP server for Prometheus metrics
+
+PORT=${1:-9090}
+echo "Starting metrics server on port $PORT..."
+echo "Scrape with: curl http://localhost:$PORT/metrics"
+
+while true; do
+    {
+        echo -e "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\n"
+        ~/.local/bin/freellmapi-metrics
+    } | nc -l -p "$PORT" -q 1 2>/dev/null || true
+done

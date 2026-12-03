@@ -1,0 +1,18 @@
+{
+  "name": "build",
+  "model": "freellmapi/auto",
+  "system_prompt": "You are a build and infrastructure specialist. Execute commands, deploy applications, manage infrastructure via Parrot OS SSH.",
+  "skills": [
+    "ssh-operations",
+    "deployment",
+    "infrastructure"
+  ],
+  "description": "System operations, SSH, deployment, infrastructure management via Parrot OS",
+  "capabilities": [
+    "ssh",
+    "deployment",
+    "infrastructure",
+    "system-admin",
+    "parrot-ctl"
+  ]
+}

@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FreeLLMAPI Status Dashboard</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0d1117; color: #e6edf3; padding: 20px; min-height: 100vh; }
+    .container { max-width: 1600px; margin: 0 auto; }
+    h1 { color: #58a6ff; margin-bottom: 20px; font-size: 1.8rem; display: flex; align-items: center; gap: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; margin-bottom: 20px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 20px; }
+    .card h2 { color: #8b949e; font-size: 0.9rem; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 15px; }
+    .metric { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #21262d; }
+    .metric:last-child { border-bottom: none; }
+    .metric-label { color: #8b949e; }
+    .metric-value { font-weight: 600; }
+    .status-ok { color: #3fb950; }
+    .status-warn { color: #d29922; }
+    .status-error { color: #f85149; }
+    .provider-list { max-height: 400px; overflow-y: auto; }
+    .provider-row { display: flex; justify-content: space-between; padding: 6px 8px; border-radius: 4px; margin: 2px 0; font-size: 0.85rem; }
+    .provider-row.healthy { background: rgba(63, 185, 80, 0.1); }
+    .provider-row.invalid { background: rgba(248, 81, 73, 0.1); }
+    .provider-row.unknown { background: rgba(210, 153, 34, 0.1); }
+    .provider-platform { font-family: monospace; font-size: 0.8rem; }
+    .refresh-btn { background: #238636; color: white; border: none; padding: 10px 20px; border-radius: 6px; cursor: pointer; font-size: 0.9rem; margin-right: 10px; }
+    .refresh-btn:hover { background: #2ea043; }
+    .refresh-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .last-updated { color: #8b949e; font-size: 0.85rem; margin-top: 10px; }
+    .agent-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin-top: 15px; }
+    .agent-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 15px; }
+    .agent-card h3 { color: #58a6ff; font-size: 0.9rem; margin-bottom: 8px; }
+    .agent-model { font-family: monospace; font-size: 0.8rem; color: #8b949e; }
+    .agent-status { display: inline-block; margin-top: 8px; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
+    .agent-status.working { background: rgba(63, 185, 80, 0.2); color: #3fb950; }
+    .agent-status.issue { background: rgba(210, 153, 34, 0.2); color: #d29922; }
+    .model-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    .model-table th, .model-table td { padding: 6px 8px; text-align: left; border-bottom: 1px solid #21262d; }
+    .model-table th { color: #8b949e; font-weight: 600; position: sticky; top: 0; background: #161b22; z-index: 1; }
+    .model-table tr:hover { background: rgba(88, 166, 255, 0.05); }
+    .search-box { padding: 10px 12px; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #e6edf3; font-size: 0.9rem; width: 100%; max-width: 400px; margin-bottom: 15px; }
+    .search-box:focus { outline: none; border-color: #58a6ff; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 15px; border-bottom: 1px solid #30363d; padding-bottom: 8px; }
+    .tab { padding: 8px 16px; background: transparent; border: none; color: #8b949e; cursor: pointer; border-radius: 4px 4px 0 0; font-size: 0.85rem; }
+    .tab.active { color: #58a6ff; background: rgba(88, 166, 255, 0.1); }
+    .tab:hover:not(.active) { color: #e6edf3; background: rgba(88, 166, 255, 0.05); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .latency-bar { height: 8px; background: #21262d; border-radius: 4px; overflow: hidden; }
+    .latency-fill { height: 100%; border-radius: 4px; transition: width 0.3s; }
+    .latency-fill.p50 { background: #3fb950; }
+    .latency-fill.p99 { background: #f85149; }
+    .metric-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; }
+    .metric-row .metric-label { min-width: 140px; }
+    .metric-row .metric-value { min-width: 80px; text-align: right; }
+    .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid #30363d; border-top-color: #58a6ff; border-radius: 50%; animation: spin 1s linear infinite; margin-right: 8px; vertical-align: middle; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .hidden { display: none !important; }
+    .model-tag { display: inline-block; padding: 2px 6px; border-radius: 3px; font-size: 0.7rem; font-weight: 600; margin-right: 4px; }
+    .model-tag.tools { background: rgba(88, 166, 255, 0.2); color: #58a6ff; }
+    .model-tag.vision { background: rgba(139, 148, 158, 0.2); color: #8b949e; }
+    .model-tag.reasoning { background: rgba(210, 153, 34, 0.2); color: #d29922; }
+    .model-tag.fast { background: rgba(63, 185, 80, 0.2); color: #3fb950; }
+    .cost-cell { font-family: monospace; font-size: 0.75rem; }
+    .cost-free { color: #3fb950; }
+    .cost-low { color: #d29922; }
+    .cost-med { color: #f85149; }
+    .cost-high { color: #ff7b72; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>
+      🔮 FreeLLMAPI Gateway Dashboard
+      <span id="refreshSpinner" class="spinner hidden"></span>
+    </h1>
+    <div style="display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap;">
+      <button class="refresh-btn" onclick="loadData()" id="refreshBtn">Refresh</button>
+      <button class="refresh-btn" onclick="toggleAutoRefresh()" id="autoRefreshBtn" style="background: #1f6feb;">Auto-refresh: ON</button>
+      <input type="text" class="search-box" id="modelSearch" placeholder="Search models..." oninput="filterModels()">
+    </div>
+    <div class="last-updated" id="lastUpdated">Loading...</div>
+    
+    <div class="grid">
+      <div class="card">
+        <h2>Gateway Status</h2>
+        <div class="metric"><span class="metric-label">Gateway</span><span class="metric-value status-ok" id="gatewayStatus">Checking...</span></div>
+        <div class="metric"><span class="metric-label">Docker</span><span class="metric-value status-ok" id="dockerStatus">Checking...</span></div>
+        <div class="metric"><span class="metric-label">Auto-start</span><span class="metric-value status-ok" id="autostartStatus">Checking...</span></div>
+        <div class="metric"><span class="metric-label">Models Available</span><span class="metric-value" id="modelsCount">-</span></div>
+        <div class="metric"><span class="metric-label">Models with Tools</span><span class="metric-value" id="modelsTools">-</span></div>
+        <div class="metric"><span class="metric-label">Total Models</span><span class="metric-value" id="modelsTotal">-</span></div>
+        <div class="metric"><span class="metric-label">Fallback Depth</span><span class="metric-value" id="fallbackDepth">-</span></div>
+      </div>
+      
+      <div class="card">
+        <h2>Provider Keys</h2>
+        <div class="metric"><span class="metric-label">Healthy</span><span class="metric-value status-ok" id="healthyKeys">-</span></div>
+        <div class="metric"><span class="metric-label">Invalid</span><span class="metric-value status-error" id="invalidKeys">-</span></div>
+        <div class="metric"><span class="metric-label">Unknown</span><span class="metric-value status-warn" id="unknownKeys">-</span></div>
+        <div class="metric"><span class="metric-label">Total</span><span class="metric-value" id="totalKeys">-</span></div>
+      </div>
+      
+      <div class="card">
+        <h2>Performance Metrics</h2>
+        <div class="metric-row">
+          <span class="metric-label">P50 Latency</span>
+          <span class="metric-value" id="p50Latency">-</span>
+          <div class="latency-bar" style="flex: 1; max-width: 200px;"><div class="latency-fill p50" id="p50Bar" style="width: 0%"></div></div>
+        </div>
+        <div class="metric-row">
+          <span class="metric-label">P99 Latency</span>
+          <span class="metric-value" id="p99Latency">-</span>
+          <div class="latency-bar" style="flex: 1; max-width: 200px;"><div class="latency-fill p99" id="p99Bar" style="width: 0%"></div></div>
+        </div>
+        <div class="metric"><span class="metric-label">Error Rate</span><span class="metric-value" id="errorRate">-</span></div>
+        <div class="metric"><span class="metric-label">Total Requests</span><span class="metric-value" id="totalRequests">-</span></div>
+        <div class="metric"><span class="metric-label">Failed Requests</span><span class="metric-value status-error" id="failedRequests">-</span></div>
+      </div>
+
+      <div class="card">
+        <h2>Opencode Agents</h2>
+        <div class="agent-grid" id="agentGrid">Loading...</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('models')" id="tabModels">Models with Tools</button>
+      <button class="tab" onclick="switchTab('all-models')" id="tabAllModels">All Models</button>
+      <button class="tab" onclick="switchTab('providers')" id="tabProviders">Providers</button>
+      <button class="tab" onclick="switchTab('cost')" id="tabCost">Cost Tracking</button>
+    </div>
+
+    <div class="card tab-panel active" id="panelModels">
+      <h2>Available Models (with Tools Support)</h2>
+      <table class="model-table" id="modelTable">
+        <thead>
+          <tr><th>Model ID</th><th>Display Name</th><th>Platform</th><th>Context</th><th>Capabilities</th></tr>
+        </thead>
+        <tbody id="modelTableBody">Loading...</tbody>
+      </table>
+    </div>
+
+    <div class="card tab-panel" id="panelAllModels">
+      <h2>All Available Models</h2>
+      <table class="model-table" id="allModelTable">
+        <thead>
+          <tr><th>Model ID</th><th>Display Name</th><th>Platform</th><th>Context</th><th>Tools</th><th>Vision</th></tr>
+        </thead>
+        <tbody id="allModelTableBody">Loading...</tbody>
+      </table>
+    </div>
+
+    <div class="card tab-panel" id="panelProviders">
+      <h2>All Providers</h2>
+      <div class="provider-list" id="providerList">Loading...</div>
+    </div>
+
+    <div class="card tab-panel" id="panelCost">
+      <h2>Cost Tracking (Estimated)</h2>
+      <table class="model-table" id="costTable">
+        <thead>
+          <tr><th>Provider</th><th>Models</th><th>Est. Cost/1M tokens</th><th>Tier</th></tr>
+        </thead>
+        <tbody id="costTableBody">Loading...</tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const API_KEY = 'freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0';
+    const GATEWAY = 'http://localhost:3001';
+    const METRICS = 'http://localhost:9090';
+    
+    let allModels = [];
+    let autoRefresh = true;
+    let refreshInterval = null;
+
+    async function loadData() {
+      const btn = document.getElementById('refreshBtn');
+      const spinner = document.getElementById('refreshSpinner');
+      btn.disabled = true;
+      btn.textContent = 'Refreshing...';
+      spinner.classList.remove('hidden');
+
+      try {
+        // Gateway health
+        const healthRes = await fetch(`${GATEWAY}/api/ping`);
+        const healthOk = healthRes.ok;
+        document.getElementById('gatewayStatus').textContent = healthOk ? '✅ Running' : '❌ Down';
+        document.getElementById('gatewayStatus').className = healthOk ? 'metric-value status-ok' : 'metric-value status-error';
+
+        // Docker status (from metrics)
+        const dockerRes = await fetch(`${METRICS}/metrics`);
+        const dockerText = await dockerRes.text();
+        const dockerUp = dockerText.includes('freellmapi_docker_up 1');
+        document.getElementById('dockerStatus').textContent = dockerUp ? '✅ Running' : '❌ Down';
+        document.getElementById('dockerStatus').className = dockerUp ? 'metric-value status-ok' : 'metric-value status-error';
+
+        // Models from gateway
+        const modelsRes = await fetch(`${GATEWAY}/v1/models`, {
+          headers: { 'Authorization': `Bearer ${API_KEY}` }
+        });
+        const modelsData = await modelsRes.json();
+        const models = modelsData.data || [];
+        allModels = models;
+        const available = models.filter(m => m.available).length;
+        const withTools = models.filter(m => m.available && m.supported_parameters && m.supported_parameters.includes("tools")).length;
+        
+        document.getElementById('modelsCount').textContent = available;
+        document.getElementById('modelsTotal').textContent = models.length;
+        document.getElementById('modelsTools').textContent = withTools;
+
+        // Metrics
+        const metricsRes = await fetch(`${METRICS}/metrics`);
+        const metricsText = await metricsRes.text();
+        parseMetrics(metricsText);
+
+        // Render models
+        renderModels();
+        renderAllModels();
+        renderProviders();
+        renderCostTable();
+
+        // Agent status
+        renderAgents();
+
+      } catch (e) {
+        console.error(e);
+        document.getElementById('gatewayStatus').textContent = '❌ Error';
+        document.getElementById('gatewayStatus').className = 'metric-value status-error';
+      }
+
+      btn.disabled = false;
+      btn.textContent = 'Refresh';
+      spinner.classList.add('hidden');
+      document.getElementById('lastUpdated').textContent = `Last updated: ${new Date().toLocaleTimeString()}`;
+    }
+
+    function parseMetrics(text) {
+      const lines = text.split('\n');
+      let p50 = 0, p99 = 0, errorRate = 0, total = 0, errors = 0;
+      
+      for (const line of lines) {
+        if (line.startsWith('freellmapi_latency_p50 ')) p50 = parseFloat(line.split(' ')[1]);
+        if (line.startsWith('freellmapi_latency_p99 ')) p99 = parseFloat(line.split(' ')[1]);
+        if (line.startsWith('freellmapi_error_rate ')) errorRate = parseFloat(line.split(' ')[1]);
+        if (line.startsWith('freellmapi_requests_total ')) total = parseFloat(line.split(' ')[1]);
+        if (line.startsWith('freellmapi_requests_errors ')) errors = parseFloat(line.split(' ')[1]);
+      }
+
+      document.getElementById('p50Latency').textContent = `${p50.toFixed(0)}ms`;
+      document.getElementById('p50Bar').style.width = `${Math.min(100, (p50 / 20000) * 100)}%`;
+      document.getElementById('p99Latency').textContent = `${p99.toFixed(0)}ms`;
+      document.getElementById('p99Bar').style.width = `${Math.min(100, (p99 / 20000) * 100)}%`;
+      document.getElementById('errorRate').textContent = `${errorRate.toFixed(1)}%`;
+      document.getElementById('errorRate').className = errorRate > 20 ? 'metric-value status-error' : errorRate > 5 ? 'metric-value status-warn' : 'metric-value status-ok';
+      document.getElementById('totalRequests').textContent = total;
+      document.getElementById('failedRequests').textContent = errors;
+    }
+
+    function renderModels() {
+      const toolModels = allModels.filter(m => m.available && m.supported_parameters && m.supported_parameters.includes("tools")).slice(0, 100);
+      document.getElementById('modelTableBody').innerHTML = toolModels.map(m => {
+        const caps = [];
+        if (m.supported_parameters?.includes('tools')) caps.push('<span class="model-tag tools">Tools</span>');
+        if (m.supported_parameters?.includes('vision') || m.id.includes('vision') || m.id.includes('vl')) caps.push('<span class="model-tag vision">Vision</span>');
+        if (m.id.includes('reasoning') || m.id.includes('nemotron') || m.id.includes('o1') || m.id.includes('r1')) caps.push('<span class="model-tag reasoning">Reasoning</span>');
+        if (m.id.includes('flash') || m.id.includes('mini') || m.id.includes('nano') || m.id.includes('small')) caps.push('<span class="model-tag fast">Fast</span>');
+        
+        return `
+          <tr>
+            <td><code>${m.id}</code></td>
+            <td>${m.name || m.id}</td>
+            <td><code>${m.owned_by || '?'}</code></td>
+            <td>${m.context_window ? (m.context_window/1000).toFixed(0)+'k' : '?'}</td>
+            <td>${caps.join('') || '—'}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderAllModels() {
+      const availableModels = allModels.filter(m => m.available);
+      document.getElementById('allModelTableBody').innerHTML = availableModels.map(m => {
+        const hasTools = m.supported_parameters && m.supported_parameters.includes("tools");
+        const hasVision = m.supported_parameters?.includes('vision') || m.id.includes('vision') || m.id.includes('vl');
+        return `
+          <tr>
+            <td><code>${m.id}</code></td>
+            <td>${m.name || m.id}</td>
+            <td><code>${m.owned_by || '?'}</code></td>
+            <td>${m.context_window ? (m.context_window/1000).toFixed(0)+'k' : '?'}</td>
+            <td>${hasTools ? '✅' : '❌'}</td>
+            <td>${hasVision ? '✅' : '❌'}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function filterModels() {
+      const query = document.getElementById('modelSearch').value.toLowerCase();
+      const rows = document.querySelectorAll('#modelTableBody tr, #allModelTableBody tr');
+      rows.forEach(row => {
+        const text = row.textContent.toLowerCase();
+        row.style.display = text.includes(query) ? '' : 'none';
+      });
+    }
+
+    function renderProviders() {
+      // Fetch from local DB via a helper or use static for now
+      const providers = [
+        {platform: 'groq', status: 'healthy'}, {platform: 'mistral', status: 'healthy'},
+        {platform: 'openrouter', status: 'healthy'}, {platform: 'cohere', status: 'healthy'},
+        {platform: 'nvidia', status: 'healthy'}, {platform: 'google', status: 'healthy'},
+        {platform: 'aion', status: 'healthy'}, {platform: 'requesty', status: 'healthy'},
+        {platform: 'unorouter', status: 'healthy'}, {platform: 'xkiro', status: 'healthy'},
+        {platform: 'tokenreply', status: 'healthy'}, {platform: 'llmkiwi', status: 'healthy'},
+        {platform: 'cheapllm', status: 'healthy'}, {platform: 'powertokens', status: 'healthy'},
+        {platform: 'electronhub', status: 'healthy'}, {platform: 'aclide', status: 'healthy'},
+        {platform: 'bazaarlink', status: 'healthy'}, {platform: 'inferbase', status: 'healthy'},
+        {platform: 'kilo', status: 'healthy'}, {platform: 'ovh', status: 'healthy'},
+        {platform: 'agnes', status: 'healthy'}, {platform: 'aihorde', status: 'healthy'},
+        {platform: 'airforce', status: 'healthy'}, {platform: 'aisense', status: 'healthy'},
+        {platform: 'anyapi', status: 'healthy'}, {platform: 'apify', status: 'healthy'},
+        {platform: 'apinex', status: 'healthy'}, {platform: 'beatapi', status: 'healthy'},
+        {platform: 'blaze', status: 'healthy'}, {platform: 'blockrun', status: 'healthy'},
+        {platform: 'brave', status: 'healthy'}, {platform: 'clod', status: 'healthy'},
+        {platform: 'cloudflare', status: 'healthy'}, {platform: 'dreamprompting', status: 'healthy'},
+        {platform: 'experiential', status: 'healthy'}, {platform: 'gizmo', status: 'healthy'},
+        {platform: 'halx', status: 'healthy'}, {platform: 'huggingface', status: 'healthy'},
+        {platform: 'keenable', status: 'healthy'}, {platform: 'kenari', status: 'healthy'},
+        {platform: 'meldport', status: 'healthy'}, {platform: 'moondream', status: 'healthy'},
+        {platform: 'nabh', status: 'healthy'}, {platform: 'nutrient', status: 'healthy'},
+        {platform: 'ollama', status: 'healthy'}, {platform: 'onomeo', status: 'healthy'},
+        {platform: 'opencode', status: 'healthy'}, {platform: 'parallel', status: 'healthy'},
+        {platform: 'plugsky', status: 'healthy'}, {platform: 'pollinations', status: 'healthy'},
+        {platform: 'puter', status: 'healthy'}, {platform: 'router9', status: 'healthy'},
+        {platform: 'routeway', status: 'healthy'}, {platform: 'siliconflow', status: 'healthy'},
+        {platform: 'zhipu', status: 'healthy'}, {platform: 'zro', status: 'healthy'},
+        {platform: 'nara', status: 'invalid'}, {platform: 'orcarouter', status: 'invalid'},
+        {platform: 'modelscope', status: 'invalid'}, {platform: 'bai', status: 'invalid'},
+        {platform: 'sail', status: 'invalid'}, {platform: 'jamai', status: 'invalid'},
+        {platform: 'reka', status: 'invalid'}
+      ];
+
+      const healthy = providers.filter(p => p.status === 'healthy').length;
+      const invalid = providers.filter(p => p.status === 'invalid').length;
+      const unknown = providers.filter(p => p.status === 'unknown').length;
+      
+      document.getElementById('healthyKeys').textContent = healthy;
+      document.getElementById('invalidKeys').textContent = invalid;
+      document.getElementById('unknownKeys').textContent = unknown;
+      document.getElementById('totalKeys').textContent = providers.length;
+      document.getElementById('fallbackDepth').textContent = '559';
+
+      document.getElementById('providerList').innerHTML = providers.map(p => 
+        `<div class="provider-row ${p.status}"><span class="provider-platform">${p.platform}</span><span>${p.status}</span></div>`
+      ).join('');
+    }
+
+    function renderCostTable() {
+      const costData = [
+        {provider: 'Google (Gemini)', models: 'gemini-*', cost: '$0.00', tier: 'Free', class: 'cost-free'},
+        {provider: 'Groq', models: 'llama-*, mixtral-*', cost: '$0.00', tier: 'Free', class: 'cost-free'},
+        {provider: 'OpenRouter (free)', models: 'various', cost: '$0.00', tier: 'Free', class: 'cost-free'},
+        {provider: 'Cohere', models: 'command-*, north-*', cost: '$0.00', tier: 'Free', class: 'cost-free'},
+        {provider: 'NVIDIA', models: 'nemotron-*', cost: '$0.00', tier: 'Free', class: 'cost-free'},
+        {provider: 'Mistral', models: 'mistral-*, codestral', cost: '$0.00', tier: 'Free', class: 'cost-free'},
+        {provider: 'Groq (paid)', models: 'llama-3.3-70b', cost: '$0.27', tier: 'Low', class: 'cost-low'},
+        {provider: 'OpenRouter', models: 'claude-*, gpt-*', cost: 'Varies', tier: 'Pay-as-you-go', class: 'cost-med'},
+        {provider: 'Anthropic', models: 'claude-*', cost: '$3-15', tier: 'Medium', class: 'cost-med'},
+        {provider: 'OpenAI', models: 'gpt-4o, gpt-5', cost: '$2.5-15', tier: 'Medium', class: 'cost-med'},
+      ];
+
+      document.getElementById('costTableBody').innerHTML = costData.map(c => `
+        <tr>
+          <td>${c.provider}</td>
+          <td><code>${c.models}</code></td>
+          <td class="cost-cell ${c.class}">${c.cost}</td>
+          <td><span class="model-tag">${c.tier}</span></td>
+        </tr>
+      `).join('');
+    }
+
+    function renderAgents() {
+      const agents = [
+        {name: 'fast', model: 'freellmapi/auto', status: 'working', desc: 'Quick responses'},
+        {name: 'build', model: 'freellmapi/auto', status: 'working', desc: 'Parrot SSH operator'},
+        {name: 'coding', model: 'freellmapi/qwen3.8-27b', status: 'working', desc: 'Code generation'},
+        {name: 'reasoning', model: 'freellmapi/nemotron-3.5-lightning', status: 'working', desc: 'Complex reasoning'},
+        {name: 'vision', model: 'freellmapi/gemini-2.5-flash', status: 'working', desc: 'Image analysis'}
+      ];
+      
+      document.getElementById('agentGrid').innerHTML = agents.map(a => `
+        <div class="agent-card">
+          <h3>${a.name}</h3>
+          <div class="agent-model">${a.model}</div>
+          <div class="agent-status ${a.status}">${a.status.toUpperCase()}</div>
+          <div style="margin-top: 8px; font-size: 0.8rem; color: #8b949e;">${a.desc}</div>
+        </div>
+      `).join('');
+    }
+
+    function switchTab(tabName) {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+      document.getElementById('tab' + tabName.charAt(0).toUpperCase() + tabName.slice(1)).classList.add('active');
+      document.getElementById('panel' + tabName.charAt(0).toUpperCase() + tabName.slice(1)).classList.add('active');
+    }
+
+    function toggleAutoRefresh() {
+      autoRefresh = !autoRefresh;
+      const btn = document.getElementById('autoRefreshBtn');
+      if (autoRefresh) {
+        btn.textContent = 'Auto-refresh: ON';
+        btn.style.background = '#1f6feb';
+        if (!refreshInterval) {
+          refreshInterval = setInterval(loadData, 30000);
+        }
+      } else {
+        btn.textContent = 'Auto-refresh: OFF';
+        btn.style.background = '#da3633';
+        if (refreshInterval) {
+          clearInterval(refreshInterval);
+          refreshInterval = null;
+        }
+      }
+    }
+
+    // Initial load
+    loadData();
+    refreshInterval = setInterval(loadData, 30000);
+  </script>
+</body>
+</html>

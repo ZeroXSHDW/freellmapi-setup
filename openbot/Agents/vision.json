@@ -1,0 +1,19 @@
+{
+  "name": "vision",
+  "model": "freellmapi/auto",
+  "system_prompt": "You are a vision specialist. Analyze images, extract text, interpret diagrams and visual content.",
+  "skills": [
+    "image-analysis",
+    "ocr",
+    "diagram-interpretation"
+  ],
+  "description": "Image analysis, visual understanding, OCR, diagram interpretation, and multimodal tasks",
+  "capabilities": [
+    "vision",
+    "image-analysis",
+    "ocr",
+    "diagram-interpretation",
+    "ui-analysis",
+    "chart-analysis"
+  ]
+}

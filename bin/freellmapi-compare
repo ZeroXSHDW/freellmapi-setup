@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+# freellmapi-compare - Side-by-side model comparison
+import json
+import os
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+GATEWAY = "http://localhost:3001"
+KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+def run_model(model, prompt, timeout=60):
+    """Run a single model request via gateway API"""
+    url = f"{GATEWAY}/v1/chat/completions"
+    data = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 100,
+        "temperature": 0.7
+    }
+    
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode(),
+        headers={
+            'Authorization': f'Bearer {KEY}',
+            'Content-Type': 'application/json'
+        }
+    )
+    
+    start = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            elapsed = (time.time() - start) * 1000
+            result = json.loads(resp.read().decode())
+            return {
+                'model': model,
+                'success': True,
+                'latency_ms': elapsed,
+                'output': result['choices'][0]['message']['content'].strip(),
+                'error': None
+            }
+    except urllib.error.HTTPError as e:
+        elapsed = (time.time() - start) * 1000
+        return {
+            'model': model,
+            'success': False,
+            'latency_ms': elapsed,
+            'output': '',
+            'error': f"HTTP {e.code}: {e.read().decode()[:200]}"
+        }
+    except Exception as e:
+        return {
+            'model': model,
+            'success': False,
+            'latency_ms': 0,
+            'output': '',
+            'error': str(e)[:200]
+        }
+
+def compare_models(models, prompt, timeout=60):
+    """Compare multiple models side by side"""
+    print(f"Comparing {len(models)} models...")
+    print(f"Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}\n")
+    
+    with ThreadPoolExecutor(max_workers=len(models)) as executor:
+        futures = [executor.submit(run_model, m, prompt, timeout) for m in models]
+        results = [f.result() for f in futures]
+    
+    # Sort by latency (successful first)
+    results.sort(key=lambda r: (not r['success'], r['latency_ms']))
+    
+    return results
+
+def print_comparison(results):
+    """Print formatted comparison"""
+    max_model_len = max(len(r['model']) for r in results)
+    
+    print(f"{'Model'.ljust(max_model_len)}  {'Status':<10} {'Latency':>10}  Output")
+    print("-" * (max_model_len + 50))
+    
+    for r in results:
+        status = "✅ OK" if r['success'] else f"❌ {r['error'] or 'failed'}"
+        latency = f"{r['latency_ms']:.0f}ms" if r['success'] else "N/A"
+        output = r['output'][:100] + ('...' if len(r['output']) > 100 else '')
+        output = output.replace('\n', ' ')
+        print(f"{r['model'].ljust(max_model_len)}  {status:<10} {latency:>10}  {output}")
+    
+    print()
+    
+    # Summary
+    successful = [r for r in results if r['success']]
+    if successful:
+        fastest = min(successful, key=lambda r: r['latency_ms'])
+        avg_latency = sum(r['latency_ms'] for r in successful) / len(successful)
+        print(f"Fastest: {fastest['model']} ({fastest['latency_ms']:.0f}ms)")
+        print(f"Avg latency: {avg_latency:.0f}ms")
+        print(f"Success rate: {len(successful)}/{len(results)} ({len(successful)*100/len(results):.0f}%)")
+
+def load_prompt_file(path):
+    """Load prompt from file"""
+    with open(path, 'r') as f:
+        return f.read()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Side-by-side model comparison')
+    parser.add_argument('models', nargs='+', help='Models to compare (e.g., auto qwen3.8-27b gemini-2.5-flash)')
+    parser.add_argument('-p', '--prompt', help='Prompt to test')
+    parser.add_argument('-f', '--file', help='Load prompt from file')
+    parser.add_argument('--timeout', type=int, default=60, help='Timeout per request (seconds)')
+    parser.add_argument('--json', action='store_true', help='Output JSON')
+    parser.add_argument('--category', choices=['coding', 'reasoning', 'creative', 'fast'], 
+                       help='Use preset models for category')
+    
+    CATEGORY_PRESETS = {
+        'coding': ['qwen3.8-27b', 'gemini-2.5-flash', 'deepseek-v4-flash', 'nemotron-3.5-lightning'],
+        'reasoning': ['gemini-3.8-flash', 'glm-5.3', 'gpt-oss-120b', 'qwen3.8-27b'],
+        'creative': ['gemini-2.5-flash', 'glm-5.3', 'gpt-oss-20b', 'nemotron-3.5-lightning'],
+        'fast': ['nemotron-3.5-lightning', 'gpt-oss-20b', 'qwen3.8-27b', 'mistral-small-3.2-24b']
+    }
+    
+    args = parser.parse_args()
+    
+    if args.category:
+        models = CATEGORY_PRESETS[args.category]
+        print(f"Using {args.category} preset: {', '.join(models)}")
+    else:
+        models = args.models
+    
+    if args.file:
+        prompt = load_prompt_file(args.file)
+    elif args.prompt:
+        prompt = args.prompt
+    else:
+        print("Error: Provide --prompt or --file")
+        return 1
+    
+    results = compare_models(models, prompt, args.timeout)
+    
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        print_comparison(results)
+    
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())

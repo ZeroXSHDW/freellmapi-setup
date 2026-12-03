@@ -1,0 +1,76 @@
+name: feature-development
+description: End-to-end feature development
+version: "1.0"
+params:
+  - name: spec
+    required: true
+    description: Feature specification
+  - name: language
+    required: false
+    default: "python"
+    description: Implementation language
+
+steps:
+  - id: plan
+    agent: planner
+    prompt: |
+      Create a detailed implementation plan for:
+      {{spec}}
+      
+      Language: {{language}}
+      
+      Include: architecture, components, APIs, data models, tests, timeline.
+    output: plan
+    
+  - id: design
+    agent: architect
+    prompt: |
+      Review and refine the implementation plan:
+      {{plan}}
+      
+      Focus on: scalability, maintainability, patterns, trade-offs.
+    output: design
+    
+  - id: implement
+    agent: coder
+    prompt: |
+      Implement the feature based on:
+      Design: {{design}}
+      Plan: {{plan}}
+      
+      Write production-ready {{language}} code with tests.
+    output: implementation
+    
+  - id: review
+    agent: reviewer
+    prompt: |
+      Review the implementation:
+      {{implementation}}
+      
+      Check: correctness, security, performance, style, tests.
+    output: review
+    
+  - id: refine
+    agent: coder
+    prompt: |
+      Refine the implementation based on review:
+      Implementation: {{implementation}}
+      Review: {{review}}
+      
+      Fix all issues and improve code quality.
+    output: refined
+    
+  - id: document
+    agent: documenter
+    prompt: |
+      Document the feature:
+      Spec: {{spec}}
+      Implementation: {{refined}}
+      
+      Create: README, API docs, usage examples.
+    output: documentation
+    
+outputs:
+  - refined
+  - documentation
+  - review

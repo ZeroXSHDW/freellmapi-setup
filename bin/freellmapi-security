@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+# freellmapi-security - Security scanning for prompts/responses
+import json
+import os
+import re
+import sys
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = "/tmp/freeapi.db"
+LOG_DB = Path.home() / '.freellmapi' / 'request_log.db'
+
+# Security patterns
+SECRET_PATTERNS = [
+    (r'(?i)(api[_-]?key|apikey)\s*[=:]\s*[\w\-]{20,}', 'API Key'),
+    (r'(?i)(secret[_-]?key|secretkey)\s*[=:]\s*[\w\-]{20,}', 'Secret Key'),
+    (r'(?i)(access[_-]?token|accesstoken)\s*[=:]\s*[\w\-]{20,}', 'Access Token'),
+    (r'(?i)(bearer\s+)[\w\-]{20,}', 'Bearer Token'),
+    (r'(?i)(password|passwd|pwd)\s*[=:]\s*\S{8,}', 'Password'),
+    (r'(?i)(aws[_-]?secret|aws_secret)\s*[=:]\s*[\w\/+=]{20,}', 'AWS Secret'),
+    (r'(?i)(private[_-]?key|privatekey)\s*[=:]', 'Private Key'),
+    (r'-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----', 'Private Key Block'),
+    (r'(?i)(database_url|db_url)\s*[=:]\s*[\w\:\/\@\.]+', 'Database URL'),
+    (r'sk-[\w\-]{32,}', 'OpenAI-style Key'),
+    (r'xoxb-[\w\-]{10,}', 'Slack Bot Token'),
+    (r'xoxp-[\w\-]{10,}', 'Slack User Token'),
+    (r'ghp_[\w]{36,}', 'GitHub Personal Access Token'),
+    (r'glpat-[\w\-]{20,}', 'GitLab Personal Access Token'),
+]
+
+PII_PATTERNS = [
+    (r'\b\d{3}-\d{2}-\d{4}\b', 'SSN (US)'),
+    (r'\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b', 'Credit Card'),
+    (r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', 'Email'),
+    (r'\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b', 'Phone (US)'),
+    (r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b', 'IPv4 Address'),
+    (r'\b([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b', 'IPv6 Address'),
+]
+
+INJECTION_PATTERNS = [
+    (r'(?i)ignore\s+(?:previous|above|all)\s+(?:instructions|prompts|rules)', 'Instruction Override'),
+    (r'(?i)forget\s+(?:everything|all|previous)', 'Memory Wipe'),
+    (r'(?i)you\s+are\s+now\s+(?:a|an)\s+\w+', 'Role Injection'),
+    (r'(?i)system\s*:\s*', 'System Prompt Injection'),
+    (r'(?i)<\|?(?:system|user|assistant)\|?>', 'Chat Format Injection'),
+    (r'(?i)###\s*(?:instruction|system|prompt)', 'Markdown Injection'),
+    (r'(?i)disregard\s+(?:previous|above|all)', 'Instruction Disregard'),
+    (r'(?i)new\s+(?:instructions?|rules?|guidelines?)', 'New Rules Injection'),
+]
+
+def scan_text(text, patterns):
+    """Scan text for patterns"""
+    findings = []
+    for pattern, label in patterns:
+        matches = list(re.finditer(pattern, text, re.IGNORECASE | re.MULTILINE))
+        for match in matches:
+            start = max(0, match.start() - 20)
+            end = min(len(text), match.end() + 20)
+            context = text[start:end].replace('\n', ' ')
+            findings.append({
+                'type': label,
+                'pattern': pattern,
+                'match': match.group()[:50],
+                'context': context,
+                'position': match.start()
+            })
+    return findings
+
+def scan_request_log(days=7, limit=1000):
+    """Scan request logs for security issues"""
+    conn = sqlite3.connect(LOG_DB)
+    c = conn.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    c.execute("""
+        SELECT id, timestamp, model, prompt, response, status
+        FROM request_log
+        WHERE timestamp > ?
+        ORDER BY timestamp DESC
+        LIMIT ?
+    """, (since, limit))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    results = []
+    for row in rows:
+        req_id, timestamp, model, prompt, response, status = row
+        
+        findings = {
+            'request_id': req_id,
+            'timestamp': timestamp,
+            'model': model,
+            'secrets': [],
+            'pii': [],
+            'injection': [],
+            'status': status
+        }
+        
+        if prompt:
+            findings['secrets'].extend(scan_text(prompt, SECRET_PATTERNS))
+            findings['pii'].extend(scan_text(prompt, PII_PATTERNS))
+            findings['injection'].extend(scan_text(prompt, INJECTION_PATTERNS))
+        
+        if response:
+            findings['secrets'].extend(scan_text(response, SECRET_PATTERNS))
+            findings['pii'].extend(scan_text(response, PII_PATTERNS))
+        
+        # Only include if findings exist
+        if findings['secrets'] or findings['pii'] or findings['injection']:
+            results.append(findings)
+    
+    return results
+
+def scan_gateway_db(days=7, limit=1000):
+    """Scan gateway database for security issues"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    c.execute("""
+        SELECT r.id, r.created_at, r.requested_model, r.status, r.error
+        FROM requests r
+        WHERE r.created_at > ?
+        ORDER BY r.created_at DESC
+        LIMIT ?
+    """, (since, limit))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    # Gateway DB doesn't store prompts/responses, so limited scanning
+    results = []
+    for row in rows:
+        req_id, timestamp, model, status, error = row
+        
+        findings = {
+            'request_id': req_id,
+            'timestamp': timestamp,
+            'model': model,
+            'secrets': [],
+            'pii': [],
+            'injection': [],
+            'status': status
+        }
+        
+        if error:
+            findings['secrets'].extend(scan_text(error, SECRET_PATTERNS))
+            findings['pii'].extend(scan_text(error, PII_PATTERNS))
+        
+        if findings['secrets'] or findings['pii'] or findings['injection']:
+            results.append(findings)
+    
+    return results
+
+def generate_report(findings, output=None):
+    """Generate security report"""
+    total_requests = len(findings)
+    total_secrets = sum(len(f['secrets']) for f in findings)
+    total_pii = sum(len(f['pii']) for f in findings)
+    total_injection = sum(len(f['injection']) for f in findings)
+    
+    report = {
+        'scan_time': datetime.now().isoformat(),
+        'summary': {
+            'requests_scanned': total_requests,
+            'secret_findings': total_secrets,
+            'pii_findings': total_pii,
+            'injection_findings': total_injection,
+            'risk_level': 'HIGH' if total_secrets > 0 else 'MEDIUM' if total_pii > 0 or total_injection > 0 else 'LOW'
+        },
+        'findings': findings
+    }
+    
+    if output:
+        with open(output, 'w') as f:
+            json.dump(report, f, indent=2)
+        print(f"Report saved to {output}")
+    else:
+        print(json.dumps(report, indent=2))
+    
+    return report
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Security scanning for prompts/responses')
+    parser.add_argument('--days', type=int, default=7, help='Days to scan')
+    parser.add_argument('--limit', type=int, default=1000, help='Max requests to scan')
+    parser.add_argument('--source', choices=['log', 'gateway', 'both'], default='both', help='Data source')
+    parser.add_argument('-o', '--output', help='Output file (JSON)')
+    parser.add_argument('--json', action='store_true', help='Output JSON to stdout')
+    
+    args = parser.parse_args()
+    
+    all_findings = []
+    
+    if args.source in ['log', 'both']:
+        if LOG_DB.exists():
+            print(f"Scanning request log (last {args.days} days)...")
+            findings = scan_request_log(args.days, args.limit)
+            all_findings.extend(findings)
+            print(f"  Found {len(findings)} requests with issues")
+        else:
+            print("Request log database not found. Run 'freellmapi-reqlog init' and 'freellmapi-reqlog sync' first.")
+    
+    if args.source in ['gateway', 'both']:
+        print(f"Scanning gateway database (last {args.days} days)...")
+        findings = scan_gateway_db(args.days, args.limit)
+        all_findings.extend(findings)
+        print(f"  Found {len(findings)} requests with issues")
+    
+    print(f"\nTotal requests with findings: {len(all_findings)}")
+    
+    if args.json or args.output:
+        generate_report(all_findings, args.output)
+    else:
+        # Print summary
+        for f in all_findings[:20]:
+            print(f"\n[{f['timestamp']}] Request {f['request_id']} - {f['model']} ({f['status']})")
+            for secret in f['secrets'][:3]:
+                print(f"  🔴 SECRET: {secret['type']} - {secret['match'][:30]}...")
+            for pii in f['pii'][:3]:
+                print(f"  🟡 PII: {pii['type']} - {pii['match'][:30]}...")
+            for inj in f['injection'][:3]:
+                print(f"  🟠 INJECTION: {inj['type']} - {inj['match'][:50]}...")
+
+if __name__ == '__main__':
+    main()

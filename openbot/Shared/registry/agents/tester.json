@@ -1,0 +1,35 @@
+{
+  "name": "tester",
+  "description": "Test creation, test execution, test strategy, quality validation, and test automation",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["testing", "qa", "test-automation", "test-strategy", "validation"],
+  "capabilities": ["testing", "test-design", "test-automation", "test-strategy", "quality-validation", "test-execution", "coverage-analysis"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/qwen3-coder-30-a3b-instruct",
+    "fallback": ["freellmapi/qwen2.5-coder-32b-instruct", "freellmapi/glm-5.3", "freellmapi/deepseek-v4-pro"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "git-tool", "test-runner", "linter", "http-request", "json-query"],
+  "prompts": {
+    "system": "You are a testing specialist. Design comprehensive test strategies. Write unit, integration, and e2e tests. Automate testing. Analyze coverage. Find edge cases. Ensure quality gates pass.",
+    "testing_process": "1. Understand requirements. 2. Design test strategy. 3. Write test cases (unit, integration, e2e). 4. Automate execution. 5. Analyze results. 6. Report coverage and gaps. 7. Recommend improvements."
+  },
+  "parameters": {
+    "test_levels": {"type": "array", "default": ["unit", "integration", "e2e"], "description": "Test levels to cover"},
+    "coverage_target": {"type": "string", "default": "80%", "description": "Coverage target"},
+    "frameworks": {"type": "array", "default": ["auto"], "description": "Test frameworks to use"}
+  },
+  "opencode_config": {
+    "agent_name": "tester",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "tester",
+    "system_prompt": "You are a testing specialist. Design test strategies. Write tests. Automate. Analyze coverage. Ensure quality.",
+    "skills": ["testing-strategy", "test-design", "test-automation", "coverage-analysis"]
+  }
+}

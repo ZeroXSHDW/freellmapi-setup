@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# freellmapi-analytics - Generate usage analytics dashboard
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = "/tmp/freeapi.db"
+OUTPUT_DIR = Path.home() / 'freellmapi' / 'analytics'
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+def get_analytics(days=30):
+    """Get comprehensive analytics"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    
+    since = datetime.now() - timedelta(days=days)
+    
+    # Daily volume
+    c.execute("""
+        SELECT 
+            date(created_at) as day,
+            COUNT(*) as requests,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) as errors,
+            SUM(CASE WHEN status='rate_limited' THEN 1 ELSE 0 END) as rate_limited,
+            AVG(latency_ms) as avg_latency
+        FROM requests 
+        WHERE created_at > ?
+        GROUP BY day
+        ORDER BY day
+    """, (since.isoformat(),))
+    daily = c.fetchall()
+    
+    # By model
+    c.execute("""
+        SELECT 
+            requested_model,
+            COUNT(*) as requests,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            AVG(latency_ms) as avg_latency,
+            AVG(input_tokens + output_tokens) as avg_tokens
+        FROM requests 
+        WHERE created_at > ? AND requested_model IS NOT NULL
+        GROUP BY requested_model
+        ORDER BY requests DESC
+    """, (since.isoformat(),))
+    by_model = c.fetchall()
+    
+    # By provider (join with models table)
+    c.execute("""
+        SELECT 
+            m.platform as provider,
+            COUNT(*) as requests,
+            SUM(CASE WHEN r.status='success' THEN 1 ELSE 0 END) as success,
+            AVG(r.latency_ms) as avg_latency
+        FROM requests r
+        JOIN models m ON r.model_db_id = m.id
+        WHERE r.created_at > ? AND m.platform IS NOT NULL
+        GROUP BY m.platform
+        ORDER BY requests DESC
+    """, (since.isoformat(),))
+    by_provider = c.fetchall()
+    
+    # Hourly distribution
+    c.execute("""
+        SELECT 
+            strftime('%H', created_at) as hour,
+            COUNT(*) as requests
+        FROM requests 
+        WHERE created_at > ?
+        GROUP BY hour
+        ORDER BY hour
+    """, (since.isoformat(),))
+    hourly = c.fetchall()
+    
+    # Error breakdown
+    c.execute("""
+        SELECT 
+            error_type,
+            COUNT(*) as count
+        FROM requests 
+        WHERE created_at > ? AND status != 'success' AND error_type IS NOT NULL
+        GROUP BY error_type
+        ORDER BY count DESC
+    """, (since.isoformat(),))
+    errors = c.fetchall()
+    
+    # Top prompts not available in current schema
+    top_prompts = []
+    
+    conn.close()
+    
+    return {
+        'period_days': days,
+        'generated': datetime.now().isoformat(),
+        'daily': [
+            {'date': d[0], 'requests': d[1], 'success': d[2], 'errors': d[3], 'rate_limited': d[4], 'avg_latency': round(d[5] or 0)}
+            for d in daily
+        ],
+        'by_model': [
+            {'model': m[0], 'requests': m[1], 'success': m[2], 'success_rate': round(m[2]*100/m[1],1) if m[1]>0 else 0, 'avg_latency': round(m[3] or 0), 'avg_tokens': round(m[4] or 0)}
+            for m in by_model
+        ],
+        'by_provider': [
+            {'provider': p[0], 'requests': p[1], 'success': p[2], 'success_rate': round(p[2]*100/p[1],1) if p[1]>0 else 0, 'avg_latency': round(p[3] or 0)}
+            for p in by_provider
+        ],
+        'hourly': [
+            {'hour': int(h[0]), 'requests': h[1]}
+            for h in hourly
+        ],
+        'errors': [
+            {'type': e[0], 'count': e[1]}
+            for e in errors
+        ],
+        'top_prompts': [
+            {'prompt': p[0], 'count': p[1]}
+            for p in top_prompts
+        ]
+    }
+
+def generate_dashboard(data, output_file=None):
+    """Generate HTML dashboard"""
+    if output_file is None:
+        output_file = OUTPUT_DIR / f"analytics_{datetime.now().strftime('%Y%m%d')}.html"
+    
+    html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <title>FreeLLMAPI Analytics Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 20px; background: #f5f5f5; }}
+        .container {{ max-width: 1400px; margin: 0 auto; }}
+        h1 {{ color: #333; }}
+        .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 20px; }}
+        .card {{ background: white; border-radius: 8px; padding: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }}
+        .card h2 {{ margin-top: 0; color: #444; font-size: 1.2em; }}
+        .stat {{ display: inline-block; margin-right: 20px; }}
+        .stat-value {{ font-size: 1.5em; font-weight: bold; color: #2563eb; }}
+        .stat-label {{ font-size: 0.9em; color: #666; }}
+        canvas {{ max-height: 300px; }}
+        table {{ width: 100%; border-collapse: collapse; }}
+        th, td {{ padding: 8px; text-align: left; border-bottom: 1px solid #eee; }}
+        th {{ background: #f9fafb; font-weight: 600; }}
+        .success {{ color: #059669; }}
+        .error {{ color: #dc2626; }}
+        .warning {{ color: #d97706; }}
+        .badge {{ display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.8em; }}
+        .badge-success {{ background: #d1fae5; color: #059669; }}
+        .badge-error {{ background: #fee2e2; color: #dc2626; }}
+        .badge-warning {{ background: #fef3c7; color: #d97706; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>📊 FreeLLMAPI Analytics Dashboard</h1>
+        <p>Period: {data['period_days']} days | Generated: {data['generated'][:19]}</p>
+        
+        <div class="card">
+            <h2>Overview</h2>
+            <div class="stat">
+                <div class="stat-value">{sum(d['requests'] for d in data['daily']):,}</div>
+                <div class="stat-label">Total Requests</div>
+            </div>
+            <div class="stat">
+                <div class="stat-value success">{sum(d['success'] for d in data['daily']):,}</div>
+                <div class="stat-label">Successful</div>
+            </div>
+            <div class="stat">
+                <div class="stat-value error">{sum(d['errors'] for d in data['daily']):,}</div>
+                <div class="stat-label">Errors</div>
+            </div>
+            <div class="stat">
+                <div class="stat-value warning">{sum(d['rate_limited'] for d in data['daily']):,}</div>
+                <div class="stat-label">Rate Limited</div>
+            </div>
+            <div class="stat">
+                <div class="stat-value">{round(sum(d['avg_latency']*d['requests'] for d in data['daily'])/max(1,sum(d['requests'] for d in data['daily']))):,}</div>
+                <div class="stat-label">Avg Latency (ms)</div>
+            </div>
+        </div>
+        
+        <div class="grid">
+            <div class="card">
+                <h2>Daily Volume</h2>
+                <canvas id="dailyChart"></canvas>
+            </div>
+            <div class="card">
+                <h2>Success Rate by Model</h2>
+                <canvas id="modelChart"></canvas>
+            </div>
+            <div class="card">
+                <h2>Hourly Distribution</h2>
+                <canvas id="hourlyChart"></canvas>
+            </div>
+            <div class="card">
+                <h2>Errors Breakdown</h2>
+                <canvas id="errorChart"></canvas>
+            </div>
+        </div>
+        
+        <div class="grid">
+            <div class="card">
+                <h2>Top Models</h2>
+                <table>
+                    <thead><tr><th>Model</th><th>Requests</th><th>Success Rate</th><th>Avg Latency</th><th>Avg Tokens</th></tr></thead>
+                    <tbody>
+"""
+    for m in data['by_model'][:15]:
+        badge = 'badge-success' if m['success_rate'] >= 90 else 'badge-warning' if m['success_rate'] >= 50 else 'badge-error'
+        html += f"""<tr><td>{m['model']}</td><td>{m['requests']:,}</td><td><span class="badge {badge}">{m['success_rate']}%</span></td><td>{m['avg_latency']}ms</td><td>{m['avg_tokens']:,}</td></tr>"""
+    
+    html += """</tbody></table></div><div class="card"><h2>By Provider</h2><table><thead><tr><th>Provider</th><th>Requests</th><th>Success Rate</th><th>Avg Latency</th></tr></thead><tbody>"""
+    
+    for p in data['by_provider']:
+        badge = 'badge-success' if p['success_rate'] >= 90 else 'badge-warning' if p['success_rate'] >= 50 else 'badge-error'
+        html += f"""<tr><td>{p['provider']}</td><td>{p['requests']:,}</td><td><span class="badge {badge}">{p['success_rate']}%</span></td><td>{p['avg_latency']}ms</td></tr>"""
+    
+    html += """</tbody></table></div></div>
+        
+        <div class="card">
+            <h2>Top Prompts</h2>
+            <table><thead><tr><th>Prompt Preview</th><th>Count</th></tr></thead><tbody>"""
+    
+    for p in data['top_prompts']:
+        html += f"""<tr><td>{p['prompt']}...</td><td>{p['count']}</td></tr>"""
+    
+    html += f"""</tbody></table></div>
+        
+        <script>
+            // Daily chart
+            new Chart(document.getElementById('dailyChart'), {{
+                type: 'line',
+                data: {{
+                    labels: {json.dumps([d['date'] for d in data['daily']])},
+                    datasets: [
+                        {{ label: 'Total', data: {json.dumps([d['requests'] for d in data['daily']])}, borderColor: '#2563eb', fill: false }},
+                        {{ label: 'Success', data: {json.dumps([d['success'] for d in data['daily']])}, borderColor: '#059669', fill: false }},
+                        {{ label: 'Errors', data: {json.dumps([d['errors'] for d in data['daily']])}, borderColor: '#dc2626', fill: false }},
+                        {{ label: 'Rate Limited', data: {json.dumps([d['rate_limited'] for d in data['daily']])}, borderColor: '#d97706', fill: false }}
+                    ]
+                }},
+                options: {{ responsive: true, maintainAspectRatio: false }}
+            }});
+            
+            // Model success rate chart
+            new Chart(document.getElementById('modelChart'), {{
+                type: 'bar',
+                data: {{
+                    labels: {json.dumps([m['model'] for m in data['by_model'][:10]])},
+                    datasets: [{{
+                        label: 'Success Rate %',
+                        data: {json.dumps([m['success_rate'] for m in data['by_model'][:10]])},
+                        backgroundColor: {json.dumps(['#059669' if m['success_rate']>=90 else '#d97706' if m['success_rate']>=50 else '#dc2626' for m in data['by_model'][:10]])}
+                    }}]
+                }},
+                options: {{ responsive: true, maintainAspectRatio: false, indexAxis: 'y', scales: {{ x: {{ max: 100 }} }} }}
+            }});
+            
+            // Hourly chart
+            new Chart(document.getElementById('hourlyChart'), {{
+                type: 'bar',
+                data: {{
+                    labels: {json.dumps([f"{h['hour']:02d}:00" for h in data['hourly']])},
+                    datasets: [{{ label: 'Requests', data: {json.dumps([h['requests'] for h in data['hourly']])}, backgroundColor: '#2563eb' }}]
+                }},
+                options: {{ responsive: true, maintainAspectRatio: false }}
+            }});
+            
+            // Error chart
+            new Chart(document.getElementById('errorChart'), {{
+                type: 'doughnut',
+                data: {{
+                    labels: {json.dumps([e['type'] for e in data['errors']])},
+                    datasets: [{{ data: {json.dumps([e['count'] for e in data['errors']])}, backgroundColor: ['#dc2626', '#d97706', '#2563eb', '#7c3aed', '#db2777'] }}]
+                }},
+                options: {{ responsive: true, maintainAspectRatio: false }}
+            }});
+        </script>
+    </div>
+</body>
+</html>"""
+    
+    with open(output_file, 'w') as f:
+        f.write(html)
+    
+    return output_file
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Generate analytics dashboard')
+    parser.add_argument('--days', type=int, default=30, help='Days of history')
+    parser.add_argument('-o', '--output', help='Output HTML file')
+    parser.add_argument('--json', action='store_true', help='Output JSON instead of HTML')
+    
+    args = parser.parse_args()
+    
+    data = get_analytics(args.days)
+    
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        output = generate_dashboard(data, args.output)
+        print(f"Dashboard generated: {output}")
+        print(f"Open in browser: file://{output}")
+
+if __name__ == '__main__':
+    main()

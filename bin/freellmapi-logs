@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""
+FreeLLMAPI Real-Time Log Aggregator & Analyzer
+Collects, parses, and analyzes logs from all system components
+"""
+import sqlite3
+import os
+import re
+import json
+import subprocess
+import sys
+import argparse
+from datetime import datetime, timedelta
+from collections import defaultdict, Counter
+from pathlib import Path
+
+LOG_DIRS = [
+    "/Users/user/freellmapi/logs",
+    "/Users/user/.freellmapi/logs",
+    "/tmp/freellmapi_logs"
+]
+
+DB_PATH = os.path.expanduser("~/.freellmapi/logs.db")
+
+class LogAggregator:
+    def __init__(self):
+        self.conn = sqlite3.connect(DB_PATH, timeout=10)
+        self.conn.row_factory = sqlite3.Row
+        self.init_db()
+
+    def init_db(self):
+        c = self.conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS log_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                level TEXT,
+                component TEXT,
+                message TEXT,
+                source_file TEXT,
+                line_number INTEGER,
+                raw_line TEXT,
+                parsed_data TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON log_entries(timestamp)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_logs_level ON log_entries(level)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_logs_component ON log_entries(component)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_logs_message ON log_entries(message)")
+        self.conn.commit()
+
+    def discover_log_files(self):
+        """Find all log files in known directories"""
+        log_files = []
+        for log_dir in LOG_DIRS:
+            if os.path.exists(log_dir):
+                for ext in ['.log', '.out', '.err']:
+                    log_files.extend(Path(log_dir).rglob(f'*{ext}'))
+        return log_files
+
+    def parse_log_line(self, line, source_file):
+        """Parse a single log line"""
+        # Common log formats
+        patterns = [
+            # ISO timestamp: 2026-12-02T15:30:45.123Z [LEVEL] component: message
+            r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s*\[(\w+)\]\s*(\w+):\s*(.*)$',
+            # Syslog: Dec  2 15:30:45 host component[pid]: message
+            r'^(\w{3}\s+\d{1,2}\s+[\d:]+)\s+\S+\s+(\w+)(?:\[\d+\])?:\s*(.*)$',
+            # Simple: [LEVEL] timestamp component message
+            r'^\[(\w+)\]\s+(\S+)\s+(\w+)\s+(.*)$',
+            # Python logging: 2026-12-02 15:30:45,123 - component - LEVEL - message
+            r'^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3})\s+-\s+(\w+)\s+-\s+(\w+)\s+-\s+(.*)$',
+        ]
+
+        for pattern in patterns:
+            match = re.match(pattern, line.strip())
+            if match:
+                groups = match.groups()
+                if len(groups) == 4:
+                    timestamp, level, component, message = groups
+                    return {
+                        'timestamp': self.normalize_timestamp(timestamp),
+                        'level': level.upper(),
+                        'component': component,
+                        'message': message,
+                        'source_file': source_file
+                    }
+                elif len(groups) == 3:
+                    timestamp, component, message = groups
+                    return {
+                        'timestamp': self.normalize_timestamp(timestamp),
+                        'level': 'INFO',
+                        'component': component,
+                        'message': message,
+                        'source_file': source_file
+                    }
+
+        # Fallback: treat as unstructured
+        return {
+            'timestamp': datetime.now().isoformat(),
+            'level': 'UNKNOWN',
+            'component': 'unknown',
+            'message': line.strip(),
+            'source_file': source_file
+        }
+
+    def normalize_timestamp(self, ts):
+        """Normalize various timestamp formats to ISO"""
+        # Try parsing common formats
+        formats = [
+            '%Y-%m-%dT%H:%M:%S.%fZ',
+            '%Y-%m-%dT%H:%M:%SZ',
+            '%Y-%m-%dT%H:%M:%S.%f',
+            '%Y-%m-%dT%H:%M:%S',
+            '%Y-%m-%d %H:%M:%S,%f',
+            '%Y-%m-%d %H:%M:%S',
+            '%b %d %H:%M:%S',
+        ]
+        for fmt in formats:
+            try:
+                dt = datetime.strptime(ts.strip(), fmt)
+                # Assume current year for syslog format
+                if fmt == '%b %d %H:%M:%S':
+                    dt = dt.replace(year=datetime.now().year)
+                return dt.isoformat()
+            except:
+                continue
+        return datetime.now().isoformat()
+
+    def ingest_log_file(self, filepath, since=None):
+        """Ingest a log file"""
+        count = 0
+        try:
+            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                for line_num, line in enumerate(f, 1):
+                    if not line.strip():
+                        continue
+                    parsed = self.parse_log_line(line, str(filepath))
+                    if since and parsed['timestamp'] < since:
+                        continue
+                    
+                    c = self.conn.cursor()
+                    c.execute("""
+                        INSERT INTO log_entries (timestamp, level, component, message, source_file, line_number, raw_line)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (parsed['timestamp'], parsed['level'], parsed['component'], 
+                          parsed['message'], parsed['source_file'], line_num, line.strip()))
+                    count += 1
+            self.conn.commit()
+        except Exception as e:
+            print(f"Error ingesting {filepath}: {e}")
+        return count
+
+    def ingest_all_logs(self, hours=24):
+        """Ingest all log files from known directories"""
+        since = (datetime.now() - timedelta(hours=hours)).isoformat()
+        total = 0
+        for log_file in self.discover_log_files():
+            count = self.ingest_log_file(log_file, since)
+            if count > 0:
+                print(f"  Ingested {count} lines from {log_file}")
+                total += count
+        return total
+
+    def query_logs(self, level=None, component=None, since=None, until=None, 
+                   search=None, limit=100, offset=0):
+        """Query log entries"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM log_entries WHERE 1=1"
+        params = []
+        
+        if level:
+            query += " AND level = ?"
+            params.append(level.upper())
+        if component:
+            query += " AND component = ?"
+            params.append(component)
+        if since:
+            query += " AND timestamp >= ?"
+            params.append(since)
+        if until:
+            query += " AND timestamp <= ?"
+            params.append(until)
+        if search:
+            query += " AND (message LIKE ? OR raw_line LIKE ?)"
+            params.extend([f"%{search}%", f"%{search}%"])
+        
+        query += " ORDER BY timestamp DESC LIMIT ? OFFSET ?"
+        params.extend([limit, offset])
+        
+        c.execute(query, params)
+        return [dict(r) for r in c.fetchall()]
+
+    def get_stats(self, hours=24):
+        """Get log statistics"""
+        since = (datetime.now() - timedelta(hours=hours)).isoformat()
+        c = self.conn.cursor()
+        
+        # Total count
+        c.execute("SELECT COUNT(*) FROM log_entries WHERE timestamp >= ?", (since,))
+        total = c.fetchone()[0]
+        
+        # By level
+        c.execute("""
+            SELECT level, COUNT(*) as count 
+            FROM log_entries WHERE timestamp >= ? 
+            GROUP BY level ORDER BY count DESC
+        """, (since,))
+        by_level = {r[0]: r[1] for r in c.fetchall()}
+        
+        # By component
+        c.execute("""
+            SELECT component, COUNT(*) as count 
+            FROM log_entries WHERE timestamp >= ? 
+            GROUP BY component ORDER BY count DESC
+        """, (since,))
+        by_component = {r[0]: r[1] for r in c.fetchall()}
+        
+        # Error rate
+        error_count = sum(v for k, v in by_level.items() if k in ('ERROR', 'CRITICAL', 'FATAL'))
+        error_rate = (error_count / total * 100) if total > 0 else 0
+        
+        # Hourly distribution
+        c.execute("""
+            SELECT strftime('%H', timestamp) as hour, COUNT(*) as count
+            FROM log_entries WHERE timestamp >= ?
+            GROUP BY hour ORDER BY hour
+        """, (since,))
+        hourly = {r[0]: r[1] for r in c.fetchall()}
+        
+        return {
+            'total': total,
+            'by_level': by_level,
+            'by_component': by_component,
+            'error_rate': round(error_rate, 2),
+            'hourly': hourly,
+            'period_hours': hours
+        }
+
+    def search_errors(self, hours=24, limit=50):
+        """Find error patterns"""
+        since = (datetime.now() - timedelta(hours=hours)).isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            SELECT message, COUNT(*) as count, MIN(timestamp) as first_seen, MAX(timestamp) as last_seen
+            FROM log_entries 
+            WHERE timestamp >= ? AND level IN ('ERROR', 'CRITICAL', 'FATAL')
+            GROUP BY message ORDER BY count DESC LIMIT ?
+        """, (since, limit))
+        return [dict(r) for r in c.fetchall()]
+
+    def get_component_timeline(self, component, hours=24, bucket_minutes=5):
+        """Get timeline for a specific component"""
+        since = (datetime.now() - timedelta(hours=hours)).isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            SELECT 
+                strftime('%Y-%m-%d %H:%M', timestamp) as bucket,
+                level,
+                COUNT(*) as count
+            FROM log_entries 
+            WHERE timestamp >= ? AND component = ?
+            GROUP BY bucket, level ORDER BY bucket
+        """, (since, component))
+        return [dict(r) for r in c.fetchall()]
+
+    def export_logs(self, output_file, format='json', **filters):
+        """Export logs to file"""
+        logs = self.query_logs(limit=10000, **filters)
+        if format == 'json':
+            with open(output_file, 'w') as f:
+                json.dump(logs, f, indent=2)
+        elif format == 'csv':
+            import csv
+            with open(output_file, 'w', newline='') as f:
+                if logs:
+                    writer = csv.DictWriter(f, fieldnames=logs[0].keys())
+                    writer.writeheader()
+                    writer.writerows(logs)
+        return len(logs)
+
+def main():
+    parser = argparse.ArgumentParser(description='FreeLLMAPI Log Aggregator')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+
+    ingest = subparsers.add_parser('ingest', help='Ingest log files')
+    ingest.add_argument('--hours', type=int, default=24, help='Hours back to ingest')
+    ingest.add_argument('--file', help='Specific file to ingest')
+
+    query = subparsers.add_parser('query', help='Query logs')
+    query.add_argument('--level', help='Filter by level')
+    query.add_argument('--component', help='Filter by component')
+    query.add_argument('--since', help='Since timestamp (ISO)')
+    query.add_argument('--until', help='Until timestamp (ISO)')
+    query.add_argument('--search', help='Search in message')
+    query.add_argument('--limit', type=int, default=50)
+    query.add_argument('--offset', type=int, default=0)
+    query.add_argument('--format', choices=['json', 'table'], default='table')
+
+    stats = subparsers.add_parser('stats', help='Show log statistics')
+    stats.add_argument('--hours', type=int, default=24)
+
+    errors = subparsers.add_parser('errors', help='Show error patterns')
+    errors.add_argument('--hours', type=int, default=24)
+    errors.add_argument('--limit', type=int, default=50)
+
+    timeline = subparsers.add_parser('timeline', help='Component timeline')
+    timeline.add_argument('component', help='Component name')
+    timeline.add_argument('--hours', type=int, default=24)
+
+    export = subparsers.add_parser('export', help='Export logs')
+    export.add_argument('output', help='Output file')
+    export.add_argument('--format', choices=['json', 'csv'], default='json')
+    export.add_argument('--level')
+    export.add_argument('--component')
+    export.add_argument('--since')
+    export.add_argument('--until')
+    export.add_argument('--search')
+    export.add_argument('--hours', type=int, default=24)
+
+    args = parser.parse_args()
+    aggregator = LogAggregator()
+
+    if args.command == 'ingest':
+        if args.file:
+            count = aggregator.ingest_log_file(args.file)
+            print(f"Ingested {count} lines from {args.file}")
+        else:
+            print(f"Ingesting logs from last {args.hours} hours...")
+            total = aggregator.ingest_all_logs(args.hours)
+            print(f"Total: {total} lines ingested")
+
+    elif args.command == 'query':
+        logs = aggregator.query_logs(
+            level=args.level, component=args.component,
+            since=args.since, until=args.until,
+            search=args.search, limit=args.limit, offset=args.offset
+        )
+        if args.format == 'json':
+            print(json.dumps(logs, indent=2))
+        else:
+            for log in logs:
+                ts = log['timestamp'][:19].replace('T', ' ')
+                print(f"[{ts}] [{log['level']:8}] [{log['component']:20}] {log['message'][:100]}")
+
+    elif args.command == 'stats':
+        stats = aggregator.get_stats(args.hours)
+        print(f"\nLog Statistics (Last {stats['period_hours']} hours)")
+        print(f"{'='*50}")
+        print(f"Total Entries: {stats['total']:,}")
+        print(f"Error Rate:    {stats['error_rate']}%")
+        print(f"\nBy Level:")
+        for level, count in stats['by_level'].items():
+            print(f"  {level:12} {count:>8}")
+        print(f"\nBy Component:")
+        for comp, count in list(stats['by_component'].items())[:10]:
+            print(f"  {comp:20} {count:>8}")
+        print(f"\nHourly Distribution:")
+        for hour in range(24):
+            h = f"{hour:02d}"
+            count = stats['hourly'].get(h, 0)
+            bar = '█' * min(count // 10, 50)
+            print(f"  {h}:00 {count:>5} {bar}")
+
+    elif args.command == 'errors':
+        errors = aggregator.search_errors(args.hours, args.limit)
+        print(f"\nTop Errors (Last {args.hours} hours)")
+        print(f"{'='*80}")
+        for i, err in enumerate(errors, 1):
+            print(f"{i:2}. [{err['count']:4}x] {err['first_seen'][:19]} - {err['last_seen'][:19]}")
+            print(f"    {err['message'][:120]}")
+
+    elif args.command == 'timeline':
+        timeline = aggregator.get_component_timeline(args.component, args.hours)
+        print(f"\nTimeline for {args.component} (Last {args.hours} hours)")
+        print(f"{'='*60}")
+        for entry in timeline:
+            levels = entry['level']
+            count = entry['count']
+            print(f"  {entry['bucket']} [{levels}] {count}")
+
+    elif args.command == 'export':
+        since = args.since or (datetime.now() - timedelta(hours=args.hours)).isoformat()
+        count = aggregator.export_logs(
+            args.output, args.format,
+            level=args.level, component=args.component,
+            since=since, until=args.until, search=args.search
+        )
+        print(f"Exported {count} entries to {args.output}")
+
+if __name__ == '__main__':
+    main()

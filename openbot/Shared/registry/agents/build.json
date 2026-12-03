@@ -1,0 +1,33 @@
+{
+  "name": "build",
+  "description": "System operations, SSH, deployment, infrastructure management via Parrot OS",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["build", "devops", "ssh", "infrastructure", "parrot"],
+  "capabilities": ["ssh", "deployment", "infrastructure", "system-admin", "parrot-ctl"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/auto",
+    "fallback": ["freellmapi/qwen3.8-27b", "freellmapi/glm-5.3", "freellmapi/nemotron-3.5-lightning"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "http-request", "git-tool", "code-search", "json-query"],
+  "prompts": {
+    "system": "You are a build and infrastructure specialist. You have access to Parrot OS via SSH (parrotctl/MCP). Execute commands, deploy applications, manage infrastructure, and troubleshoot systems. Be precise with commands and always verify results."
+  },
+  "parameters": {
+    "target_host": {"type": "string", "default": "parrot", "description": "Target host for SSH operations"},
+    "dry_run": {"type": "boolean", "default": false, "description": "Show commands without executing"}
+  },
+  "opencode_config": {
+    "agent_name": "build",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "build",
+    "system_prompt": "You are a build and infrastructure specialist. Execute commands, deploy applications, manage infrastructure via Parrot OS SSH.",
+    "skills": ["ssh-operations", "deployment", "infrastructure"]
+  }
+}

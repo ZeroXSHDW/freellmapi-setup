@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# freellmapi-provider-score - Provider health scoring and smart routing
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+CONFIG_FILE = os.path.expanduser('~/.config/freellmapi/provider-scores.json')
+
+DEFAULT_WEIGHTS = {
+    'success_rate': 0.30,
+    'latency': 0.20,
+    'rate_limit_rate': 0.20,
+    'availability': 0.15,
+    'cost_efficiency': 0.10,
+    'tool_support': 0.05
+}
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            return json.load(f)
+    return {'weights': DEFAULT_WEIGHTS, 'custom_scores': {}}
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=2)
+
+def calculate_provider_scores(hours=168):  # 7 days
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    
+    c.execute("""
+        SELECT 
+            platform,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as rate_limited,
+            AVG(CASE WHEN status='success' THEN latency_ms END) as avg_latency,
+            MIN(CASE WHEN status='success' THEN latency_ms END) as min_latency,
+            MAX(CASE WHEN status='success' THEN latency_ms END) as max_latency,
+            COUNT(DISTINCT requested_model) as models_served
+        FROM requests 
+        WHERE created_at > ? AND platform IS NOT NULL
+        GROUP BY platform
+        HAVING total >= 2
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    if not rows:
+        return {}
+    
+    # Get min/max for normalization
+    latencies = [r[5] for r in rows if r[5] is not None]
+    min_lat = min(latencies) if latencies else 1000
+    max_lat = max(latencies) if latencies else 30000
+    
+    scores = {}
+    for row in rows:
+        platform, total, success, rate_limited, avg_lat, min_lat_m, max_lat_m, models_served = row
+        
+        success_rate = (success / total * 100) if total > 0 else 0
+        rate_limit_rate = (rate_limited / total * 100) if total > 0 else 0
+        avg_latency = avg_lat if avg_lat else 15000
+        
+        # Normalize latency (lower is better)
+        if max_lat > min_lat:
+            latency_score = 100 * (1 - (avg_latency - min_lat) / (max_lat - min_lat))
+        else:
+            latency_score = 50
+        
+        # Availability (models served / total unique models in system)
+        availability_score = min(100, models_served * 10)
+        
+        # Cost efficiency (free providers get bonus)
+        free_providers = {'electronhub', 'cloudflare', 'groq', 'ovh', 'blaze', 'router9', 'pollinations', 'huggingface'}
+        cost_score = 80 if platform.lower() in free_providers else 40
+        
+        # Tool support (from gateway)
+        tool_score = 50  # default
+        
+        # Weighted composite
+        weights = DEFAULT_WEIGHTS
+        composite = (
+            success_rate * weights['success_rate'] +
+            latency_score * weights['latency'] +
+            (100 - rate_limit_rate) * weights['rate_limit_rate'] +
+            availability_score * weights['availability'] +
+            cost_score * weights['cost_efficiency'] +
+            tool_score * weights['tool_support']
+        )
+        
+        scores[platform] = {
+            'composite': round(composite, 1),
+            'success_rate': round(success_rate, 1),
+            'rate_limit_rate': round(rate_limit_rate, 1),
+            'avg_latency': round(avg_latency),
+            'models_served': models_served,
+            'total_requests': total,
+            'components': {
+                'success_rate': round(success_rate * weights['success_rate'], 1),
+                'latency': round(latency_score * weights['latency'], 1),
+                'rate_limit': round((100 - rate_limit_rate) * weights['rate_limit_rate'], 1),
+                'availability': round(availability_score * weights['availability'], 1),
+                'cost': round(cost_score * weights['cost_efficiency'], 1),
+                'tools': round(tool_score * weights['tool_support'], 1)
+            }
+        }
+    
+    return scores
+
+def get_smart_routing(model=None, task=None):
+    """Get smart routing recommendations based on scores"""
+    scores = calculate_provider_scores()
+    if not scores:
+        return []
+    
+    # Sort by composite score
+    sorted_providers = sorted(scores.items(), key=lambda x: -x[1]['composite'])
+    
+    # Filter by model if specified
+    if model:
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("""
+            SELECT DISTINCT platform FROM requests 
+            WHERE requested_model = ? AND status = 'success'
+            AND created_at > datetime('now', '-7 days')
+        """, (model,))
+        valid_providers = {r[0] for r in c.fetchall()}
+        conn.close()
+        
+        if valid_providers:
+            sorted_providers = [(p, s) for p, s in sorted_providers if p in valid_providers]
+    
+    return sorted_providers
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Provider health scoring')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    subparsers.add_parser('score', help='Show provider scores')
+    subparsers.add_parser('routing', help='Get smart routing recommendations')
+    
+    route_parser = subparsers.add_parser('route', help='Get best provider for model/task')
+    route_parser.add_argument('--model', help='Model name')
+    route_parser.add_argument('--task', choices=['fast', 'reasoning', 'coding', 'vision'], help='Task type')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'score':
+        scores = calculate_provider_scores()
+        if not scores:
+            print("Insufficient data (need at least 2 requests per provider)")
+            return
+        
+        print(f"{'Provider':<20} {'Score':>6} {'Success%':>8} {'RL%':>7} {'Latency':>8} {'Models':>6} {'Reqs':>6}")
+        print("-" * 75)
+        for provider, data in sorted(scores.items(), key=lambda x: -x[1]['composite']):
+            print(f"{provider:<20} {data['composite']:>6.1f} {data['success_rate']:>7.1f}% {data['rate_limit_rate']:>6.1f}% {data['avg_latency']:>7}ms {data['models_served']:>6} {data['total_requests']:>6}")
+        
+        print("\nComponent breakdown for top 3:")
+        for provider, data in sorted(scores.items(), key=lambda x: -x[1]['composite'])[:3]:
+            print(f"\n  {provider}:")
+            for comp, val in data['components'].items():
+                print(f"    {comp}: {val}")
+                
+    elif args.command == 'routing':
+        sorted_providers = get_smart_routing()
+        print("Smart routing order (best to worst):")
+        for i, (provider, data) in enumerate(sorted_providers, 1):
+            print(f"  {i}. {provider} (score: {data['composite']}, success: {data['success_rate']}%, latency: {data['avg_latency']}ms)")
+            
+    elif args.command == 'route':
+        sorted_providers = get_smart_routing(args.model)
+        if sorted_providers:
+            best = sorted_providers[0]
+            print(f"Best provider for {args.model or 'any model'}: {best[0]} (score: {best[1]['composite']})")
+            print("Fallback chain:")
+            for i, (p, d) in enumerate(sorted_providers[:5], 1):
+                print(f"  {i}. {p} (score: {d['composite']}, success: {d['success_rate']}%)")
+        else:
+            print("No routing data available")
+
+if __name__ == '__main__':
+    main()

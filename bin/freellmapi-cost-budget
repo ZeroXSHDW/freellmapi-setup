@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# freellmapi-cost-budget - Cost budget monitoring and alerts
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+CONFIG_FILE = os.path.expanduser('~/.config/freellmapi/cost-budget.json')
+
+DEFAULT_CONFIG = {
+    'daily_budget_usd': 10.00,
+    'monthly_budget_usd': 200.00,
+    'alert_thresholds': {
+        'daily_warning': 0.5,
+        'daily_critical': 0.8,
+        'monthly_warning': 0.5,
+        'monthly_critical': 0.8
+    },
+    'per_model_limits': {},
+    'enabled': True
+}
+
+COSTS_PER_MILLION = {
+    'gpt-4o': {'input': 2.50, 'output': 10.00},
+    'gpt-4o-mini': {'input': 0.15, 'output': 0.60},
+    'claude-sonnet-4-5': {'input': 3.00, 'output': 15.00},
+    'claude-haiku-4-5': {'input': 0.25, 'output': 1.25},
+    'gemini-2.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.8-flash': {'input': 0.00, 'output': 0.00},
+    'nemotron-3.5-lightning': {'input': 0.00, 'output': 0.00},
+    'qwen3.8-27b': {'input': 0.00, 'output': 0.00},
+    'llama-3.3-70b': {'input': 0.00, 'output': 0.00},
+    'glm-5.3': {'input': 0.00, 'output': 0.00},
+    'gpt-oss-20b': {'input': 0.00, 'output': 0.00},
+    'mistral-small-3.2-24b': {'input': 0.00, 'output': 0.00},
+}
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            config = json.load(f)
+            # Merge with defaults
+            for key, val in DEFAULT_CONFIG.items():
+                if key not in config:
+                    config[key] = val
+            return config
+    return DEFAULT_CONFIG.copy()
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=2)
+
+def get_cost(model):
+    return COSTS_PER_MILLION.get(model, {'input': 0, 'output': 0})
+
+def calculate_costs(since_hours=24):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=since_hours)
+    c.execute("""
+        SELECT requested_model, platform, 
+               SUM(input_tokens) as input_tokens,
+               SUM(output_tokens) as output_tokens
+        FROM requests 
+        WHERE created_at > ? AND status = 'success' AND requested_model IS NOT NULL
+        GROUP BY requested_model, platform
+    """, (since.isoformat(),))
+    rows = c.fetchall()
+    conn.close()
+    
+    total = 0
+    by_model = {}
+    for model, provider, in_tok, out_tok in rows:
+        cost_config = get_cost(model)
+        cost = (in_tok * cost_config['input'] + out_tok * cost_config['output']) / 1_000_000
+        total += cost
+        if model not in by_model:
+            by_model[model] = {'cost': 0, 'input_tokens': 0, 'output_tokens': 0, 'providers': {}}
+        by_model[model]['cost'] += cost
+        by_model[model]['input_tokens'] += in_tok
+        by_model[model]['output_tokens'] += out_tok
+        by_model[model]['providers'][provider] = by_model[model]['providers'].get(provider, 0) + cost
+    
+    return total, by_model
+
+def check_budget():
+    config = load_config()
+    if not config.get('enabled', True):
+        return {'ok': True, 'message': 'Budget monitoring disabled'}
+    
+    daily_cost, daily_by_model = calculate_costs(24)
+    monthly_cost, monthly_by_model = calculate_costs(24 * 30)
+    
+    daily_budget = config['daily_budget_usd']
+    monthly_budget = config['monthly_budget_usd']
+    
+    daily_pct = daily_cost / daily_budget if daily_budget > 0 else 0
+    monthly_pct = monthly_cost / monthly_budget if monthly_budget > 0 else 0
+    
+    alerts = []
+    
+    # Daily budget
+    if daily_pct >= config['alert_thresholds']['daily_critical']:
+        alerts.append({
+            'type': 'cost_budget',
+            'severity': 'critical',
+            'title': 'Daily Cost Budget Critical',
+            'message': f'Daily cost ${daily_cost:.2f} exceeds {config["alert_thresholds"]["daily_critical"]*100:.0f}% of budget ${daily_budget:.2f}',
+            'data': {'period': 'daily', 'cost': daily_cost, 'budget': daily_budget, 'percentage': daily_pct}
+        })
+    elif daily_pct >= config['alert_thresholds']['daily_warning']:
+        alerts.append({
+            'type': 'cost_budget',
+            'severity': 'warning',
+            'title': 'Daily Cost Budget Warning',
+            'message': f'Daily cost ${daily_cost:.2f} exceeds {config["alert_thresholds"]["daily_warning"]*100:.0f}% of budget ${daily_budget:.2f}',
+            'data': {'period': 'daily', 'cost': daily_cost, 'budget': daily_budget, 'percentage': daily_pct}
+        })
+    
+    # Monthly budget
+    if monthly_pct >= config['alert_thresholds']['monthly_critical']:
+        alerts.append({
+            'type': 'cost_budget',
+            'severity': 'critical',
+            'title': 'Monthly Cost Budget Critical',
+            'message': f'Monthly cost ${monthly_cost:.2f} exceeds {config["alert_thresholds"]["monthly_critical"]*100:.0f}% of budget ${monthly_budget:.2f}',
+            'data': {'period': 'monthly', 'cost': monthly_cost, 'budget': monthly_budget, 'percentage': monthly_pct}
+        })
+    elif monthly_pct >= config['alert_thresholds']['monthly_warning']:
+        alerts.append({
+            'type': 'cost_budget',
+            'severity': 'warning',
+            'title': 'Monthly Cost Budget Warning',
+            'message': f'Monthly cost ${monthly_cost:.2f} exceeds {config["alert_thresholds"]["monthly_warning"]*100:.0f}% of budget ${monthly_budget:.2f}',
+            'data': {'period': 'monthly', 'cost': monthly_cost, 'budget': monthly_budget, 'percentage': monthly_pct}
+        })
+    
+    # Per-model limits
+    for model, limit in config.get('per_model_limits', {}).items():
+        if model in daily_by_model:
+            model_cost = daily_by_model[model]['cost']
+            if model_cost >= limit:
+                alerts.append({
+                    'type': 'cost_budget',
+                    'severity': 'critical',
+                    'title': f'Model Cost Limit Exceeded: {model}',
+                    'message': f'Model {model} daily cost ${model_cost:.2f} exceeds limit ${limit:.2f}',
+                    'data': {'model': model, 'cost': model_cost, 'limit': limit, 'period': 'daily'}
+                })
+    
+    return {
+        'ok': len(alerts) == 0,
+        'daily_cost': daily_cost,
+        'daily_budget': daily_budget,
+        'daily_percentage': daily_pct,
+        'monthly_cost': monthly_cost,
+        'monthly_budget': monthly_budget,
+        'monthly_percentage': monthly_pct,
+        'by_model': daily_by_model,
+        'alerts': alerts
+    }
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='freellmapi cost budget monitor')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    subparsers.add_parser('check', help='Check budget status')
+    subparsers.add_parser('report', help='Show detailed cost report')
+    
+    set_parser = subparsers.add_parser('set', help='Set budget')
+    set_parser.add_argument('--daily', type=float, help='Daily budget USD')
+    set_parser.add_argument('--monthly', type=float, help='Monthly budget USD')
+    set_parser.add_argument('--daily-warning', type=float, help='Daily warning threshold (0-1)')
+    set_parser.add_argument('--daily-critical', type=float, help='Daily critical threshold (0-1)')
+    set_parser.add_argument('--monthly-warning', type=float, help='Monthly warning threshold (0-1)')
+    set_parser.add_argument('--monthly-critical', type=float, help='Monthly critical threshold (0-1)')
+    set_parser.add_argument('--enable', action='store_true', help='Enable budget monitoring')
+    set_parser.add_argument('--disable', action='store_true', help='Disable budget monitoring')
+    set_parser.add_argument('--model-limit', nargs=2, metavar=('MODEL', 'LIMIT'), help='Set per-model daily limit')
+    
+    subparsers.add_parser('reset', help='Reset to defaults')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'check':
+        result = check_budget()
+        if result['ok']:
+            print(f"✓ Budget OK")
+        else:
+            print(f"✗ Budget Alerts:")
+            for alert in result['alerts']:
+                print(f"  [{alert['severity'].upper()}] {alert['title']}: {alert['message']}")
+        print(f"Daily: ${result['daily_cost']:.4f} / ${result['daily_budget']:.2f} ({result['daily_percentage']*100:.1f}%)")
+        print(f"Monthly: ${result['monthly_cost']:.4f} / ${result['monthly_budget']:.2f} ({result['monthly_percentage']*100:.1f}%)")
+        if result['alerts']:
+            sys.exit(1)
+            
+    elif args.command == 'report':
+        result = check_budget()
+        print(f"\n=== Cost Report ===")
+        print(f"Daily: ${result['daily_cost']:.4f} / ${result['daily_budget']:.2f} ({result['daily_percentage']*100:.1f}%)")
+        print(f"Monthly: ${result['monthly_cost']:.4f} / ${result['monthly_budget']:.2f} ({result['monthly_percentage']*100:.1f}%)")
+        print(f"\nBy Model (24h):")
+        for model, data in sorted(result['by_model'].items(), key=lambda x: -x[1]['cost']):
+            print(f"  {model}: ${data['cost']:.6f} ({data['input_tokens']:,} in / {data['output_tokens']:,} out)")
+            for provider, cost in data['providers'].items():
+                print(f"    {provider}: ${cost:.6f}")
+        
+    elif args.command == 'set':
+        config = load_config()
+        if args.daily is not None:
+            config['daily_budget_usd'] = args.daily
+        if args.monthly is not None:
+            config['monthly_budget_usd'] = args.monthly
+        if args.daily_warning is not None:
+            config['alert_thresholds']['daily_warning'] = args.daily_warning
+        if args.daily_critical is not None:
+            config['alert_thresholds']['daily_critical'] = args.daily_critical
+        if args.monthly_warning is not None:
+            config['alert_thresholds']['monthly_warning'] = args.monthly_warning
+        if args.monthly_critical is not None:
+            config['alert_thresholds']['monthly_critical'] = args.monthly_critical
+        if args.enable:
+            config['enabled'] = True
+        if args.disable:
+            config['enabled'] = False
+        if args.model_limit:
+            model, limit = args.model_limit
+            config.setdefault('per_model_limits', {})[model] = float(limit)
+        save_config(config)
+        print("Budget config updated")
+        
+    elif args.command == 'reset':
+        save_config(DEFAULT_CONFIG)
+        print("Budget config reset to defaults")
+
+if __name__ == '__main__':
+    main()

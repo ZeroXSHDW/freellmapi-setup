@@ -1,0 +1,236 @@
+name: advanced-feature-dev
+description: Advanced feature development with conditionals, loops, parallel branches, and checkpoints
+version: "2.0"
+timeout: 7200
+retry:
+  max_attempts: 3
+  delay: 10
+  backoff: exponential
+
+params:
+  - name: spec
+    required: true
+    description: Feature specification
+  - name: language
+    required: false
+    default: "python"
+    description: Implementation language
+  - name: include_tests
+    required: false
+    default: "true"
+    description: Generate tests
+  - name: include_docs
+    required: false
+    default: "true"
+    description: Generate documentation
+  - name: review_depth
+    required: false
+    default: "comprehensive"
+    description: Review depth (basic, comprehensive, security)
+
+steps:
+  # Phase 1: Planning
+  - id: plan
+    agent: planner
+    prompt: |
+      Create a detailed implementation plan for:
+      {{spec}}
+      
+      Language: {{language}}
+      Include tests: {{include_tests}}
+      Include docs: {{include_docs}}
+      Review depth: {{review_depth}}
+      
+      Output structured plan with: architecture, components, APIs, data models, timeline, risks.
+    output: plan
+    checkpoint: true
+
+  - id: architecture_review
+    agent: architect
+    prompt: |
+      Review the implementation plan for architectural soundness:
+      {{plan}}
+      
+      Focus on: scalability, maintainability, patterns, trade-offs, technology choices.
+      Provide specific recommendations and risk mitigations.
+    output: architecture_review
+    when: "{{review_depth}} != 'basic'"
+
+  # Phase 2: Design (parallel branches)
+  - id: design_phase
+    parallel:
+      - id: api_design
+        agent: architect
+        prompt: |
+          Design the API layer based on:
+          Plan: {{plan}}
+          Architecture Review: {{architecture_review}}
+          
+          Create: OpenAPI spec, endpoint definitions, request/response schemas, auth strategy.
+        output: api_design
+      
+      - id: data_design
+        agent: architect
+        prompt: |
+          Design the data layer based on:
+          Plan: {{plan}}
+          
+          Create: Database schema, entity relationships, migration strategy, indexing plan.
+        output: data_design
+      
+      - id: infra_design
+        agent: architect
+        prompt: |
+          Design infrastructure for:
+          Plan: {{plan}}
+          
+          Create: Deployment architecture, CI/CD pipeline, monitoring, scaling strategy.
+        output: infra_design
+
+  - id: design_synthesis
+    agent: synthesizer
+    prompt: |
+      Synthesize the design documents into a cohesive specification:
+      
+      API Design: {{api_design}}
+      Data Design: {{data_design}}
+      Infrastructure Design: {{infra_design}}
+      
+      Create unified design document with cross-references and integration points.
+    output: unified_design
+    checkpoint: true
+
+  # Phase 3: Implementation (foreach loop for components)
+  - id: identify_components
+    agent: planner
+    prompt: |
+      Based on the unified design, identify discrete implementation components:
+      {{unified_design}}
+      
+      Output as a JSON array of components with: name, description, dependencies, priority.
+    output: components_list
+
+  - id: implement_components
+    agent: coder
+    foreach: "{{components_list}}"
+    as: "component"
+    prompt: |
+      Implement component: {{component.name}}
+      
+      Description: {{component.description}}
+      Dependencies: {{component.dependencies}}
+      Priority: {{component.priority}}
+      
+      Language: {{language}}
+      Design context: {{unified_design}}
+      
+      Write production-ready code with error handling, logging, and following best practices.
+    output: implementation_results
+    continue_on_error: true
+    timeout: 600
+
+  # Phase 4: Testing (conditional)
+  - id: generate_tests
+    agent: tester
+    prompt: |
+      Generate comprehensive tests for the implementation:
+      {{implementation_results}}
+      
+      Include: unit tests, integration tests, edge cases, performance tests.
+      Language: {{language}}
+      Framework suggestions based on language.
+    output: test_suite
+    when: "{{include_tests}} == 'true'"
+
+  - id: run_tests
+    agent: executor
+    prompt: |
+      Execute the test suite and report results:
+      {{test_suite}}
+      
+      Run tests, capture output, identify failures, suggest fixes.
+    output: test_results
+    when: "{{include_tests}} == 'true'"
+    continue_on_error: true
+
+  # Phase 5: Code Review (with loop for iterations)
+  - id: review_iteration
+    agent: reviewer
+    foreach: "{{implementation_results}}"
+    as: "impl"
+    prompt: |
+      Review implementation: {{impl.component}}
+      
+      Code: {{impl.output}}
+      Design: {{unified_design}}
+      Test Results: {{test_results}}
+      
+      Focus: {{review_depth}}
+      Provide: issues found, severity, suggested fixes with code examples.
+    output: review_findings
+    when: "{{review_depth}} != 'basic'"
+
+  - id: apply_fixes
+    agent: coder
+    prompt: |
+      Apply fixes based on review findings:
+      {{review_findings}}
+      Original Implementation: {{implementation_results}}
+      
+      Fix all critical and high issues. Improve code quality.
+    output: fixed_implementation
+    when: "{{review_depth}} != 'basic'"
+    checkpoint: true
+
+  # Phase 6: Documentation (conditional)
+  - id: generate_docs
+    agent: documenter
+    prompt: |
+      Generate documentation for the feature:
+      Spec: {{spec}}
+      Design: {{unified_design}}
+      Implementation: {{fixed_implementation}}
+      Tests: {{test_results}}
+      
+      Create: README, API docs, usage examples, architecture diagrams (mermaid).
+    output: documentation
+    when: "{{include_docs}} == 'true'"
+
+  # Phase 7: Security Audit (conditional)
+  - id: security_audit
+    agent: critic
+    prompt: |
+      Perform security audit on:
+      Implementation: {{fixed_implementation}}
+      Design: {{unified_design}}
+      Dependencies: (analyze from code)
+      
+      Check: OWASP Top 10, injection, auth, data exposure, crypto, logging.
+      Provide: findings, severity, remediation.
+    output: security_findings
+    when: "{{review_depth}} == 'security'"
+
+  # Phase 8: Final Synthesis
+  - id: final_report
+    agent: synthesizer
+    prompt: |
+      Create final delivery report:
+      
+      Specification: {{spec}}
+      Design: {{unified_design}}
+      Implementation: {{fixed_implementation}}
+      Tests: {{test_results}}
+      Review: {{review_findings}}
+      Security: {{security_findings}}
+      Documentation: {{documentation}}
+      
+      Include: summary, deliverables, known issues, future improvements, deployment guide.
+    output: final_delivery
+    checkpoint: true
+
+outputs:
+  - final_delivery
+  - fixed_implementation
+  - test_results
+  - documentation
+  - security_findings

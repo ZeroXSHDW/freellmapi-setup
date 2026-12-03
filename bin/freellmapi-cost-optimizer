@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# freellmapi-cost-optimizer - Cost optimization engine
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+CONFIG_FILE = os.path.expanduser('~/.config/freellmapi/cost-optimizer.json')
+
+MODEL_COSTS = {
+    # Cost per 1M tokens (USD)
+    'gpt-4o': {'input': 2.50, 'output': 10.00},
+    'gpt-4o-mini': {'input': 0.15, 'output': 0.60},
+    'claude-sonnet-4-5': {'input': 3.00, 'output': 15.00},
+    'claude-haiku-4-5': {'input': 0.25, 'output': 1.25},
+    'gemini-2.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.8-flash': {'input': 0.00, 'output': 0.00},
+    'nemotron-3.5-lightning': {'input': 0.00, 'output': 0.00},
+    'qwen3.8-27b': {'input': 0.00, 'output': 0.00},
+    'llama-3.3-70b': {'input': 0.00, 'output': 0.00},
+    'glm-5.3': {'input': 0.00, 'output': 0.00},
+    'gpt-oss-20b': {'input': 0.00, 'output': 0.00},
+    'gpt-oss-120b': {'input': 0.00, 'output': 0.00},
+    'mistral-small-3.2-24b': {'input': 0.00, 'output': 0.00},
+}
+
+DEFAULT_CONFIG = {
+    'optimization_mode': 'balanced',  # 'cost', 'performance', 'balanced'
+    'max_cost_per_request': 0.10,
+    'min_success_rate': 50,
+    'prefer_free': True,
+    'task_weights': {
+        'coding': {'performance': 0.7, 'cost': 0.3},
+        'reasoning': {'performance': 0.8, 'cost': 0.2},
+        'fast': {'performance': 0.3, 'cost': 0.7},
+        'vision': {'performance': 0.6, 'cost': 0.4},
+    }
+}
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            config = json.load(f)
+            for k, v in DEFAULT_CONFIG.items():
+                if k not in config:
+                    config[k] = v
+            return config
+    return DEFAULT_CONFIG.copy()
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=2)
+
+def get_model_performance(hours=168):
+    """Get performance metrics for all models"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    
+    c.execute("""
+        SELECT 
+            requested_model,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as rate_limited,
+            AVG(CASE WHEN status='success' THEN latency_ms END) as avg_latency,
+            SUM(input_tokens) as input_tokens,
+            SUM(output_tokens) as output_tokens
+        FROM requests 
+        WHERE created_at > ? AND requested_model IS NOT NULL
+        GROUP BY requested_model
+        HAVING total >= 2
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    perf = {}
+    for row in rows:
+        model, total, success, rate_limited, avg_lat, in_tok, out_tok = row
+        perf[model] = {
+            'requests': total,
+            'success_rate': round(success * 100.0 / total, 1) if total > 0 else 0,
+            'rate_limit_rate': round(rate_limited * 100.0 / total, 1) if total > 0 else 0,
+            'avg_latency': round(avg_lat) if avg_lat else None,
+            'input_tokens': in_tok or 0,
+            'output_tokens': out_tok or 0,
+        }
+    
+    return perf
+
+def estimate_cost(model, input_tokens=1000, output_tokens=500):
+    """Estimate cost for a request"""
+    costs = MODEL_COSTS.get(model, {'input': 0, 'output': 0})
+    return (input_tokens * costs['input'] + output_tokens * costs['output']) / 1_000_000
+
+def score_model(model, perf, task='balanced', config=None):
+    """Score a model for a specific task"""
+    if config is None:
+        config = load_config()
+    
+    if model not in perf:
+        return -999
+    
+    p = perf[model]
+    
+    # Hard filters
+    if p['success_rate'] < config['min_success_rate']:
+        return -999
+    
+    est_cost = estimate_cost(model)
+    if est_cost > config['max_cost_per_request']:
+        return -999
+    
+    weights = config['task_weights'].get(task, {'performance': 0.5, 'cost': 0.5})
+    
+    # Performance score (0-100)
+    perf_score = p['success_rate'] * 0.6
+    if p['avg_latency']:
+        # Normalize latency (lower is better)
+        perf_score += max(0, 40 - p['avg_latency'] / 500)
+    perf_score = min(100, perf_score)
+    
+    # Cost score (0-100, higher = cheaper)
+    cost_score = 100 if est_cost == 0 else max(0, 100 - est_cost * 1000)
+    
+    # Free tier bonus
+    if config['prefer_free'] and est_cost == 0:
+        cost_score += 20
+    
+    composite = perf_score * weights['performance'] + cost_score * weights['cost']
+    
+    return round(composite, 1)
+
+def recommend_model(task='balanced', top_n=5):
+    """Recommend best models for a task"""
+    perf = get_model_performance()
+    config = load_config()
+    
+    scored = []
+    for model, p in perf.items():
+        score = score_model(model, perf, task, config)
+        if score > -999:
+            est_cost = estimate_cost(model)
+            scored.append({
+                'model': model,
+                'score': score,
+                'success_rate': p['success_rate'],
+                'avg_latency': p['avg_latency'],
+                'est_cost_per_1k': round(est_cost * 1000, 4),
+                'rate_limit_rate': p['rate_limit_rate'],
+                'total_requests': p['requests']
+            })
+    
+    scored.sort(key=lambda x: -x['score'])
+    return scored[:top_n]
+
+def analyze_cost_savings():
+    """Analyze potential cost savings from optimization"""
+    perf = get_model_performance()
+    
+    # Current usage costs
+    total_cost = 0
+    total_requests = 0
+    by_model = {}
+    
+    for model, p in perf.items():
+        if p['success_rate'] > 0:
+            est_cost = estimate_cost(model, p['input_tokens'], p['output_tokens'])
+            total_cost += est_cost
+            total_requests += p['requests']
+            by_model[model] = {
+                'requests': p['requests'],
+                'cost': est_cost,
+                'success_rate': p['success_rate']
+            }
+    
+    # Optimal routing costs (always use cheapest successful model)
+    free_models = [m for m, p in perf.items() if p['success_rate'] > 50 and estimate_cost(m) == 0]
+    paid_models = [m for m, p in perf.items() if p['success_rate'] > 50 and estimate_cost(m) > 0]
+    
+    print("\n=== Cost Analysis ===")
+    print(f"Total requests (7d): {total_requests}")
+    print(f"Estimated cost (7d): ${total_cost:.4f}")
+    print(f"Avg cost/request: ${total_cost/total_requests*1000:.4f}" if total_requests > 0 else "N/A")
+    
+    print(f"\nFree models available: {len(free_models)}")
+    for m in free_models:
+        p = perf[m]
+        print(f"  {m}: {p['success_rate']}% success, {p['avg_latency']}ms avg")
+    
+    print(f"\nPaid models: {len(paid_models)}")
+    for m in paid_models:
+        p = perf[m]
+        cost = estimate_cost(m, p['input_tokens'], p['output_tokens'])
+        print(f"  {m}: ${cost:.6f}, {p['success_rate']}% success, {p['avg_latency']}ms avg")
+    
+    if free_models:
+        print(f"\n✅ Potential: Route all traffic to free models = $0 cost")
+    else:
+        print(f"\n⚠️  No free models with >50% success rate")
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Cost optimization engine')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    rec_parser = subparsers.add_parser('recommend', help='Recommend models for task')
+    rec_parser.add_argument('--task', choices=['coding', 'reasoning', 'fast', 'vision', 'balanced'], default='balanced')
+    rec_parser.add_argument('--top', type=int, default=5)
+    
+    subparsers.add_parser('analyze', help='Analyze cost savings')
+    
+    config_parser = subparsers.add_parser('config', help='Configure optimizer')
+    config_parser.add_argument('--mode', choices=['cost', 'performance', 'balanced'])
+    config_parser.add_argument('--max-cost', type=float, help='Max cost per request')
+    config_parser.add_argument('--min-success', type=float, help='Min success rate')
+    config_parser.add_argument('--prefer-free', action='store_true')
+    config_parser.add_argument('--no-prefer-free', action='store_false', dest='prefer_free')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'recommend':
+        results = recommend_model(args.task, args.top)
+        print(f"\n=== Top {len(results)} Models for {args.task} ===")
+        print(f"{'Rank':<5} {'Model':<25} {'Score':>6} {'Success%':>8} {'Latency':>8} {'Cost/1k':>10} {'RL%':>7}")
+        print("-" * 85)
+        for i, r in enumerate(results, 1):
+            lat = f"{r['avg_latency']}ms" if r['avg_latency'] else 'N/A'
+            print(f"{i:<5} {r['model']:<25} {r['score']:>6.1f} {r['success_rate']:>7.1f}% {lat:>8} ${r['est_cost_per_1k']:>9.4f} {r['rate_limit_rate']:>6.1f}%")
+            
+    elif args.command == 'analyze':
+        analyze_cost_savings()
+        
+    elif args.command == 'config':
+        config = load_config()
+        if args.mode:
+            config['optimization_mode'] = args.mode
+        if args.max_cost is not None:
+            config['max_cost_per_request'] = args.max_cost
+        if args.min_success is not None:
+            config['min_success_rate'] = args.min_success
+        if args.prefer_free is not None:
+            config['prefer_free'] = args.prefer_free
+        save_config(config)
+        print("Config updated:")
+        print(json.dumps(config, indent=2))
+
+if __name__ == '__main__':
+    main()

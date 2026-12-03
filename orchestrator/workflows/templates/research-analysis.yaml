@@ -1,0 +1,61 @@
+name: research-analysis
+version: "2.0.0"
+type: dag
+description: Multi-perspective research with synthesis
+params:
+  - name: topic
+    required: true
+    description: Research topic
+  - name: depth
+    required: false
+    default: "comprehensive"
+    description: Research depth
+  - name: perspectives
+    required: false
+    default: "3"
+    description: Number of research perspectives
+
+steps:
+  - id: research_1
+    agent: researcher
+    prompt: |
+      Research "{{topic}}" with {{depth}} depth.
+      Focus: current state, key players, technologies, trends, academic papers.
+      Provide sources and citations.
+    output: research1
+  
+  - id: research_2
+    agent: analyst
+    prompt: |
+      Analyze "{{topic}}" from technical perspective:
+      {{research1}}
+      
+      Focus: architecture, algorithms, performance, scalability, trade-offs.
+    output: research2
+  
+  - id: research_3
+    agent: critic
+    prompt: |
+      Critically evaluate the research:
+      {{research1}}
+      {{research2}}
+      
+      Identify: gaps, biases, unsupported claims, missing perspectives, risks.
+    output: critique
+  
+  - id: synthesize
+    agent: synthesizer
+    depends_on: [research_1, research_2, research_3]
+    prompt: |
+      Synthesize comprehensive report on "{{topic}}":
+      
+      Research 1: {{research1}}
+      Research 2: {{research2}}
+      Critique: {{critique}}
+      
+      Structure: Executive Summary, Key Findings, Technical Analysis, 
+      Risks & Mitigations, Recommendations, References.
+    output: final_report
+
+outputs:
+  - final_report

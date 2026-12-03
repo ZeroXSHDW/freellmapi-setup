@@ -1,0 +1,211 @@
+#!/bin/bash
+# freellmapi-perf - Model performance tracking and analysis
+
+DB="/tmp/freeapi.db"
+GATEWAY="http://localhost:3001"
+KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+show_model_stats() {
+    local days=${1:-7}
+    echo "📊 Model Performance (last $days days)"
+    echo "========================================"
+    
+    sqlite3 "$DB" "
+        SELECT 
+            requested_model as Model,
+            COUNT(*) as Requests,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as Success,
+            SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) as Failed,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as RateLimited,
+            ROUND(AVG(CASE WHEN status='success' THEN latency_ms END)) as AvgLatency,
+            ROUND(MIN(CASE WHEN status='success' THEN latency_ms END)) as MinLatency,
+            ROUND(MAX(CASE WHEN status='success' THEN latency_ms END)) as MaxLatency,
+            ROUND(
+                (SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) * 100.0) / COUNT(*), 1
+            ) as SuccessRate
+        FROM requests 
+        WHERE created_at > datetime('now', '-$days days')
+        AND requested_model IS NOT NULL
+        GROUP BY requested_model
+        HAVING Requests >= 3
+        ORDER BY Success DESC, AvgLatency ASC
+    " 2>/dev/null | column -t -s '|'
+}
+
+show_provider_stats() {
+    local days=${1:-7}
+    echo ""
+    echo "📊 Provider Performance (last $days days)"
+    echo "========================================="
+    
+    sqlite3 "$DB" "
+        SELECT 
+            platform as Provider,
+            COUNT(*) as Requests,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as Success,
+            SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) as Failed,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as RateLimited,
+            ROUND(AVG(CASE WHEN status='success' THEN latency_ms END)) as AvgLatency,
+            ROUND(
+                (SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) * 100.0) / COUNT(*), 1
+            ) as SuccessRate
+        FROM requests 
+        WHERE created_at > datetime('now', '-$days days')
+        AND platform IS NOT NULL
+        GROUP BY platform
+        HAVING Requests >= 3
+        ORDER BY SuccessRate DESC, AvgLatency ASC
+    " 2>/dev/null | column -t -s '|'
+}
+
+show_recent_errors() {
+    local limit=${1:-20}
+    echo ""
+    echo "🔴 Recent Errors (last $limit)"
+    echo "=============================="
+    
+    sqlite3 "$DB" "
+        SELECT 
+            datetime(created_at) as Time,
+            platform as Provider,
+            requested_model as Model,
+            error_type as Type,
+            SUBSTR(COALESCE(error, ''), 1, 80) as Error
+        FROM requests 
+        WHERE status != 'success'
+        ORDER BY created_at DESC
+        LIMIT $limit
+    " 2>/dev/null | column -t -s '|'
+}
+
+show_latency_distribution() {
+    local model=$1
+    if [ -z "$model" ]; then
+        echo "Usage: freellmapi-perf latency <model>"
+        return 1
+    fi
+    
+    echo "📈 Latency Distribution for $model"
+    echo "==================================="
+    
+    sqlite3 "$DB" "
+        SELECT 
+            CASE 
+                WHEN latency_ms < 1000 THEN '<1s'
+                WHEN latency_ms < 3000 THEN '1-3s'
+                WHEN latency_ms < 5000 THEN '3-5s'
+                WHEN latency_ms < 10000 THEN '5-10s'
+                WHEN latency_ms < 30000 THEN '10-30s'
+                ELSE '>30s'
+            END as Bucket,
+            COUNT(*) as Count
+        FROM requests 
+        WHERE requested_model = '$model'
+        AND status = 'success'
+        AND latency_ms > 0
+        GROUP BY Bucket
+        ORDER BY 
+            CASE Bucket
+                WHEN '<1s' THEN 1
+                WHEN '1-3s' THEN 2
+                WHEN '3-5s' THEN 3
+                WHEN '5-10s' THEN 4
+                WHEN '10-30s' THEN 5
+                ELSE 6
+            END
+    " 2>/dev/null | column -t -s '|'
+}
+
+show_hourly_stats() {
+    local days=${1:-1}
+    echo "📅 Hourly Request Volume (last $days day(s))"
+    echo "==========================================="
+    
+    sqlite3 "$DB" "
+        SELECT 
+            strftime('%Y-%m-%d %H:00', created_at) as Hour,
+            COUNT(*) as Requests,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as Success,
+            SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) as Failed
+        FROM requests 
+        WHERE created_at > datetime('now', '-$days days')
+        GROUP BY Hour
+        ORDER BY Hour DESC
+        LIMIT 48
+    " 2>/dev/null | column -t -s '|'
+}
+
+export_prometheus() {
+    local output="/tmp/freellmapi-model-metrics.prom"
+    echo "# HELP freellmapi_model_requests_total Total requests per model" > "$output"
+    echo "# TYPE freellmapi_model_requests_total counter" >> "$output"
+    echo "# HELP freellmapi_model_success_rate Success rate per model" >> "$output"
+    echo "# TYPE freellmapi_model_success_rate gauge" >> "$output"
+    echo "# HELP freellmapi_model_latency_avg Average latency per model (ms)" >> "$output"
+    echo "# TYPE freellmapi_model_latency_avg gauge" >> "$output"
+    
+    sqlite3 "$DB" "
+        SELECT 
+            requested_model,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            ROUND(AVG(CASE WHEN status='success' THEN latency_ms END)) as avg_lat
+        FROM requests 
+        WHERE created_at > datetime('now', '-1 day')
+        AND requested_model IS NOT NULL
+        GROUP BY requested_model
+        HAVING total >= 2
+    " 2>/dev/null | while IFS='|' read -r model total success avg_lat; do
+        sanitized=$(echo "$model" | sed 's/[^a-zA-Z0-9_]/_/g')
+        rate=$(echo "scale=4; $success * 100 / $total" | bc -l 2>/dev/null || echo "0")
+        echo "freellmapi_model_requests_total{model=\"$sanitized\"} $total" >> "$output"
+        echo "freellmapi_model_success_rate{model=\"$sanitized\"} $rate" >> "$output"
+        echo "freellmapi_model_latency_avg{model=\"$sanitized\"} $avg_lat" >> "$output"
+    done
+    
+    echo "✅ Metrics exported to $output"
+    echo "Add to prometheus.yml:"
+    echo "  - job_name: 'freellmapi-models'"
+    echo "    static_configs:"
+    echo "      - targets: ['host.docker.internal:9090']"
+    echo "    metrics_path: '/metrics/models'"
+}
+
+case "${1:-models}" in
+    models)
+        show_model_stats "${2:-7}"
+        ;;
+    providers)
+        show_provider_stats "${2:-7}"
+        ;;
+    errors)
+        show_recent_errors "${2:-20}"
+        ;;
+    latency)
+        show_latency_distribution "$2"
+        ;;
+    hourly)
+        show_hourly_stats "${2:-1}"
+        ;;
+    export)
+        export_prometheus
+        ;;
+    all)
+        show_model_stats "${2:-7}"
+        show_provider_stats "${2:-7}"
+        show_recent_errors "${3:-20}"
+        show_hourly_stats "${2:-1}"
+        ;;
+    *)
+        echo "Usage: freellmapi-perf {models|providers|errors|latency|hourly|export|all} [days|model|limit]"
+        echo ""
+        echo "Examples:"
+        echo "  freellmapi-perf models 7       # Model stats for 7 days"
+        echo "  freellmapi-perf providers 7    # Provider stats for 7 days"
+        echo "  freellmapi-perf errors 20      # Recent errors"
+        echo "  freellmapi-perf latency qwen3.8-27b  # Latency distribution for model"
+        echo "  freellmapi-perf hourly 1       # Hourly volume for 1 day"
+        echo "  freellmapi-perf export         # Export Prometheus metrics"
+        echo "  freellmapi-perf all 7          # All reports"
+        ;;
+esac

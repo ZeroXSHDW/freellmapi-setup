@@ -1,0 +1,147 @@
+#!/bin/bash
+# freellmapi-warm - Smart model warmup based on usage patterns
+
+GATEWAY="http://localhost:3001"
+KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+DB="/tmp/freeapi.db"
+STATE_FILE="/tmp/freellmapi-warm-state.json"
+
+# Get top models by recent usage
+get_top_models() {
+    sqlite3 "$DB" "
+        SELECT requested_model, COUNT(*) as cnt
+        FROM requests 
+        WHERE created_at > datetime('now', '-7 days')
+        AND status = 'success'
+        GROUP BY requested_model
+        ORDER BY cnt DESC
+        LIMIT 10;
+    " 2>/dev/null
+}
+
+# Get models that had cold starts recently
+get_cold_models() {
+    sqlite3 "$DB" "
+        SELECT requested_model, AVG(latency_ms) as avg_lat
+        FROM requests 
+        WHERE created_at > datetime('now', '-1 day')
+        AND latency_ms > 10000
+        GROUP BY requested_model
+        ORDER BY avg_lat DESC
+        LIMIT 5;
+    " 2>/dev/null
+}
+
+# Default priority models (fallback)
+DEFAULT_MODELS=(
+    "gpt-oss-20b"
+    "deepseek-v4-flash"
+    "qwen3.8-27b"
+    "glm-5.3-flash"
+    "gemini-2.5-flash"
+    "nemotron-3.5-lightning"
+    "qwen3-coder-30-a3b-instruct"
+    "qwen2.5-coder-32b-instruct"
+)
+
+warm_model() {
+    local model=$1
+    local timeout=${2:-30}
+    
+    echo -n "  Warming $model... "
+    START=$(python3 -c 'import time; print(int(time.time() * 1000))')
+    RESPONSE=$(curl -s --max-time "$timeout" -H "Authorization: Bearer $KEY" \
+        -X POST "$GATEWAY/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":5}" \
+        2>/dev/null)
+    END=$(python3 -c 'import time; print(int(time.time() * 1000))')
+    
+    if [ -n "$RESPONSE" ] && echo "$RESPONSE" | grep -q "choices"; then
+        LATENCY=$((END - START))
+        echo "✅ ${LATENCY}ms"
+        return 0
+    elif echo "$RESPONSE" | grep -qi "rate.limit\|429\|cooldown\|rate_limit_exceeded\|exhausted"; then
+        echo "⏭️  rate limited"
+        return 2
+    elif echo "$RESPONSE" | grep -q "error"; then
+        ERR=$(echo "$RESPONSE" | jq -r '.error.message // .error // "unknown"' 2>/dev/null)
+        echo "❌ $ERR"
+        return 1
+    else
+        echo "❌ failed (empty response)"
+        return 1
+    fi
+}
+
+main() {
+    echo "🔥 Smart Model Warmup"
+    echo "====================="
+    
+    # Build model list: top used + cold start models + defaults
+    MODELS=()
+    
+    # Add top used models
+    echo "📊 Analyzing usage patterns..."
+    TOP=$(get_top_models)
+    if [ -n "$TOP" ]; then
+        echo "$TOP" | while IFS='|' read -r model cnt; do
+            MODELS+=("$model")
+        done
+    fi
+    
+    # Add cold start models
+    COLD=$(get_cold_models)
+    if [ -n "$COLD" ]; then
+        echo "$COLD" | while IFS='|' read -r model lat; do
+            MODELS+=("$model")
+        done
+    fi
+    
+    # Add defaults
+    for m in "${DEFAULT_MODELS[@]}"; do
+        MODELS+=("$m")
+    done
+    
+    # Deduplicate
+    MODELS=($(printf "%s\n" "${MODELS[@]}" | sort -u))
+    
+    echo "📋 Models to warm: ${#MODELS[@]}"
+    printf "   %s\n" "${MODELS[@]}"
+    echo ""
+    
+    WARMED=0
+    SKIPPED=0
+    FAILED=0
+    
+    for model in "${MODELS[@]}"; do
+        warm_model "$model"
+        case $? in
+            0) ((WARMED++)) ;;
+            2) ((SKIPPED++)) ;;
+            *) ((FAILED++)) ;;
+        esac
+        sleep 0.5
+    done
+    
+    echo ""
+    echo "====================="
+    echo "✅ Warmed: $WARMED"
+    echo "⏭️  Skipped (rate limited): $SKIPPED"
+    echo "❌ Failed: $FAILED"
+    
+    # Save state
+    python3 -c "
+import json, time
+with open('$STATE_FILE', 'w') as f:
+    json.dump({
+        'last_run': time.time(),
+        'warmed': $WARMED,
+        'skipped': $SKIPPED,
+        'failed': $FAILED,
+        'models': ${MODELS[@]}
+    }, f)
+" 2>/dev/null || true
+}
+
+main "$@"

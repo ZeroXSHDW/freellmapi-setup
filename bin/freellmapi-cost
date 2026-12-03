@@ -1,0 +1,92 @@
+#!/bin/bash
+# freellmapi-cost - Cost estimation and budget tracking
+
+CONFIG="$HOME/freellmapi/cost-config.json"
+DB="/tmp/freeapi.db"
+
+# Load config
+BUDGET=$(jq -r '.monthly_budget_usd' "$CONFIG")
+THRESHOLD=$(jq -r '.alert_threshold_pct' "$CONFIG")
+
+echo "╔═══════════════════════════════════════════════════════════╗"
+echo "║           FreeLLMAPI Cost Tracking                         ║"
+echo "╚═══════════════════════════════════════════════════════════╝"
+echo "💰 Monthly Budget: \$$BUDGET | Alert at ${THRESHOLD}%"
+echo
+
+# Current month token usage by provider
+sqlite3 "$DB" "
+SELECT 
+    k.platform,
+    SUM(r.prompt_tokens) as prompt_tok,
+    SUM(r.completion_tokens) as comp_tok,
+    SUM(r.total_tokens) as total_tok
+FROM requests r
+JOIN api_keys k ON r.api_key_id = k.id
+WHERE r.created_at > date('now', 'start of month')
+  AND r.status_code = 200
+GROUP BY k.platform
+ORDER BY total_tok DESC;
+" 2>/dev/null | while IFS='|' read -r provider prompt comp total; do
+    # Get cost from config
+    INPUT_COST=$(jq -r ".provider_costs.\"$provider\".input_per_1m // 0" "$CONFIG")
+    OUTPUT_COST=$(jq -r ".provider_costs.\"$provider\".output_per_1m // 0" "$CONFIG")
+    FREE=$(jq -r ".provider_costs.\"$provider\".free_tier // false" "$CONFIG")
+    
+    if [ "$FREE" = "true" ]; then
+        COST=0
+        LABEL="FREE"
+    else
+        COST=$(echo "scale=4; ($prompt * $INPUT_COST + $comp * $OUTPUT_COST) / 1000000" | bc -l 2>/dev/null || echo "0")
+        LABEL="\$$COST"
+    fi
+    
+    printf "  %-20s %12s tok  %10s tok  %12s tok  %s\n" "$provider" "$prompt" "$comp" "$total" "$LABEL"
+done
+
+# Total estimated cost
+TOTAL_COST=$(sqlite3 "$DB" "
+SELECT 
+    k.platform,
+    SUM(r.prompt_tokens) as prompt_tok,
+    SUM(r.completion_tokens) as comp_tok
+FROM requests r
+JOIN api_keys k ON r.api_key_id = k.id
+WHERE r.created_at > date('now', 'start of month')
+  AND r.status_code = 200
+GROUP BY k.platform;
+" 2>/dev/null | while IFS='|' read -r provider prompt comp; do
+    INPUT_COST=$(jq -r ".provider_costs.\"$provider\".input_per_1m // 0" "$CONFIG")
+    OUTPUT_COST=$(jq -r ".provider_costs.\"$provider\".output_per_1m // 0" "$CONFIG")
+    FREE=$(jq -r ".provider_costs.\"$provider\".free_tier // false" "$CONFIG")
+    if [ "$FREE" = "false" ]; then
+        echo "scale=4; ($prompt * $INPUT_COST + $comp * $OUTPUT_COST) / 1000000" | bc -l
+    fi
+done | awk '{sum += $1} END {print sum}')
+
+PCT=$(echo "scale=1; $TOTAL_COST * 100 / $BUDGET" | bc -l 2>/dev/null || echo "0")
+echo
+printf "📊 Estimated Monthly Cost: \$%.2f / \$%.2f (%s%%)\n" "$TOTAL_COST" "$BUDGET" "$PCT"
+
+# Alert
+ALERT=$(echo "$PCT > $THRESHOLD" | bc -l 2>/dev/null || echo "0")
+if [ "$ALERT" = "1" ]; then
+    echo "⚠️  BUDGET ALERT: Exceeded ${THRESHOLD}% threshold!"
+fi
+
+# Daily breakdown (last 7 days)
+echo
+echo "📅 Daily Usage (Last 7 Days):"
+sqlite3 "$DB" "
+SELECT 
+    date(created_at) as day,
+    COUNT(*) as requests,
+    SUM(total_tokens) as tokens
+FROM requests
+WHERE created_at > date('now', '-7 days') AND status_code = 200
+GROUP BY day
+ORDER BY day DESC;
+" 2>/dev/null | while IFS='|' read -r day req tokens; do
+    printf "  %s  %5d req  %10s tok\n" "$day" "$req" "${tokens:-0}"
+done
+

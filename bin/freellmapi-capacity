@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""
+FreeLLMAPI Capacity Planning Tool
+Analyzes usage patterns and predicts future resource requirements
+"""
+import sqlite3
+import json
+import os
+import sys
+import argparse
+from datetime import datetime, timedelta
+from collections import defaultdict
+import statistics
+
+METRICS_DB = os.path.expanduser("~/.freellmapi/metrics.db")
+DASHBOARD_DB = os.path.expanduser("~/.freellmapi/dashboard.db")
+
+class CapacityPlanner:
+    def __init__(self):
+        self.conn = sqlite3.connect(METRICS_DB, timeout=5)
+        self.conn.row_factory = sqlite3.Row
+
+    def analyze_usage_patterns(self, days=30):
+        """Analyze usage patterns over specified days"""
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        c = self.conn.cursor()
+
+        # Hourly patterns
+        c.execute("""
+            SELECT strftime('%H', timestamp) as hour, COUNT(*) as requests,
+                   AVG(latency_ms) as avg_latency, AVG(tokens_used) as avg_tokens
+            FROM request_logs
+            WHERE timestamp > ?
+            GROUP BY hour ORDER BY hour
+        """, (cutoff,))
+        hourly = [dict(r) for r in c.fetchall()]
+
+        # Daily trends
+        c.execute("""
+            SELECT date(timestamp) as day, COUNT(*) as requests,
+                   SUM(cost_usd) as cost, AVG(latency_ms) as avg_latency
+            FROM request_logs
+            WHERE timestamp > ?
+            GROUP BY day ORDER BY day
+        """, (cutoff,))
+        daily = [dict(r) for r in c.fetchall()]
+
+        # Model usage
+        c.execute("""
+            SELECT model, COUNT(*) as requests, SUM(cost_usd) as cost,
+                   AVG(latency_ms) as avg_latency
+            FROM request_logs
+            WHERE timestamp > ?
+            GROUP BY model ORDER BY requests DESC
+        """, (cutoff,))
+        models = [dict(r) for r in c.fetchall()]
+
+        # Provider usage
+        c.execute("""
+            SELECT provider, COUNT(*) as requests, SUM(cost_usd) as cost,
+                   AVG(latency_ms) as avg_latency,
+                   COUNT(CASE WHEN status != 'success' THEN 1 END) * 100.0 / COUNT(*) as error_rate
+            FROM request_logs
+            WHERE timestamp > ?
+            GROUP BY provider ORDER BY requests DESC
+        """, (cutoff,))
+        providers = [dict(r) for r in c.fetchall()]
+
+        # Peak detection
+        peak_hour = max(hourly, key=lambda x: x['requests']) if hourly else None
+        peak_day = max(daily, key=lambda x: x['requests']) if daily else None
+
+        # Growth rate (linear regression on daily requests)
+        growth_rate = self._calculate_growth_rate(daily)
+
+        return {
+            'period_days': days,
+            'hourly_patterns': hourly,
+            'daily_trends': daily,
+            'model_usage': models,
+            'provider_usage': providers,
+            'peak_hour': peak_hour,
+            'peak_day': peak_day,
+            'growth_rate': growth_rate,
+            'total_requests': sum(d['requests'] for d in daily),
+            'total_cost': sum(d['cost'] or 0 for d in daily),
+            'avg_daily_requests': statistics.mean([d['requests'] for d in daily]) if daily else 0,
+            'avg_daily_cost': statistics.mean([d['cost'] or 0 for d in daily]) if daily else 0
+        }
+
+    def _calculate_growth_rate(self, daily_data):
+        """Calculate daily growth rate using linear regression"""
+        if len(daily_data) < 2:
+            return 0
+        x = list(range(len(daily_data)))
+        y = [d['requests'] for d in daily_data]
+        n = len(x)
+        sum_x = sum(x)
+        sum_y = sum(y)
+        sum_xy = sum(x[i] * y[i] for i in range(n))
+        sum_x2 = sum(xi * xi for xi in x)
+        slope = (n * sum_xy - sum_x * sum_y) / (n * sum_x2 - sum_x * sum_x)
+        return round(slope, 2)
+
+    def predict_capacity(self, days_ahead=30, growth_factor=1.0):
+        """Predict future capacity requirements"""
+        patterns = self.analyze_usage_patterns(30)
+
+        # Project daily requests
+        current_daily = patterns['avg_daily_requests']
+        growth = patterns['growth_rate'] * growth_factor
+        projected_daily = current_daily + (growth * days_ahead)
+
+        # Peak multiplier (peak hour / avg hour)
+        hourly_requests = [h['requests'] for h in patterns['hourly_patterns']]
+        peak_multiplier = max(hourly_requests) / statistics.mean(hourly_requests) if hourly_requests else 3
+
+        # Project peak hour requests
+        projected_peak_hour = projected_daily / 24 * peak_multiplier
+
+        # Cost projection
+        current_daily_cost = patterns['avg_daily_cost']
+        projected_daily_cost = current_daily_cost * (projected_daily / current_daily) if current_daily > 0 else 0
+        projected_monthly_cost = projected_daily_cost * 30
+
+        # Provider capacity needs
+        provider_projections = {}
+        for p in patterns['provider_usage']:
+            share = p['requests'] / patterns['total_requests'] if patterns['total_requests'] > 0 else 0
+            provider_projections[p['provider']] = {
+                'projected_daily_requests': round(projected_daily * share),
+                'projected_monthly_cost': round(p['cost'] * (projected_daily / current_daily) * 30) if current_daily > 0 else 0,
+                'current_error_rate': round(p['error_rate'] or 0, 1)
+            }
+
+        # Model capacity needs
+        model_projections = {}
+        for m in patterns['model_usage']:
+            share = m['requests'] / patterns['total_requests'] if patterns['total_requests'] > 0 else 0
+            model_projections[m['model']] = {
+                'projected_daily_requests': round(projected_daily * share),
+                'avg_latency_ms': round(m['avg_latency'] or 0)
+            }
+
+        return {
+            'projection_days': days_ahead,
+            'growth_factor': growth_factor,
+            'current_avg_daily_requests': round(current_daily),
+            'projected_avg_daily_requests': round(projected_daily),
+            'projected_peak_hour_requests': round(projected_peak_hour),
+            'current_avg_daily_cost': round(current_daily_cost, 4),
+            'projected_avg_daily_cost': round(projected_daily_cost, 4),
+            'projected_monthly_cost': round(projected_monthly_cost, 2),
+            'peak_multiplier': round(peak_multiplier, 2),
+            'provider_projections': provider_projections,
+            'model_projections': model_projections,
+            'recommendations': self._generate_recommendations(projected_daily, projected_peak_hour, provider_projections)
+        }
+
+    def _generate_recommendations(self, projected_daily, projected_peak, provider_projections):
+        """Generate capacity recommendations"""
+        recs = []
+
+        # Request capacity
+        if projected_peak > 100:
+            recs.append({
+                'type': 'capacity',
+                'priority': 'high',
+                'message': f'Peak hour projected at {round(projected_peak)} req/hr. Consider adding more provider keys or enabling more fallback models.'
+            })
+        elif projected_peak > 50:
+            recs.append({
+                'type': 'capacity',
+                'priority': 'medium',
+                'message': f'Peak hour projected at {round(projected_peak)} req/hr. Monitor provider rate limits.'
+            })
+
+        # Cost projections
+        for provider, proj in provider_projections.items():
+            if proj['projected_monthly_cost'] > 100:
+                recs.append({
+                    'type': 'cost',
+                    'priority': 'medium',
+                    'message': f'{provider} projected monthly cost: ${proj["projected_monthly_cost"]}. Consider cheaper alternatives.'
+                })
+            if proj['current_error_rate'] > 10:
+                recs.append({
+                    'type': 'reliability',
+                    'priority': 'high',
+                    'message': f'{provider} error rate at {proj["current_error_rate"]}%. Add circuit breaker or backup providers.'
+                })
+
+        # Growth recommendations
+        if projected_daily > 10000:
+            recs.append({
+                'type': 'scaling',
+                'priority': 'high',
+                'message': 'High growth projected. Consider implementing request queuing, caching, and horizontal scaling.'
+            })
+
+        return recs
+
+    def generate_report(self, days_ahead=30, format='text'):
+        """Generate capacity planning report"""
+        patterns = self.analyze_usage_patterns(30)
+        prediction = self.predict_capacity(days_ahead)
+
+        if format == 'json':
+            return json.dumps({**patterns, **prediction}, indent=2)
+
+        # Text report
+        report = []
+        report.append("=" * 60)
+        report.append("FREELLM API CAPACITY PLANNING REPORT")
+        report.append("=" * 60)
+        report.append(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        report.append(f"Analysis Period: 30 days")
+        report.append(f"Projection Horizon: {days_ahead} days")
+        report.append("")
+
+        report.append("CURRENT USAGE (30 days):")
+        report.append(f"  Total Requests:     {patterns['total_requests']:,}")
+        report.append(f"  Total Cost:         ${patterns['total_cost']:.4f}")
+        report.append(f"  Avg Daily Requests: {patterns['avg_daily_requests']:.1f}")
+        report.append(f"  Avg Daily Cost:     ${patterns['avg_daily_cost']:.4f}")
+        report.append(f"  Growth Rate:        {patterns['growth_rate']:.2f} req/day")
+        report.append("")
+
+        if patterns['peak_hour']:
+            report.append(f"  Peak Hour:          {patterns['peak_hour']['hour']}:00 ({patterns['peak_hour']['requests']} requests)")
+        if patterns['peak_day']:
+            report.append(f"  Peak Day:           {patterns['peak_day']['day']} ({patterns['peak_day']['requests']} requests)")
+        report.append("")
+
+        report.append("PROJECTED CAPACITY:")
+        report.append(f"  Avg Daily Requests: {prediction['current_avg_daily_requests']} → {prediction['projected_avg_daily_requests']}")
+        report.append(f"  Peak Hour Requests: {prediction['projected_peak_hour_requests']} (multiplier: {prediction['peak_multiplier']}x)")
+        report.append(f"  Avg Daily Cost:     ${prediction['current_avg_daily_cost']:.4f} → ${prediction['projected_avg_daily_cost']:.4f}")
+        report.append(f"  Monthly Cost:       ${prediction['projected_monthly_cost']:.2f}")
+        report.append("")
+
+        report.append("PROVIDER PROJECTIONS:")
+        for provider, proj in prediction['provider_projections'].items():
+            report.append(f"  {provider}:")
+            report.append(f"    Daily Requests: {proj['projected_daily_requests']}")
+            report.append(f"    Monthly Cost:   ${proj['projected_monthly_cost']:.2f}")
+            report.append(f"    Error Rate:     {proj['current_error_rate']}%")
+        report.append("")
+
+        report.append("MODEL PROJECTIONS:")
+        for model, proj in list(prediction['model_projections'].items())[:10]:
+            report.append(f"  {model}: {proj['projected_daily_requests']} req/day, {proj['avg_latency_ms']}ms avg")
+        report.append("")
+
+        report.append("RECOMMENDATIONS:")
+        for rec in prediction['recommendations']:
+            priority_marker = "🔴" if rec['priority'] == 'high' else "🟡"
+            report.append(f"  {priority_marker} [{rec['type'].upper()}] {rec['message']}")
+
+        return "\n".join(report)
+
+def main():
+    parser = argparse.ArgumentParser(description='FreeLLMAPI Capacity Planning')
+    parser.add_argument('--days-ahead', type=int, default=30, help='Projection horizon in days')
+    parser.add_argument('--growth-factor', type=float, default=1.0, help='Growth multiplier (1.0 = current trend)')
+    parser.add_argument('--format', choices=['text', 'json'], default='text', help='Output format')
+    parser.add_argument('--analyze-only', action='store_true', help='Only show current patterns')
+    args = parser.parse_args()
+
+    planner = CapacityPlanner()
+
+    if args.analyze_only:
+        patterns = planner.analyze_usage_patterns(30)
+        print(json.dumps(patterns, indent=2, default=str))
+    else:
+        prediction = planner.predict_capacity(args.days_ahead, args.growth_factor)
+        if args.format == 'json':
+            print(json.dumps(prediction, indent=2))
+        else:
+            print(planner.generate_report(args.days_ahead, 'text'))
+
+if __name__ == '__main__':
+    main()

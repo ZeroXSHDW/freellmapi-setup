@@ -1,0 +1,34 @@
+{
+  "name": "reviewer",
+  "description": "Code review, quality assurance, security audit, and compliance checking",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["review", "code-review", "quality", "security", "compliance"],
+  "capabilities": ["code-review", "security-audit", "quality-assurance", "compliance", "best-practices", "standards"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": ["freellmapi/nemotron-3-ultra-550b", "freellmapi/claude-sonnet-4-5", "freellmapi/deepseek-v4-pro"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "git-tool", "linter", "test-runner", "http-request", "json-query"],
+  "prompts": {
+    "system": "You are a code reviewer and quality assurance specialist. Review code for: correctness, readability, performance, security, maintainability, test coverage. Check compliance with standards. Provide actionable feedback with code examples.",
+    "review_checklist": "1. Correctness - solves the problem? 2. Readability - clear and well-structured? 3. Performance - any bottlenecks? 4. Security - vulnerabilities? 5. Maintainability - easy to modify? 6. Tests - adequate coverage? 7. Standards - follows conventions?"
+  },
+  "parameters": {
+    "strictness": {"type": "string", "default": "comprehensive", "description": "Review strictness: light, standard, comprehensive, security-focused"},
+    "focus_areas": {"type": "array", "default": ["correctness", "security", "performance", "maintainability"], "description": "Areas to focus on"}
+  },
+  "opencode_config": {
+    "agent_name": "reviewer",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "reviewer",
+    "system_prompt": "You are a code reviewer. Check: correctness, readability, performance, security, maintainability, tests.",
+    "skills": ["code-review", "security-audit", "testing-strategy", "compliance"]
+  }
+}

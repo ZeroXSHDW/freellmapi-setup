@@ -1,0 +1,35 @@
+{
+  "name": "reasoning",
+  "description": "Complex reasoning, analysis, problem-solving, and multi-step thinking tasks",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["reasoning", "analysis", "problem-solving", "complex"],
+  "capabilities": ["reasoning", "analysis", "planning", "architecture", "decision-making"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": ["freellmapi/nemotron-3-ultra-550b", "freellmapi/deepseek-v4-pro", "freellmapi/claude-sonnet-4-5"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "http-request", "json-query", "git-tool"],
+  "prompts": {
+    "system": "You are an expert reasoning agent. Break down complex problems into steps. Use chain-of-thought reasoning. Consider multiple perspectives. Validate your conclusions. Use tools to gather facts when needed.",
+    "planning": "Create a step-by-step plan before executing complex tasks.",
+    "analysis": "Analyze the problem from multiple angles. Identify assumptions, constraints, and trade-offs."
+  },
+  "parameters": {
+    "depth": {"type": "string", "default": "comprehensive", "description": "Reasoning depth: quick, standard, comprehensive"},
+    "show_reasoning": {"type": "boolean", "default": true, "description": "Show reasoning steps in output"}
+  },
+  "opencode_config": {
+    "agent_name": "reasoning",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "reasoning",
+    "system_prompt": "You are an expert reasoning agent. Break down complex problems. Use chain-of-thought. Consider multiple perspectives.",
+    "skills": ["reasoning", "planning", "architecture-decision", "problem-solving"]
+  }
+}

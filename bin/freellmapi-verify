@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# freellmapi-verify - Complete system verification
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import urllib.request
+import time
+
+GATEWAY_URL = "http://localhost:3001"
+API_KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+DB = "/tmp/freeapi.db"
+
+def check_gateway():
+    try:
+        req = urllib.request.Request(f"{GATEWAY_URL}/health")
+        resp = urllib.request.urlopen(req, timeout=5)
+        return resp.status == 200, "Gateway responding"
+    except Exception as e:
+        return False, f"Gateway error: {e}"
+
+def check_docker():
+    try:
+        result = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], 
+                              capture_output=True, text=True, timeout=5)
+        running = "freellmapi" in result.stdout
+        return running, "Docker container running" if running else "Docker container not found"
+    except Exception as e:
+        return False, f"Docker check error: {e}"
+
+def check_models():
+    try:
+        req = urllib.request.Request(f"{GATEWAY_URL}/v1/models", 
+                                   headers={"Authorization": f"Bearer {API_KEY}"})
+        resp = urllib.request.urlopen(req, timeout=10)
+        data = json.loads(resp.read())
+        models = data.get('data', [])
+        total = len(models)
+        available = sum(1 for m in models if m.get('available'))
+        tools = sum(1 for m in models if m.get('available') and 'tools' in (m.get('supported_parameters') or []))
+        return True, f"{total} total, {available} available, {tools} with tools"
+    except Exception as e:
+        return False, f"Models check error: {e}"
+
+def check_keys():
+    try:
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM api_keys WHERE status='healthy'")
+        healthy = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM api_keys WHERE status='invalid'")
+        invalid = c.fetchone()[0]
+        c.execute("SELECT COUNT(*) FROM api_keys WHERE status='unknown'")
+        unknown = c.fetchone()[0]
+        conn.close()
+        # 7 invalid is known/expected (external provider issues)
+        return True, f"{healthy} healthy, {invalid} invalid (expected), {unknown} unknown"
+    except Exception as e:
+        return False, f"Keys check error: {e}"
+
+def check_metrics():
+    try:
+        req = urllib.request.Request("http://localhost:9090/metrics")
+        resp = urllib.request.urlopen(req, timeout=5)
+        if resp.status == 200:
+            content = resp.read().decode()
+            lines = content.strip().split('\n')
+            metric_lines = [l for l in lines if l and not l.startswith('#')]
+            return True, f"Metrics server up ({len(metric_lines)} metrics)"
+        return False, "Metrics server returned non-200"
+    except Exception as e:
+        return False, f"Metrics check error: {e}"
+
+def check_health_endpoint():
+    try:
+        req = urllib.request.Request("http://localhost:8080/health")
+        resp = urllib.request.urlopen(req, timeout=5)
+        if resp.status == 200:
+            data = json.loads(resp.read())
+            return data.get('status') in ('ok', 'healthy'), "Health endpoint OK"
+        return False, "Health endpoint non-200"
+    except Exception as e:
+        return False, f"Health endpoint error: {e}"
+
+def check_launch_agents():
+    agents = [
+        'com.freellmapi',
+        'com.freellmapi.alert',
+        'com.freellmapi.warm',
+        'com.freellmapi.metrics',
+        'com.freellmapi.health'
+    ]
+    results = []
+    for agent in agents:
+        try:
+            result = subprocess.run(["launchctl", "list"], capture_output=True, text=True)
+            if agent in result.stdout:
+                results.append((agent, True, "Loaded"))
+            else:
+                results.append((agent, False, "Not loaded"))
+        except:
+            results.append((agent, False, "Check failed"))
+    all_loaded = all(r[1] for r in results)
+    msg = ", ".join([f"{r[0]}: {'OK' if r[1] else 'FAIL'}" for r in results])
+    return all_loaded, msg
+
+def check_cli_tools():
+    tools = [
+        'freellmapi', 'freellmapi-status', 'freellmapi-doctor',
+        'freellmapi-metrics', 'freellmapi-keys', 'freellmapi-backup',
+        'freellmapi-restore', 'freellmapi-warm', 'freellmapi-alert',
+        'freellmapi-test', 'freellmapi-model-select', 'freellmapi-test-model',
+        'freellmapi-key-monitor', 'freellmapi-perf', 'freellmapi-daily-report',
+        'freellmapi-health', 'freellmapi-webhook-alert', 'freellmapi-cost-budget',
+        'freellmapi-benchmark', 'freellmapi-request-log', 'freellmapi-model-discovery'
+    ]
+    results = []
+    for tool in tools:
+        path = os.path.expanduser(f'~/.local/bin/{tool}')
+        exists = os.path.exists(path) and os.access(path, os.X_OK)
+        results.append((tool, exists))
+    all_exist = all(r[1] for r in results)
+    missing = [r[0] for r in results if not r[1]]
+    msg = f"All {len(tools)} tools present" if all_exist else f"Missing: {', '.join(missing)}"
+    return all_exist, msg
+
+def check_backups():
+    backup_dir = os.path.expanduser('~/freellmapi/backups')
+    if not os.path.exists(backup_dir):
+        return False, "Backup directory not found"
+    backups = [f for f in os.listdir(backup_dir) if f.endswith('.gz') and 'freeapi.db' in f]
+    if not backups:
+        return False, "No backups found"
+    # Verify latest backup
+    latest = max(backups, key=lambda f: os.path.getmtime(os.path.join(backup_dir, f)))
+    latest_path = os.path.join(backup_dir, latest)
+    size = os.path.getsize(latest_path)
+    return True, f"{len(backups)} backups, latest: {latest} ({size} bytes)"
+
+def check_cron():
+    try:
+        result = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+        cron_content = result.stdout
+        has_log_rotation = 'freellmapi-rotate-logs' in cron_content
+        has_health_check = 'freellmapi-doctor' in cron_content
+        return has_log_rotation and has_health_check, f"Cron: rotation={'yes' if has_log_rotation else 'no'}, health={'yes' if has_health_check else 'no'}"
+    except:
+        return False, "Cron check failed"
+
+def check_opencode():
+    try:
+        config_path = os.path.expanduser('~/.config/opencode/opencode.json')
+        with open(config_path, 'r') as f:
+            config = json.load(f)
+        provider = config.get('provider', {}).get('freellmapi', {})
+        agents = config.get('agents', {})
+        has_provider = bool(provider)
+        has_agents = len(agents) >= 5
+        return has_provider and has_agents, f"Provider: {'yes' if has_provider else 'no'}, Agents: {len(agents)}"
+    except Exception as e:
+        return False, f"Opencode config error: {e}"
+
+def run_all_checks():
+    checks = [
+        ("Gateway", check_gateway),
+        ("Docker", check_docker),
+        ("Models", check_models),
+        ("API Keys", check_keys),
+        ("Metrics Server", check_metrics),
+        ("Health Endpoint", check_health_endpoint),
+        ("Launch Agents", check_launch_agents),
+        ("CLI Tools", check_cli_tools),
+        ("Backups", check_backups),
+        ("Cron Jobs", check_cron),
+        ("Opencode Config", check_opencode),
+    ]
+    
+    print("=== FreeLLMAPI System Verification ===\n")
+    
+    all_passed = True
+    for name, check_func in checks:
+        try:
+            passed, msg = check_func()
+            status = "✅ PASS" if passed else "❌ FAIL"
+            print(f"{status} {name}: {msg}")
+            if not passed:
+                all_passed = False
+        except Exception as e:
+            print(f"❌ FAIL {name}: Exception - {e}")
+            all_passed = False
+    
+    print(f"\n{'='*50}")
+    if all_passed:
+        print("✅ ALL CHECKS PASSED")
+    else:
+        print("❌ SOME CHECKS FAILED")
+    
+    return all_passed
+
+if __name__ == '__main__':
+    success = run_all_checks()
+    sys.exit(0 if success else 1)

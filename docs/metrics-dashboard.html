@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>freellmapi Metrics Dashboard</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #f5f5f7;
+            color: #1d1d1f;
+            line-height: 1.5;
+        }
+        .container { max-width: 1400px; margin: 0 auto; padding: 20px; }
+        header {
+            display: flex; justify-content: space-between; align-items: center;
+            margin-bottom: 30px; padding-bottom: 20px; border-bottom: 1px solid #d2d2d7;
+        }
+        h1 { font-size: 28px; font-weight: 600; }
+        .status-badge {
+            padding: 6px 12px; border-radius: 20px; font-size: 12px; font-weight: 600;
+            display: inline-flex; align-items: center; gap: 6px;
+        }
+        .status-badge.healthy { background: #d1f7d1; color: #1e7a1e; }
+        .status-badge.unhealthy { background: #ffd6d6; color: #c00; }
+        .status-badge .dot { width: 8px; height: 8px; border-radius: 50%; }
+        .status-badge.healthy .dot { background: #30c030; }
+        .status-badge.unhealthy .dot { background: #ff3b30; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+        .card {
+            background: white; border-radius: 12px; padding: 20px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+            border: 1px solid #e5e5ea;
+        }
+        .card h2 { font-size: 16px; font-weight: 600; margin-bottom: 16px; color: #86868b; }
+        .metric-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #f0f0f0; }
+        .metric-row:last-child { border-bottom: none; }
+        .metric-label { color: #86868b; }
+        .metric-value { font-weight: 600; }
+        .metric-value.warning { color: #ff9f0a; }
+        .metric-value.error { color: #ff3b30; }
+        .metric-value.success { color: #30c030; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #f0f0f0; }
+        th { font-weight: 600; color: #86868b; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+        tr:hover { background: #fafafa; }
+        .rate-bar { height: 6px; border-radius: 3px; background: #e5e5ea; overflow: hidden; }
+        .rate-bar-fill { height: 100%; border-radius: 3px; transition: width 0.3s; }
+        .rate-bar-fill.success { background: #30c030; }
+        .rate-bar-fill.warning { background: #ff9f0a; }
+        .rate-bar-fill.error { background: #ff3b30; }
+        .tabs { display: flex; gap: 4px; margin-bottom: 20px; background: white; padding: 4px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+        .tab { padding: 10px 20px; border: none; background: none; cursor: pointer; border-radius: 8px; font-weight: 500; color: #86868b; transition: all 0.2s; }
+        .tab.active { background: #0071e3; color: white; }
+        .tab:hover:not(.active) { background: #f0f0f0; color: #1d1d1f; }
+        .tab-content { display: none; }
+        .tab-content.active { display: block; }
+        .refresh-btn {
+            padding: 8px 16px; background: #0071e3; color: white; border: none; border-radius: 8px;
+            cursor: pointer; font-weight: 500; display: flex; align-items: center; gap: 6px;
+        }
+        .refresh-btn:hover { background: #005bb5; }
+        .loading { opacity: 0.6; pointer-events: none; }
+        .spinner { width: 16px; height: 16px; border: 2px solid rgba(255,255,255,0.3); border-top-color: white; border-radius: 50%; animation: spin 1s linear infinite; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .latency-bar { display: inline-flex; align-items: center; gap: 8px; }
+        .latency-bar-fill { height: 8px; border-radius: 4px; background: linear-gradient(90deg, #30c030, #ff9f0a, #ff3b30); }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>freellmapi Metrics Dashboard</h1>
+            <div>
+                <button class="refresh-btn" id="refreshBtn"><span class="spinner" style="display:none;"></span>Refresh</button>
+            </div>
+        </header>
+        
+        <div class="tabs">
+            <button class="tab active" data-tab="overview">Overview</button>
+            <button class="tab" data-tab="models">Models</button>
+            <button class="tab" data-tab="providers">Providers</button>
+            <button class="tab" data-tab="costs">Costs</button>
+            <button class="tab" data-tab="streaming">Streaming</button>
+        </div>
+
+        <div id="overview" class="tab-content active">
+            <div class="grid">
+                <div class="card">
+                    <h2>Gateway Status</h2>
+                    <div class="metric-row"><span class="metric-label">Gateway</span><span class="metric-value" id="gatewayStatus">Loading...</span></div>
+                    <div class="metric-row"><span class="metric-label">Docker</span><span class="metric-value" id="dockerStatus">Loading...</span></div>
+                    <div class="metric-row"><span class="metric-label">Models Total</span><span class="metric-value" id="modelsTotal">-</span></div>
+                    <div class="metric-row"><span class="metric-label">Models Available</span><span class="metric-value" id="modelsAvail">-</span></div>
+                    <div class="metric-row"><span class="metric-label">Keys Healthy</span><span class="metric-value" id="keysHealthy">-</span></div>
+                    <div class="metric-row"><span class="metric-label">Keys Invalid</span><span class="metric-value" id="keysInvalid">-</span></div>
+                </div>
+                <div class="card">
+                    <h2>Recent Requests (24h)</h2>
+                    <div class="metric-row"><span class="metric-label">Total Requests</span><span class="metric-value" id="totalReq">-</span></div>
+                    <div class="metric-row"><span class="metric-label">Errors</span><span class="metric-value error" id="totalErrors">-</span></div>
+                    <div class="metric-row"><span class="metric-label">Rate Limited</span><span class="metric-value warning" id="totalRateLimited">-</span></div>
+                    <div class="metric-row"><span class="metric-label">Error Rate</span><span class="metric-value" id="errorRate">-</span></div>
+                    <div class="metric-row"><span class="metric-label">Rate Limit Rate</span><span class="metric-value warning" id="rateLimitRate">-</span></div>
+                </div>
+                <div class="card">
+                    <h2>Quick Actions</h2>
+                    <div style="display:flex;flex-direction:column;gap:8px;">
+                        <a href="http://localhost:3001/v1/models" target="_blank" style="color:#0071e3;text-decoration:none;">View All Models (Gateway)</a>
+                        <a href="http://localhost:3001/keys" target="_blank" style="color:#0071e3;text-decoration:none;">Manage API Keys</a>
+                        <a href="http://localhost:9090/metrics" target="_blank" style="color:#0071e3;text-decoration:none;">Prometheus Metrics</a>
+                        <a href="http://localhost:8080/health" target="_blank" style="color:#0071e3;text-decoration:none;">Health Check</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div id="models" class="tab-content">
+            <div class="card">
+                <h2>Model Performance (Last 24h)</h2>
+                <table id="modelsTable">
+                    <thead>
+                        <tr><th>Model</th><th>Requests</th><th>Success Rate</th><th>Avg Latency</th><th>Tokens (In/Out)</th></tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="providers" class="tab-content">
+            <div class="card">
+                <h2>Provider Performance (Last 24h)</h2>
+                <table id="providersTable">
+                    <thead>
+                        <tr><th>Provider</th><th>Requests</th><th>Success Rate</th><th>Avg Latency</th></tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="costs" class="tab-content">
+            <div class="card">
+                <h2>Estimated Costs (Last 24h)</h2>
+                <table id="costsTable">
+                    <thead>
+                        <tr><th>Model</th><th>Provider</th><th>Input Tokens</th><th>Output Tokens</th><th>Est. Cost (USD)</th></tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="streaming" class="tab-content">
+            <div class="card">
+                <h2>Streaming & TTFB (Last 24h)</h2>
+                <table id="streamingTable">
+                    <thead>
+                        <tr><th>Model</th><th>Chat Requests</th><th>Stream Requests</th><th>Avg TTFB (ms)</th></tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const tabs = document.querySelectorAll('.tab');
+        const contents = document.querySelectorAll('.tab-content');
+        const refreshBtn = document.getElementById('refreshBtn');
+        let isLoading = false;
+
+        tabs.forEach(tab => {
+            tab.addEventListener('click', () => {
+                tabs.forEach(t => t.classList.remove('active'));
+                contents.forEach(c => c.classList.remove('active'));
+                tab.classList.add('active');
+                document.getElementById(tab.dataset.tab).classList.add('active');
+            });
+        });
+
+        async function fetchJSON(url) {
+            const res = await fetch(url);
+            return res.json();
+        }
+
+        async function fetchText(url) {
+            const res = await fetch(url);
+            return res.text();
+        }
+
+        function parsePrometheusMetrics(text) {
+            const lines = text.split('\n');
+            const metrics = {};
+            for (const line of lines) {
+                if (line.startsWith('#') || !line.trim()) continue;
+                const match = line.match(/^(\w+)\{([^}]*)\}\s+(.+)$/);
+                if (match) {
+                    const [, name, labels, value] = match;
+                    if (!metrics[name]) metrics[name] = [];
+                    metrics[name].push({ labels, value: parseFloat(value) });
+                }
+            }
+            return metrics;
+        }
+
+        async function loadOverview() {
+            try {
+                const data = await fetchJSON('/api/status');
+                
+                document.getElementById('gatewayStatus').innerHTML = 
+                    `<span class="status-badge ${data.gateway}"><span class="dot"></span>${data.gateway}</span>`;
+                document.getElementById('dockerStatus').innerHTML = 
+                    `<span class="status-badge ${data.docker}"><span class="dot"></span>${data.docker}</span>`;
+                document.getElementById('modelsTotal').textContent = data.models.total;
+                document.getElementById('modelsAvail').textContent = data.models.available;
+                document.getElementById('keysHealthy').textContent = data.keys.healthy;
+                document.getElementById('keysInvalid').innerHTML = 
+                    `<span class="${data.keys.invalid > 0 ? 'error' : ''}">${data.keys.invalid}</span>`;
+                
+                document.getElementById('totalReq').textContent = data.recent.requests;
+                document.getElementById('totalErrors').textContent = data.recent.errors;
+                document.getElementById('totalRateLimited').textContent = data.recent.rate_limited;
+                
+                const errClass = data.recent.error_rate > 30 ? 'error' : data.recent.error_rate > 10 ? 'warning' : 'success';
+                document.getElementById('errorRate').innerHTML = 
+                    `<span class="${errClass}">${data.recent.error_rate}%</span>`;
+                
+                const rlClass = data.recent.rate_limit_rate > 30 ? 'error' : data.recent.rate_limit_rate > 10 ? 'warning' : 'success';
+                document.getElementById('rateLimitRate').innerHTML = 
+                    `<span class="${rlClass}">${data.recent.rate_limit_rate}%</span>`;
+            } catch (e) {
+                console.error('Overview load failed:', e);
+            }
+        }
+
+        async function loadModels() {
+            try {
+                const text = await fetchText('/metrics/models');
+                const metrics = parsePrometheusMetrics(text);
+                const tbody = document.querySelector('#modelsTable tbody');
+                tbody.innerHTML = '';
+                
+                const requests = metrics.freellmapi_model_requests_total || [];
+                const rates = metrics.freellmapi_model_success_rate || [];
+                const latencies = metrics.freellmapi_model_latency_avg || [];
+                const inTokens = metrics.freellmapi_model_tokens_total || [];
+                const outTokens = metrics.freellmapi_model_tokens_total || [];
+                
+                const modelData = {};
+                requests.forEach(r => {
+                    const model = r.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    modelData[model] = { requests: r.value };
+                });
+                rates.forEach(r => {
+                    const model = r.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    if (modelData[model]) modelData[model].rate = r.value;
+                });
+                latencies.forEach(r => {
+                    const model = r.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    if (modelData[model]) modelData[model].latency = r.value;
+                });
+                inTokens.filter(r => r.labels.includes('type="input"')).forEach(r => {
+                    const model = r.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    if (modelData[model]) modelData[model].inTokens = r.value;
+                });
+                outTokens.filter(r => r.labels.includes('type="output"')).forEach(r => {
+                    const model = r.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    if (modelData[model]) modelData[model].outTokens = r.value;
+                });
+
+                Object.entries(modelData).sort((a,b) => b[1].requests - a[1].requests).forEach(([model, d]) => {
+                    const rateClass = d.rate >= 80 ? 'success' : d.rate >= 50 ? 'warning' : 'error';
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `
+                        <td><strong>${model}</strong></td>
+                        <td>${d.requests}</td>
+                        <td><span class="${rateClass}">${d.rate?.toFixed(1) || 'N/A'}%</span></td>
+                        <td>${d.latency ? d.latency.toFixed(0) + 'ms' : 'N/A'}</td>
+                        <td>${(d.inTokens||0).toLocaleString()} / ${(d.outTokens||0).toLocaleString()}</td>
+                    `;
+                    tbody.appendChild(tr);
+                });
+            } catch (e) {
+                console.error('Models load failed:', e);
+            }
+        }
+
+        async function loadProviders() {
+            try {
+                const text = await fetchText('/metrics/providers');
+                const metrics = parsePrometheusMetrics(text);
+                const tbody = document.querySelector('#providersTable tbody');
+                tbody.innerHTML = '';
+                
+                const requests = metrics.freellmapi_provider_requests_total || [];
+                const rates = metrics.freellmapi_provider_success_rate || [];
+                const latencies = metrics.freellmapi_provider_latency_avg || [];
+                
+                const providerData = {};
+                requests.forEach(r => {
+                    const provider = r.labels.match(/provider="([^"]+)"/)[1];
+                    providerData[provider] = { requests: r.value };
+                });
+                rates.forEach(r => {
+                    const provider = r.labels.match(/provider="([^"]+)"/)[1];
+                    if (providerData[provider]) providerData[provider].rate = r.value;
+                });
+                latencies.forEach(r => {
+                    const provider = r.labels.match(/provider="([^"]+)"/)[1];
+                    if (providerData[provider]) providerData[provider].latency = r.value;
+                });
+
+                Object.entries(providerData).sort((a,b) => b[1].requests - a[1].requests).forEach(([provider, d]) => {
+                    const rateClass = d.rate >= 80 ? 'success' : d.rate >= 50 ? 'warning' : 'error';
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `
+                        <td><strong>${provider}</strong></td>
+                        <td>${d.requests}</td>
+                        <td><span class="${rateClass}">${d.rate?.toFixed(1) || 'N/A'}%</span></td>
+                        <td>${d.latency ? d.latency.toFixed(0) + 'ms' : 'N/A'}</td>
+                    `;
+                    tbody.appendChild(tr);
+                });
+            } catch (e) {
+                console.error('Providers load failed:', e);
+            }
+        }
+
+        async function loadCosts() {
+            try {
+                const text = await fetchText('/metrics/costs');
+                const metrics = parsePrometheusMetrics(text);
+                const tbody = document.querySelector('#costsTable tbody');
+                tbody.innerHTML = '';
+                
+                const costs = metrics.freellmapi_cost_estimated_usd || [];
+                const inTokens = metrics.freellmapi_tokens_total || [];
+                const outTokens = metrics.freellmapi_tokens_total || [];
+                
+                const costData = {};
+                costs.forEach(c => {
+                    const model = c.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    const provider = c.labels.match(/provider="([^"]+)"/)[1];
+                    costData[`${model}|${provider}`] = { model, provider, cost: c.value };
+                });
+                inTokens.filter(r => r.labels.includes('type="input"')).forEach(r => {
+                    const model = r.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    const provider = r.labels.match(/provider="([^"]+)"/)[1];
+                    if (costData[`${model}|${provider}`]) costData[`${model}|${provider}`].inTokens = r.value;
+                });
+                outTokens.filter(r => r.labels.includes('type="output"')).forEach(r => {
+                    const model = r.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    const provider = r.labels.match(/provider="([^"]+)"/)[1];
+                    if (costData[`${model}|${provider}`]) costData[`${model}|${provider}`].outTokens = r.value;
+                });
+
+                Object.values(costData).sort((a,b) => b.cost - a.cost).forEach(d => {
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `
+                        <td><strong>${d.model}</strong></td>
+                        <td>${d.provider}</td>
+                        <td>${(d.inTokens||0).toLocaleString()}</td>
+                        <td>${(d.outTokens||0).toLocaleString()}</td>
+                        <td>$${d.cost.toFixed(6)}</td>
+                    `;
+                    tbody.appendChild(tr);
+                });
+            } catch (e) {
+                console.error('Costs load failed:', e);
+            }
+        }
+
+        async function loadStreaming() {
+            try {
+                const text = await fetchText('/metrics/streaming');
+                const metrics = parsePrometheusMetrics(text);
+                const tbody = document.querySelector('#streamingTable tbody');
+                tbody.innerHTML = '';
+                
+                const streams = metrics.freellmapi_streaming_requests_total || [];
+                const ttfb = metrics.freellmapi_ttfb_avg || [];
+                
+                const streamData = {};
+                streams.forEach(s => {
+                    const model = s.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    const type = s.labels.match(/type="([^"]+)"/)[1];
+                    if (!streamData[model]) streamData[model] = {};
+                    streamData[model][type] = s.value;
+                });
+                ttfb.forEach(t => {
+                    const model = t.labels.match(/model="([^"]+)"/)[1].replace(/_/g, '-').replace(/-/g, '.').replace(/_/g, '-');
+                    if (streamData[model]) streamData[model].ttfb = t.value;
+                });
+
+                Object.entries(streamData).sort((a,b) => (b[1].chat||0) - (a[1].chat||0)).forEach(([model, d]) => {
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `
+                        <td><strong>${model}</strong></td>
+                        <td>${d.chat || 0}</td>
+                        <td>${d.stream || 0}</td>
+                        <td>${d.ttfb ? d.ttfb.toFixed(0) + 'ms' : 'N/A'}</td>
+                    `;
+                    tbody.appendChild(tr);
+                });
+            } catch (e) {
+                console.error('Streaming load failed:', e);
+            }
+        }
+
+        async function refreshAll() {
+            if (isLoading) return;
+            isLoading = true;
+            refreshBtn.classList.add('loading');
+            refreshBtn.querySelector('.spinner').style.display = 'block';
+            refreshBtn.childNodes[1].textContent = ' Refreshing...';
+            
+            await Promise.all([
+                loadOverview(),
+                loadModels(),
+                loadProviders(),
+                loadCosts(),
+                loadStreaming()
+            ]);
+            
+            refreshBtn.classList.remove('loading');
+            refreshBtn.querySelector('.spinner').style.display = 'none';
+            refreshBtn.childNodes[1].textContent = ' Refresh';
+            isLoading = false;
+        }
+
+        refreshBtn.addEventListener('click', refreshAll);
+        
+        // Auto-refresh every 30 seconds
+        setInterval(refreshAll, 30000);
+        
+        // Initial load
+        refreshAll();
+    </script>
+</body>
+</html>

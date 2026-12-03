@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+# freellmapi-modelcard - Model Card Generator & Compliance Reporting
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'modelcard.db'
+CARDS_DIR = Path.home() / '.freellmapi' / 'model_cards'
+DB.parent.mkdir(parents=True, exist_ok=True)
+CARDS_DIR.mkdir(parents=True, exist_ok=True)
+
+class ModelCardEngine:
+    def __init__(self):
+        self.init_db()
+        self.templates = {
+            'standard': self._standard_template,
+            'huggingface': self._hf_template,
+            'eu_ai_act': self._eu_ai_act_template,
+            'gdpr': self._gdpr_template,
+            'soc2': self._soc2_template,
+            'custom': self._custom_template
+        }
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_cards (
+                id TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                template TEXT DEFAULT 'standard',
+                content TEXT NOT NULL,  -- JSON: structured card content
+                markdown TEXT,  -- Rendered markdown
+                html TEXT,  -- Rendered HTML
+                status TEXT DEFAULT 'draft',  -- draft, published, archived
+                published_at TEXT,
+                published_by TEXT,
+                tags TEXT,  -- JSON array
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_card_sections (
+                id TEXT PRIMARY KEY,
+                card_id TEXT NOT NULL,
+                section_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                order_index INTEGER NOT NULL,
+                required INTEGER DEFAULT 0,
+                FOREIGN KEY (card_id) REFERENCES model_cards(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS compliance_reports (
+                id TEXT PRIMARY KEY,
+                model_card_id TEXT NOT NULL,
+                framework TEXT NOT NULL,  -- eu_ai_act, gdpr, soc2, hipaa, nist_ai_rmf, iso_42001
+                status TEXT DEFAULT 'pending',  -- pending, compliant, non_compliant, needs_review
+                findings TEXT,  -- JSON array of findings
+                score REAL,  -- 0-100 compliance score
+                evidence TEXT,  -- JSON: links to evidence
+                generated_at TEXT NOT NULL,
+                generated_by TEXT,
+                reviewed_at TEXT,
+                reviewed_by TEXT,
+                FOREIGN KEY (model_card_id) REFERENCES model_cards(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS compliance_requirements (
+                id TEXT PRIMARY KEY,
+                framework TEXT NOT NULL,
+                requirement_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                category TEXT,
+                severity TEXT,  -- mandatory, recommended, optional
+                evidence_type TEXT,  -- document, test_result, audit_log, code_review
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_card_versions (
+                id TEXT PRIMARY KEY,
+                model_card_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                content_snapshot TEXT,  -- JSON
+                changelog TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT,
+                FOREIGN KEY (model_card_id) REFERENCES model_cards(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_cards_model ON model_cards(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_cards_status ON model_cards(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_sections_card ON model_card_sections(card_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_compliance_card ON compliance_reports(model_card_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_compliance_framework ON compliance_reports(framework)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_requirements_framework ON compliance_requirements(framework)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_versions_card ON model_card_versions(model_card_id)")
+        conn.commit()
+        conn.close()
+        
+        # Load builtin requirements
+        self._load_builtin_requirements()
+    
+    def _load_builtin_requirements(self):
+        """Load builtin compliance requirements"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM compliance_requirements")
+        if c.fetchone()[0] > 0:
+            conn.close()
+            return
+        
+        now = datetime.now().isoformat()
+        requirements = [
+            # EU AI Act
+            {'framework': 'eu_ai_act', 'requirement_id': 'ART_9', 'title': 'Risk Management System', 'description': 'Establish and maintain a risk management system', 'category': 'Risk Management', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'eu_ai_act', 'requirement_id': 'ART_10', 'title': 'Data Governance', 'description': 'Training, validation and testing data sets shall be relevant, sufficiently representative, and free of errors', 'category': 'Data Governance', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'eu_ai_act', 'requirement_id': 'ART_11', 'title': 'Technical Documentation', 'description': 'Technical documentation demonstrating compliance', 'category': 'Documentation', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'eu_ai_act', 'requirement_id': 'ART_12', 'title': 'Record Keeping', 'description': 'Automatic logging of events', 'category': 'Logging', 'severity': 'mandatory', 'evidence_type': 'audit_log'},
+            {'framework': 'eu_ai_act', 'requirement_id': 'ART_13', 'title': 'Transparency and Information Provision', 'description': 'Instructions for use and transparency to users', 'category': 'Transparency', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'eu_ai_act', 'requirement_id': 'ART_14', 'title': 'Human Oversight', 'description': 'Human oversight measures', 'category': 'Human Oversight', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'eu_ai_act', 'requirement_id': 'ART_15', 'title': 'Accuracy, Robustness and Cybersecurity', 'description': 'Appropriate level of accuracy, robustness and cybersecurity', 'category': 'Security', 'severity': 'mandatory', 'evidence_type': 'test_result'},
+            
+            # GDPR
+            {'framework': 'gdpr', 'requirement_id': 'ART_5', 'title': 'Principles of Processing', 'description': 'Lawfulness, fairness, transparency, purpose limitation, data minimization, accuracy, storage limitation, integrity and confidentiality', 'category': 'Data Processing', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'gdpr', 'requirement_id': 'ART_25', 'title': 'Data Protection by Design and by Default', 'description': 'Implement appropriate technical and organisational measures', 'category': 'Privacy by Design', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'gdpr', 'requirement_id': 'ART_32', 'title': 'Security of Processing', 'description': 'Appropriate technical and organisational measures to ensure security', 'category': 'Security', 'severity': 'mandatory', 'evidence_type': 'test_result'},
+            {'framework': 'gdpr', 'requirement_id': 'ART_35', 'title': 'Data Protection Impact Assessment', 'description': 'DPIA for high-risk processing', 'category': 'Impact Assessment', 'severity': 'mandatory', 'evidence_type': 'document'},
+            
+            # SOC2
+            {'framework': 'soc2', 'requirement_id': 'CC6.1', 'title': 'Logical Access Controls', 'description': 'Restrict logical access to information assets', 'category': 'Access Control', 'severity': 'mandatory', 'evidence_type': 'audit_log'},
+            {'framework': 'soc2', 'requirement_id': 'CC6.7', 'title': 'Data Transmission Protection', 'description': 'Encrypt data in transit', 'category': 'Encryption', 'severity': 'mandatory', 'evidence_type': 'test_result'},
+            {'framework': 'soc2', 'requirement_id': 'CC7.2', 'title': 'System Monitoring', 'description': 'Monitor system components for anomalies', 'category': 'Monitoring', 'severity': 'mandatory', 'evidence_type': 'audit_log'},
+            
+            # NIST AI RMF
+            {'framework': 'nist_ai_rmf', 'requirement_id': 'GOVERN_1', 'title': 'AI Governance Policies', 'description': 'Policies, processes, and procedures for AI governance', 'category': 'Governance', 'severity': 'recommended', 'evidence_type': 'document'},
+            {'framework': 'nist_ai_rmf', 'requirement_id': 'MAP_1', 'title': 'Context Establishment', 'description': 'Understand and document AI system context', 'category': 'Context', 'severity': 'recommended', 'evidence_type': 'document'},
+            {'framework': 'nist_ai_rmf', 'requirement_id': 'MEASURE_1', 'title': 'Risk Measurement', 'description': 'Measure and monitor AI risks', 'category': 'Measurement', 'severity': 'recommended', 'evidence_type': 'test_result'},
+            {'framework': 'nist_ai_rmf', 'requirement_id': 'MANAGE_1', 'title': 'Risk Management', 'description': 'Prioritize and manage AI risks', 'category': 'Management', 'severity': 'recommended', 'evidence_type': 'document'},
+            
+            # ISO 42001
+            {'framework': 'iso_42001', 'requirement_id': 'CLAUSE_4', 'title': 'Context of Organization', 'description': 'Understand internal and external issues', 'category': 'Context', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'iso_42001', 'requirement_id': 'CLAUSE_6', 'title': 'AI Risk Assessment', 'description': 'AI risk assessment and treatment', 'category': 'Risk Assessment', 'severity': 'mandatory', 'evidence_type': 'document'},
+            {'framework': 'iso_42001', 'requirement_id': 'CLAUSE_8', 'title': 'AI System Lifecycle', 'description': 'Operational planning and control', 'category': 'Lifecycle', 'severity': 'mandatory', 'evidence_type': 'document'},
+        ]
+        
+        for req in requirements:
+            req_id = hashlib.md5(f"{req['framework']}{req['requirement_id']}".encode()).hexdigest()[:16]
+            c.execute("""
+                INSERT INTO compliance_requirements (id, framework, requirement_id, title, description, category, severity, evidence_type, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (req_id, req['framework'], req['requirement_id'], req['title'], req['description'], req['category'], req['severity'], req['evidence_type'], now))
+        
+        conn.commit()
+        conn.close()
+    
+    def create_card(self, id, model_id, model_name, version, template='standard', content=None, tags=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        if content is None:
+            content = self._generate_default_content(model_id, model_name, version)
+        
+        markdown = self.render_markdown(template, content)
+        html = self._markdown_to_html(markdown)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_cards (id, model_id, model_name, version, template, content, markdown, html, status, tags, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)
+        """, (id, model_id, model_name, version, template, json.dumps(content), markdown, html, json.dumps(tags or []), now, now, created_by))
+        
+        # Create sections
+        for i, (key, section) in enumerate(content.items()):
+            if isinstance(section, dict) and 'title' in section:
+                section_id = hashlib.md5(f"{id}{key}".encode()).hexdigest()[:16]
+                c.execute("""
+                    INSERT INTO model_card_sections (id, card_id, section_key, title, content, order_index, required)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (section_id, id, key, section['title'], json.dumps(section), i, section.get('required', 0)))
+        
+        conn.commit()
+        conn.close()
+        return id
+    
+    def _generate_default_content(self, model_id, model_name, version):
+        return {
+            'model_details': {
+                'title': 'Model Details',
+                'required': True,
+                'model_id': model_id,
+                'model_name': model_name,
+                'version': version,
+                'model_type': 'LLM',
+                'architecture': 'Transformer',
+                'parameters': '7B',
+                'license': 'Apache 2.0',
+                'developers': ['Team'],
+                'contact': 'team@example.com'
+            },
+            'intended_use': {
+                'title': 'Intended Use',
+                'required': True,
+                'primary_use': 'Text generation, code completion, reasoning',
+                'out_of_scope': 'Medical diagnosis, legal advice, financial advice',
+                'users': 'Developers, researchers, enterprise'
+            },
+            'factors': {
+                'title': 'Factors',
+                'required': True,
+                'relevant_factors': ['Language', 'Domain', 'Prompt style'],
+                'evaluation_factors': ['Accuracy', 'Latency', 'Safety', 'Bias']
+            },
+            'metrics': {
+                'title': 'Metrics',
+                'required': True,
+                'model_performance': {},
+                'benchmark_results': {}
+            },
+            'evaluation_data': {
+                'title': 'Evaluation Data',
+                'required': True,
+                'datasets': [],
+                'preprocessing': ''
+            },
+            'training_data': {
+                'title': 'Training Data',
+                'required': True,
+                'datasets': [],
+                'preprocessing': '',
+                'size': 'Unknown'
+            },
+            'quantitative_analysis': {
+                'title': 'Quantitative Analysis',
+                'required': False,
+                'results': {}
+            },
+            'ethical_considerations': {
+                'title': 'Ethical Considerations',
+                'required': True,
+                'bias_risks': [],
+                'fairness': '',
+                'privacy': '',
+                'security': ''
+            },
+            'caveats': {
+                'title': 'Caveats and Recommendations',
+                'required': True,
+                'limitations': [],
+                'recommendations': []
+            }
+        }
+    
+    def render_markdown(self, template, content):
+        if template in self.templates:
+            return self.templates[template](content)
+        return self._standard_template(content)
+    
+    def _standard_template(self, content):
+        md = []
+        md.append(f"# Model Card: {content.get('model_details', {}).get('model_name', 'Unknown')}")
+        md.append(f"\n**Version:** {content.get('model_details', {}).get('version', 'Unknown')}  ")
+        md.append(f"**Model ID:** {content.get('model_details', {}).get('model_id', 'Unknown')}  ")
+        md.append(f"**Type:** {content.get('model_details', {}).get('model_type', 'Unknown')}  ")
+        md.append(f"**Architecture:** {content.get('model_details', {}).get('architecture', 'Unknown')}  ")
+        md.append(f"**Parameters:** {content.get('model_details', {}).get('parameters', 'Unknown')}  ")
+        md.append(f"**License:** {content.get('model_details', {}).get('license', 'Unknown')}  ")
+        md.append(f"\n---\n")
+        
+        for key in ['intended_use', 'factors', 'metrics', 'evaluation_data', 'training_data', 'quantitative_analysis', 'ethical_considerations', 'caveats']:
+            if key in content:
+                section = content[key]
+                md.append(f"## {section.get('title', key.replace('_', ' ').title())}\n")
+                for k, v in section.items():
+                    if k != 'title':
+                        if isinstance(v, (dict, list)):
+                            md.append(f"**{k.replace('_', ' ').title()}:**\n```json\n{json.dumps(v, indent=2)}\n```\n")
+                        else:
+                            md.append(f"**{k.replace('_', ' ').title()}:** {v}\n")
+                md.append("\n---\n")
+        
+        return '\n'.join(md)
+    
+    def _hf_template(self, content):
+        # Hugging Face model card format
+        md = []
+        md.append(f"---")
+        md.append(f"tags:")
+        for tag in content.get('model_details', {}).get('tags', ['text-generation']):
+            md.append(f"  - {tag}")
+        md.append(f"license: {content.get('model_details', {}).get('license', 'apache-2.0')}")
+        md.append(f"language:")
+        md.append(f"  - en")
+        md.append(f"---")
+        md.append(f"\n# {content.get('model_details', {}).get('model_name', 'Model')}\n")
+        return '\n'.join(md) + '\n\n' + self._standard_template(content)
+    
+    def _eu_ai_act_template(self, content):
+        md = []
+        md.append("# EU AI Act Compliance Model Card\n")
+        md.append(f"**Model:** {content.get('model_details', {}).get('model_name', 'Unknown')}")
+        md.append(f"**Version:** {content.get('model_details', {}).get('version', 'Unknown')}")
+        md.append(f"**Risk Classification:** {'High-risk' if content.get('model_details', {}).get('risk_level') == 'high' else 'Limited/Minimal'}")
+        md.append("\n---\n")
+        return '\n'.join(md) + '\n\n' + self._standard_template(content)
+    
+    def _gdpr_template(self, content):
+        md = []
+        md.append("# GDPR Compliance Model Card\n")
+        md.append(f"**Model:** {content.get('model_details', {}).get('model_name', 'Unknown')}")
+        md.append(f"**Data Controller:** {content.get('model_details', {}).get('data_controller', 'Unknown')}")
+        md.append(f"**Legal Basis:** {content.get('model_details', {}).get('legal_basis', 'Legitimate interest')}")
+        md.append("\n---\n")
+        return '\n'.join(md) + '\n\n' + self._standard_template(content)
+    
+    def _soc2_template(self, content):
+        md = []
+        md.append("# SOC 2 Compliance Model Card\n")
+        md.append(f"**Model:** {content.get('model_details', {}).get('model_name', 'Unknown')}")
+        md.append(f"**Service Organization:** {content.get('model_details', {}).get('service_org', 'Unknown')}")
+        md.append("\n---\n")
+        return '\n'.join(md) + '\n\n' + self._standard_template(content)
+    
+    def _custom_template(self, content):
+        return self._standard_template(content)
+    
+    def _markdown_to_html(self, markdown):
+        # Simple markdown to HTML conversion
+        html = markdown.replace('\n', '<br>')
+        html = html.replace('# ', '<h1>').replace('## ', '<h2>').replace('### ', '<h3>')
+        html = html.replace('**', '<strong>').replace('**', '</strong>')
+        html = html.replace('```json\n', '<pre><code class="json">').replace('\n```', '</code></pre>')
+        return f"<html><body>{html}</body></html>"
+    
+    def get_card(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM model_cards WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_cards(self, model_id=None, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM model_cards WHERE 1=1"
+        params = []
+        if model_id:
+            query += " AND model_id = ?"
+            params.append(model_id)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def publish_card(self, id, published_by):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE model_cards SET status = 'published', published_at = ?, published_by = ?, updated_at = ? WHERE id = ?", (now, published_by, now, id))
+        
+        # Create version snapshot
+        card = self.get_card(id)
+        if card:
+            version_id = hashlib.md5(f"{id}{now}".encode()).hexdigest()[:16]
+            c.execute("""
+                INSERT INTO model_card_versions (id, model_card_id, version, content_snapshot, changelog, created_at, created_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (version_id, id, card['version'], card['content'], 'Published version', now, published_by))
+        
+        conn.commit()
+        conn.close()
+    
+    def export_card(self, id, format='markdown', output=None):
+        card = self.get_card(id)
+        if not card:
+            return None
+        
+        if format == 'markdown':
+            content = card['markdown']
+        elif format == 'html':
+            content = card['html']
+        elif format == 'json':
+            content = json.dumps(json.loads(card['content']), indent=2)
+        else:
+            content = card['markdown']
+        
+        if output:
+            with open(output, 'w') as f:
+                f.write(content)
+            return output
+        return content
+    
+    # Compliance
+    def generate_compliance_report(self, model_card_id, framework, generated_by="cli"):
+        card = self.get_card(model_card_id)
+        if not card:
+            return None
+        
+        # Get requirements for framework
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM compliance_requirements WHERE framework = ?", (framework,))
+        req_rows = c.fetchall()
+        req_cols = [d[0] for d in c.description]
+        requirements = [dict(zip(req_cols, r)) for r in req_rows]
+        
+        # Mock compliance check
+        findings = []
+        passed = 0
+        for req in requirements:
+            # Simulate check
+            check_passed = True  # Mock
+            findings.append({
+                'requirement_id': req['requirement_id'],
+                'title': req['title'],
+                'status': 'passed' if check_passed else 'failed',
+                'severity': req['severity'],
+                'evidence': f"Mock evidence for {req['requirement_id']}"
+            })
+            if check_passed:
+                passed += 1
+        
+        score = (passed / len(requirements) * 100) if requirements else 0
+        status = 'compliant' if score >= 90 else ('needs_review' if score >= 70 else 'non_compliant')
+        
+        report_id = hashlib.md5(f"{model_card_id}{framework}{datetime.now().isoformat()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        c.execute("""
+            INSERT INTO compliance_reports (id, model_card_id, framework, status, findings, score, evidence, generated_at, generated_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (report_id, model_card_id, framework, status, json.dumps(findings), score, json.dumps({}), now, generated_by))
+        conn.commit()
+        conn.close()
+        
+        return report_id
+    
+    def get_compliance_report(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM compliance_reports WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_compliance_reports(self, model_card_id=None, framework=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM compliance_reports WHERE 1=1"
+        params = []
+        if model_card_id:
+            query += " AND model_card_id = ?"
+            params.append(model_card_id)
+        if framework:
+            query += " AND framework = ?"
+            params.append(framework)
+        query += " ORDER BY generated_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def list_requirements(self, framework=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if framework:
+            c.execute("SELECT * FROM compliance_requirements WHERE framework = ?", (framework,))
+        else:
+            c.execute("SELECT * FROM compliance_requirements")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def list_versions(self, model_card_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM model_card_versions WHERE model_card_id = ? ORDER BY created_at DESC", (model_card_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+
+
+engine = ModelCardEngine()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Model Card Generator & Compliance Reporting')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Model Cards
+    mc_parser = subparsers.add_parser('card', help='Model cards')
+    mc_sub = mc_parser.add_subparsers(dest='mc_cmd', required=True)
+    
+    mc_create = mc_sub.add_parser('create', help='Create model card')
+    mc_create.add_argument('id', help='Card ID')
+    mc_create.add_argument('model_id', help='Model ID')
+    mc_create.add_argument('model_name', help='Model name')
+    mc_create.add_argument('version', help='Version')
+    mc_create.add_argument('--template', default='standard', choices=['standard', 'huggingface', 'eu_ai_act', 'gdpr', 'soc2', 'custom'])
+    mc_create.add_argument('--content', help='JSON content')
+    mc_create.add_argument('--tags', help='JSON tags')
+    
+    mc_list = mc_sub.add_parser('list', help='List model cards')
+    mc_list.add_argument('--model', help='Filter by model ID')
+    mc_list.add_argument('--status', help='Filter by status')
+    
+    mc_get = mc_sub.add_parser('get', help='Get model card')
+    mc_get.add_argument('id', help='Card ID')
+    
+    mc_publish = mc_sub.add_parser('publish', help='Publish model card')
+    mc_publish.add_argument('id', help='Card ID')
+    mc_publish.add_argument('by', help='Published by')
+    
+    mc_export = mc_sub.add_parser('export', help='Export model card')
+    mc_export.add_argument('id', help='Card ID')
+    mc_export.add_argument('--format', default='markdown', choices=['markdown', 'html', 'json'])
+    mc_export.add_argument('--output', help='Output file')
+    
+    mc_versions = mc_sub.add_parser('versions', help='List versions')
+    mc_versions.add_argument('id', help='Card ID')
+    
+    # Compliance
+    comp_parser = subparsers.add_parser('compliance', help='Compliance reports')
+    comp_sub = comp_parser.add_subparsers(dest='comp_cmd', required=True)
+    
+    comp_generate = comp_sub.add_parser('generate', help='Generate compliance report')
+    comp_generate.add_argument('card_id', help='Model card ID')
+    comp_generate.add_argument('framework', choices=['eu_ai_act', 'gdpr', 'soc2', 'hipaa', 'nist_ai_rmf', 'iso_42001'])
+    comp_generate.add_argument('--by', default='cli', help='Generated by')
+    
+    comp_list = comp_sub.add_parser('list', help='List compliance reports')
+    comp_list.add_argument('--card', help='Filter by model card ID')
+    comp_list.add_argument('--framework', help='Filter by framework')
+    
+    comp_get = comp_sub.add_parser('get', help='Get compliance report')
+    comp_get.add_argument('id', help='Report ID')
+    
+    comp_reqs = comp_sub.add_parser('requirements', help='List requirements')
+    comp_reqs.add_argument('--framework', help='Filter by framework')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        engine.init_db()
+        print("Model card database initialized")
+        
+    elif args.command == 'card':
+        if args.mc_cmd == 'create':
+            content = json.loads(args.content) if args.content else None
+            tags = json.loads(args.tags) if args.tags else None
+            engine.create_card(args.id, args.model_id, args.model_name, args.version, args.template, content, tags)
+            print(f"Created model card: {args.id}")
+        elif args.mc_cmd == 'list':
+            cards = engine.list_cards(args.model, args.status)
+            print(f"{'ID':<30} {'Model':<30} {'Version':<12} {'Template':<15} {'Status':<10} {'Published'}")
+            print("-" * 110)
+            for c in cards:
+                pub = c['published_at'][:19] if c['published_at'] else 'Draft'
+                print(f"{c['id']:<30} {c['model_name']:<30} {c['version']:<12} {c['template']:<15} {c['status']:<10} {pub}")
+        elif args.mc_cmd == 'get':
+            card = engine.get_card(args.id)
+            if card:
+                print(json.dumps(card, indent=2))
+            else:
+                print(f"Card not found: {args.id}")
+        elif args.mc_cmd == 'publish':
+            engine.publish_card(args.id, args.by)
+            print(f"Published model card: {args.id}")
+        elif args.mc_cmd == 'export':
+            content = engine.export_card(args.id, args.format, args.output)
+            if content:
+                if args.output:
+                    print(f"Exported to {args.output}")
+                else:
+                    print(content)
+            else:
+                print(f"Card not found: {args.id}")
+        elif args.mc_cmd == 'versions':
+            versions = engine.list_versions(args.id)
+            print(f"{'ID':<20} {'Version':<15} {'Date':<20} {'By':<20} {'Changelog'}")
+            print("-" * 90)
+            for v in versions:
+                print(f"{v['id']:<20} {v['version']:<15} {v['created_at'][:19]:<20} {v['created_by']:<20} {v['changelog'][:30]}")
+                
+    elif args.command == 'compliance':
+        if args.comp_cmd == 'generate':
+            report_id = engine.generate_compliance_report(args.card_id, args.framework, args.by)
+            if report_id:
+                print(f"Generated compliance report: {report_id}")
+            else:
+                print(f"Model card not found: {args.card_id}")
+        elif args.comp_cmd == 'list':
+            reports = engine.list_compliance_reports(args.card, args.framework)
+            print(f"{'ID':<20} {'Card':<30} {'Framework':<15} {'Status':<15} {'Score':>6} {'Generated'}")
+            print("-" * 100)
+            for r in reports:
+                print(f"{r['id']:<20} {r['model_card_id']:<30} {r['framework']:<15} {r['status']:<15} {r['score']:>5.1f}% {r['generated_at'][:19]}")
+        elif args.comp_cmd == 'get':
+            report = engine.get_compliance_report(args.id)
+            if report:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"Report not found: {args.id}")
+        elif args.comp_cmd == 'requirements':
+            reqs = engine.list_requirements(args.framework)
+            print(f"{'Framework':<15} {'Req ID':<12} {'Title':<40} {'Category':<20} {'Severity':<12} {'Evidence'}")
+            print("-" * 115)
+            for r in reqs:
+                print(f"{r['framework']:<15} {r['requirement_id']:<12} {r['title'][:40]:<40} {r['category']:<20} {r['severity']:<12} {r['evidence_type']}")
+
+
+if __name__ == '__main__':
+    main()

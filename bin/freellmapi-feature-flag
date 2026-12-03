@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+# freellmapi-feature-flag - Feature flag system for gradual rollouts
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+DB = Path.home() / '.freellmapi' / 'feature_flags.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class FeatureFlagManager:
+    def __init__(self):
+        self.init_db()
+        self.cache = {}
+        self.cache_ttl = 60  # seconds
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS feature_flags (
+                key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                enabled INTEGER DEFAULT 0,
+                rollout_percentage REAL DEFAULT 0,
+                targeting_rules TEXT,
+                variants TEXT,
+                default_variant TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS flag_evaluations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                flag_key TEXT NOT NULL,
+                context_hash TEXT NOT NULL,
+                variant TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS flag_analytics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                flag_key TEXT NOT NULL,
+                variant TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                event_value REAL,
+                timestamp TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_evaluations_flag ON flag_evaluations(flag_key)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_analytics_flag ON flag_analytics(flag_key)")
+        conn.commit()
+        conn.close()
+    
+    def create_flag(self, key, name, description="", enabled=False, rollout_percentage=0,
+                   targeting_rules=None, variants=None, default_variant="control", created_by="cli"):
+        """Create a new feature flag"""
+        if variants is None:
+            variants = {"control": {}, "treatment": {}}
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO feature_flags 
+            (key, name, description, enabled, rollout_percentage, targeting_rules, variants, default_variant, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            key, name, description, 1 if enabled else 0, rollout_percentage,
+            json.dumps(targeting_rules or []), json.dumps(variants), default_variant,
+            datetime.now().isoformat(), datetime.now().isoformat(), created_by
+        ))
+        conn.commit()
+        conn.close()
+        self._invalidate_cache(key)
+    
+    def get_flag(self, key):
+        """Get flag configuration"""
+        if key in self.cache and (time.time() - self.cache[key]['cached_at']) < self.cache_ttl:
+            return self.cache[key]['data']
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM feature_flags WHERE key = ?", (key,))
+        row = c.fetchone()
+        conn.close()
+        
+        if not row:
+            return None
+        
+        flag = {
+            'key': row[0], 'name': row[1], 'description': row[2],
+            'enabled': bool(row[3]), 'rollout_percentage': row[4],
+            'targeting_rules': json.loads(row[5]) if row[5] else [],
+            'variants': json.loads(row[6]) if row[6] else {},
+            'default_variant': row[7], 'created_at': row[8], 'updated_at': row[9],
+            'created_by': row[10]
+        }
+        
+        self.cache[key] = {'data': flag, 'cached_at': time.time()}
+        return flag
+    
+    def evaluate(self, key, context=None):
+        """Evaluate a feature flag for a given context"""
+        flag = self.get_flag(key)
+        if not flag or not flag['enabled']:
+            return {'variant': flag['default_variant'] if flag else 'control', 'enabled': False, 'reason': 'flag_disabled'}
+        
+        context = context or {}
+        context_hash = self._hash_context(key, context)
+        
+        # Check targeting rules first
+        for rule in flag['targeting_rules']:
+            if self._match_rule(rule, context):
+                variant = rule.get('variant', flag['default_variant'])
+                self._record_evaluation(key, context_hash, variant)
+                return {'variant': variant, 'enabled': True, 'reason': 'targeting_rule', 'rule': rule}
+        
+        # Check rollout percentage
+        if flag['rollout_percentage'] > 0:
+            # Consistent hashing for stable assignment
+            hash_val = int(hashlib.md5(context_hash.encode()).hexdigest(), 16)
+            percentile = (hash_val % 10000) / 100  # 0-100
+            
+            if percentile < flag['rollout_percentage']:
+                # Assign variant based on variant weights
+                variant = self._select_variant(flag['variants'], hash_val)
+                self._record_evaluation(key, context_hash, variant)
+                return {'variant': variant, 'enabled': True, 'reason': 'rollout', 'percentile': percentile}
+        
+        # Default variant
+        self._record_evaluation(key, context_hash, flag['default_variant'])
+        return {'variant': flag['default_variant'], 'enabled': False, 'reason': 'default'}
+    
+    def _hash_context(self, key, context):
+        """Create deterministic hash from context"""
+        # Sort keys for consistency
+        sorted_context = {k: context[k] for k in sorted(context.keys())}
+        content = f"{key}:{json.dumps(sorted_context, sort_keys=True)}"
+        return hashlib.md5(content.encode()).hexdigest()
+    
+    def _match_rule(self, rule, context):
+        """Check if context matches targeting rule"""
+        for condition in rule.get('conditions', []):
+            field = condition.get('field')
+            operator = condition.get('operator')
+            value = condition.get('value')
+            
+            if field not in context:
+                return False
+            
+            context_value = context[field]
+            
+            if operator == 'equals':
+                if context_value != value:
+                    return False
+            elif operator == 'in':
+                if context_value not in value:
+                    return False
+            elif operator == 'contains':
+                if value not in str(context_value):
+                    return False
+            elif operator == 'gt':
+                if not (context_value > value):
+                    return False
+            elif operator == 'lt':
+                if not (context_value < value):
+                    return False
+            elif operator == 'starts_with':
+                if not str(context_value).startswith(str(value)):
+                    return False
+        
+        return True
+    
+    def _select_variant(self, variants, hash_val):
+        """Select variant based on weights"""
+        if not variants:
+            return 'control'
+        
+        # Simple weight-based selection
+        total_weight = sum(v.get('weight', 1) for v in variants.values())
+        if total_weight == 0:
+            return list(variants.keys())[0]
+        
+        target = (hash_val % 10000) / 10000 * total_weight
+        cumulative = 0
+        
+        for variant_name, variant_config in variants.items():
+            weight = variant_config.get('weight', 1)
+            cumulative += weight
+            if target <= cumulative:
+                return variant_name
+        
+        return list(variants.keys())[-1]
+    
+    def _record_evaluation(self, key, context_hash, variant):
+        """Record flag evaluation for analytics"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO flag_evaluations (flag_key, context_hash, variant, timestamp)
+            VALUES (?, ?, ?, ?)
+        """, (key, context_hash, variant, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def track_event(self, key, variant, event_type, event_value=None):
+        """Track custom event for flag analytics"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO flag_analytics (flag_key, variant, event_type, event_value, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+        """, (key, variant, event_type, event_value, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def get_analytics(self, key, days=7):
+        """Get flag analytics"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        since = (datetime.now() - timedelta(days=days)).isoformat()
+        
+        # Evaluations
+        c.execute("""
+            SELECT variant, COUNT(*) FROM flag_evaluations
+            WHERE flag_key = ? AND timestamp >= ?
+            GROUP BY variant
+        """, (key, since))
+        evaluations = {row[0]: row[1] for row in c.fetchall()}
+        
+        # Events
+        c.execute("""
+            SELECT variant, event_type, COUNT(*), AVG(event_value)
+            FROM flag_analytics
+            WHERE flag_key = ? AND timestamp >= ?
+            GROUP BY variant, event_type
+        """, (key, since))
+        events = {}
+        for row in c.fetchall():
+            if row[0] not in events:
+                events[row[0]] = {}
+            events[row[0]][row[1]] = {'count': row[2], 'avg_value': row[3]}
+        
+        conn.close()
+        
+        return {
+            'flag_key': key,
+            'evaluations': evaluations,
+            'events': events
+        }
+    
+    def list_flags(self, enabled_only=False):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        if enabled_only:
+            c.execute("SELECT key, name, description, enabled, rollout_percentage, default_variant, updated_at FROM feature_flags WHERE enabled = 1 ORDER BY updated_at DESC")
+        else:
+            c.execute("SELECT key, name, description, enabled, rollout_percentage, default_variant, updated_at FROM feature_flags ORDER BY updated_at DESC")
+        
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'key': row[0], 'name': row[1], 'description': row[2],
+                'enabled': bool(row[3]), 'rollout_percentage': row[4],
+                'default_variant': row[5], 'updated_at': row[6]
+            }
+            for row in rows
+        ]
+    
+    def update_flag(self, key, **kwargs):
+        """Update flag properties"""
+        allowed = ['name', 'description', 'enabled', 'rollout_percentage', 'targeting_rules', 'variants', 'default_variant']
+        updates = []
+        params = []
+        
+        for field in allowed:
+            if field in kwargs:
+                val = kwargs[field]
+                if field in ['targeting_rules', 'variants']:
+                    val = json.dumps(val)
+                if field == 'enabled':
+                    val = 1 if val else 0
+                updates.append(f"{field} = ?")
+                params.append(val)
+        
+        if not updates:
+            return False
+        
+        updates.append("updated_at = ?")
+        params.append(datetime.now().isoformat())
+        params.append(key)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute(f"UPDATE feature_flags SET {', '.join(updates)} WHERE key = ?", params)
+        conn.commit()
+        conn.close()
+        self._invalidate_cache(key)
+        return c.rowcount > 0
+    
+    def delete_flag(self, key):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("DELETE FROM feature_flags WHERE key = ?", (key,))
+        conn.commit()
+        conn.close()
+        self._invalidate_cache(key)
+    
+    def _invalidate_cache(self, key):
+        if key in self.cache:
+            del self.cache[key]
+
+
+manager = FeatureFlagManager()
+
+def main():
+    import argparse
+    from datetime import timedelta
+    
+    parser = argparse.ArgumentParser(description='Feature flag manager')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    create_parser = subparsers.add_parser('create', help='Create feature flag')
+    create_parser.add_argument('key', help='Flag key')
+    create_parser.add_argument('name', help='Flag name')
+    create_parser.add_argument('--description', default='')
+    create_parser.add_argument('--enabled', action='store_true')
+    create_parser.add_argument('--rollout', type=float, default=0, help='Rollout percentage (0-100)')
+    create_parser.add_argument('--variants', help='JSON variants config')
+    create_parser.add_argument('--default-variant', default='control')
+    create_parser.add_argument('--created-by', default='cli')
+    
+    eval_parser = subparsers.add_parser('eval', help='Evaluate flag')
+    eval_parser.add_argument('key', help='Flag key')
+    eval_parser.add_argument('--context', help='JSON context')
+    
+    get_parser = subparsers.add_parser('get', help='Get flag config')
+    get_parser.add_argument('key', help='Flag key')
+    get_parser.add_argument('--json', action='store_true')
+    
+    list_parser = subparsers.add_parser('list', help='List flags')
+    list_parser.add_argument('--enabled-only', action='store_true')
+    list_parser.add_argument('--json', action='store_true')
+    
+    update_parser = subparsers.add_parser('update', help='Update flag')
+    update_parser.add_argument('key', help='Flag key')
+    update_parser.add_argument('--enabled', type=lambda x: x.lower() == 'true')
+    update_parser.add_argument('--rollout', type=float)
+    update_parser.add_argument('--variants', help='JSON variants')
+    update_parser.add_argument('--default-variant')
+    
+    delete_parser = subparsers.add_parser('delete', help='Delete flag')
+    delete_parser.add_argument('key', help='Flag key')
+    
+    analytics_parser = subparsers.add_parser('analytics', help='Get flag analytics')
+    analytics_parser.add_argument('key', help='Flag key')
+    analytics_parser.add_argument('--days', type=int, default=7)
+    analytics_parser.add_argument('--json', action='store_true')
+    
+    track_parser = subparsers.add_parser('track', help='Track event')
+    track_parser.add_argument('key', help='Flag key')
+    track_parser.add_argument('variant', help='Variant')
+    track_parser.add_argument('event_type', help='Event type')
+    track_parser.add_argument('--value', type=float)
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        manager.init_db()
+        print("Feature flag database initialized")
+        
+    elif args.command == 'create':
+        variants = json.loads(args.variants) if args.variants else {"control": {"weight": 1}, "treatment": {"weight": 1}}
+        manager.create_flag(args.key, args.name, args.description, args.enabled, args.rollout, variants=variants, default_variant=args.default_variant, created_by=args.created_by)
+        print(f"Created flag: {args.key}")
+        
+    elif args.command == 'eval':
+        context = json.loads(args.context) if args.context else {}
+        result = manager.evaluate(args.key, context)
+        print(json.dumps(result, indent=2))
+        
+    elif args.command == 'get':
+        flag = manager.get_flag(args.key)
+        if not flag:
+            print(f"Flag not found: {args.key}")
+            return
+        if args.json:
+            print(json.dumps(flag, indent=2))
+        else:
+            print(f"Key: {flag['key']}")
+            print(f"Name: {flag['name']}")
+            print(f"Description: {flag['description']}")
+            print(f"Enabled: {flag['enabled']}")
+            print(f"Rollout: {flag['rollout_percentage']}%")
+            print(f"Default Variant: {flag['default_variant']}")
+            print(f"Variants: {json.dumps(flag['variants'], indent=2)}")
+            print(f"Targeting Rules: {json.dumps(flag['targeting_rules'], indent=2)}")
+            
+    elif args.command == 'list':
+        flags = manager.list_flags(args.enabled_only)
+        if args.json:
+            print(json.dumps(flags, indent=2))
+        else:
+            print(f"{'Key':<30} {'Name':<25} {'Enabled':<8} {'Rollout':>8} {'Default':<15} {'Updated'}")
+            print("-" * 100)
+            for f in flags:
+                print(f"{f['key']:<30} {f['name']:<25} {'✓' if f['enabled'] else '✗':<8} {f['rollout_percentage']:>7.1f}% {f['default_variant']:<15} {f['updated_at'][:16]}")
+                
+    elif args.command == 'update':
+        kwargs = {}
+        if args.enabled is not None: kwargs['enabled'] = args.enabled
+        if args.rollout is not None: kwargs['rollout_percentage'] = args.rollout
+        if args.variants: kwargs['variants'] = json.loads(args.variants)
+        if args.default_variant: kwargs['default_variant'] = args.default_variant
+        
+        if manager.update_flag(args.key, **kwargs):
+            print(f"Updated flag: {args.key}")
+        else:
+            print(f"Flag not found: {args.key}")
+            
+    elif args.command == 'delete':
+        manager.delete_flag(args.key)
+        print(f"Deleted flag: {args.key}")
+        
+    elif args.command == 'analytics':
+        analytics = manager.get_analytics(args.key, args.days)
+        if args.json:
+            print(json.dumps(analytics, indent=2))
+        else:
+            print(f"Analytics for {args.key} (last {args.days} days):")
+            print(f"  Evaluations:")
+            for variant, count in analytics['evaluations'].items():
+                print(f"    {variant}: {count}")
+            print(f"  Events:")
+            for variant, events in analytics['events'].items():
+                print(f"    {variant}:")
+                for event, data in events.items():
+                    print(f"      {event}: {data['count']} (avg: {data['avg_value']})")
+                    
+    elif args.command == 'track':
+        manager.track_event(args.key, args.variant, args.event_type, args.value)
+        print(f"Tracked event: {args.event_type} for {args.key}/{args.variant}")
+
+
+if __name__ == '__main__':
+    main()

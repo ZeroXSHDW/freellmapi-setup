@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+# freellmapi-reqlog - Request/response logging with search
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = "/tmp/freeapi.db"
+LOG_DB = Path.home() / '.freellmapi' / 'request_log.db'
+LOG_DB.parent.mkdir(parents=True, exist_ok=True)
+
+def init_log_db():
+    """Initialize the request log database"""
+    conn = sqlite3.connect(LOG_DB)
+    c = conn.cursor()
+    
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS request_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            model TEXT,
+            provider TEXT,
+            prompt TEXT,
+            response TEXT,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            total_tokens INTEGER,
+            latency_ms INTEGER,
+            status TEXT,
+            error TEXT,
+            request_hash TEXT
+        )
+    """)
+    
+    c.execute("CREATE INDEX IF NOT EXISTS idx_log_timestamp ON request_log(timestamp)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_log_model ON request_log(model)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_log_status ON request_log(status)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_log_hash ON request_log(request_hash)")
+    
+    # Full-text search virtual table
+    c.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS request_log_fts USING fts5(
+            prompt, response, model, provider, error,
+            content='request_log', content_rowid='id'
+        )
+    """)
+    
+    # Triggers to keep FTS in sync
+    c.execute("""
+        CREATE TRIGGER IF NOT EXISTS request_log_ai AFTER INSERT ON request_log BEGIN
+            INSERT INTO request_log_fts(rowid, prompt, response, model, provider, error)
+            VALUES (new.id, new.prompt, new.response, new.model, new.provider, new.error);
+        END
+    """)
+    
+    c.execute("""
+        CREATE TRIGGER IF NOT EXISTS request_log_ad AFTER DELETE ON request_log BEGIN
+            INSERT INTO request_log_fts(request_log_fts, rowid, prompt, response, model, provider, error)
+            VALUES ('delete', old.id, old.prompt, old.response, old.model, old.provider, old.error);
+        END
+    """)
+    
+    c.execute("""
+        CREATE TRIGGER IF NOT EXISTS request_log_au AFTER UPDATE ON request_log BEGIN
+            INSERT INTO request_log_fts(request_log_fts, rowid, prompt, response, model, provider, error)
+            VALUES ('delete', old.id, old.prompt, old.response, old.model, old.provider, old.error);
+            INSERT INTO request_log_fts(rowid, prompt, response, model, provider, error)
+            VALUES (new.id, new.prompt, new.response, new.model, new.provider, new.error);
+        END
+    """)
+    
+    conn.commit()
+    conn.close()
+
+def sync_from_gateway(days=7):
+    """Sync request logs from gateway database"""
+    init_log_db()
+    
+    conn_src = sqlite3.connect(DB)
+    conn_dst = sqlite3.connect(LOG_DB)
+    
+    c_src = conn_src.cursor()
+    c_dst = conn_dst.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    # Get requests from gateway DB
+    c_src.execute("""
+        SELECT 
+            r.created_at,
+            r.requested_model,
+            m.platform,
+            r.input_tokens,
+            r.output_tokens,
+            r.latency_ms,
+            r.status,
+            r.error,
+            r.error_type
+        FROM requests r
+        LEFT JOIN models m ON r.model_db_id = m.id
+        WHERE r.created_at > ?
+        ORDER BY r.created_at DESC
+    """, (since,))
+    
+    rows = c_src.fetchall()
+    
+    synced = 0
+    for row in rows:
+        timestamp, model, provider, in_tok, out_tok, latency, status, error, error_type = row
+        
+        # Generate hash for deduplication
+        import hashlib
+        content = f"{timestamp}|{model}|{in_tok}|{out_tok}|{status}"
+        req_hash = hashlib.md5(content.encode()).hexdigest()
+        
+        # Check if already exists
+        c_dst.execute("SELECT 1 FROM request_log WHERE request_hash = ?", (req_hash,))
+        if c_dst.fetchone():
+            continue
+        
+        # We don't have prompt/response in gateway DB, so we'll store what we have
+        c_dst.execute("""
+            INSERT INTO request_log 
+            (timestamp, model, provider, input_tokens, output_tokens, total_tokens, latency_ms, status, error, request_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            timestamp, model, provider, 
+            in_tok or 0, out_tok or 0, (in_tok or 0) + (out_tok or 0),
+            latency or 0, status, error or error_type or '', req_hash
+        ))
+        synced += 1
+    
+    conn_dst.commit()
+    conn_src.close()
+    conn_dst.close()
+    
+    print(f"Synced {synced} new requests from gateway")
+    return synced
+
+def search_logs(query, limit=20, model=None, status=None, days=30):
+    """Search request logs using FTS"""
+    init_log_db()
+    
+    conn = sqlite3.connect(LOG_DB)
+    c = conn.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    # Build query
+    conditions = ["timestamp > ?"]
+    params = [since]
+    
+    if query:
+        conditions.append("request_log_fts MATCH ?")
+        params.append(query)
+    
+    if model:
+        conditions.append("model = ?")
+        params.append(model)
+    
+    if status:
+        conditions.append("status = ?")
+        params.append(status)
+    
+    where_clause = " AND ".join(conditions)
+    
+    # Search with FTS
+    sql = f"""
+        SELECT r.id, r.timestamp, r.model, r.provider, r.prompt, r.response,
+               r.input_tokens, r.output_tokens, r.total_tokens, r.latency_ms, r.status, r.error
+        FROM request_log r
+    """
+    
+    if query:
+        sql += " JOIN request_log_fts fts ON r.id = fts.rowid"
+    
+    sql += f" WHERE {where_clause} ORDER BY r.timestamp DESC LIMIT ?"
+    params.append(limit)
+    
+    c.execute(sql, params)
+    rows = c.fetchall()
+    conn.close()
+    
+    return [
+        {
+            'id': r[0],
+            'timestamp': r[1],
+            'model': r[2],
+            'provider': r[3],
+            'prompt': r[4],
+            'response': r[5],
+            'input_tokens': r[6],
+            'output_tokens': r[7],
+            'total_tokens': r[8],
+            'latency_ms': r[9],
+            'status': r[10],
+            'error': r[11]
+        }
+        for r in rows
+    ]
+
+def get_stats(days=30):
+    """Get request log statistics"""
+    init_log_db()
+    
+    conn = sqlite3.connect(LOG_DB)
+    c = conn.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    c.execute("""
+        SELECT 
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) as errors,
+            SUM(CASE WHEN status='rate_limited' THEN 1 ELSE 0 END) as rate_limited,
+            AVG(latency_ms) as avg_latency,
+            SUM(total_tokens) as total_tokens
+        FROM request_log
+        WHERE timestamp > ?
+    """, (since,))
+    
+    row = c.fetchone()
+    
+    c.execute("""
+        SELECT model, COUNT(*) as count, AVG(latency_ms) as avg_latency
+        FROM request_log
+        WHERE timestamp > ?
+        GROUP BY model
+        ORDER BY count DESC
+        LIMIT 10
+    """, (since,))
+    
+    by_model = c.fetchall()
+    
+    c.execute("""
+        SELECT date(timestamp) as day, COUNT(*) as count
+        FROM request_log
+        WHERE timestamp > ?
+        GROUP BY day
+        ORDER BY day
+    """, (since,))
+    
+    daily = c.fetchall()
+    
+    conn.close()
+    
+    return {
+        'period_days': days,
+        'total': row[0] or 0,
+        'success': row[1] or 0,
+        'errors': row[2] or 0,
+        'rate_limited': row[3] or 0,
+        'avg_latency': round(row[4] or 0),
+        'total_tokens': row[5] or 0,
+        'by_model': [
+            {'model': m[0], 'count': m[1], 'avg_latency': round(m[2] or 0)}
+            for m in by_model
+        ],
+        'daily': [
+            {'date': d[0], 'count': d[1]}
+            for d in daily
+        ]
+    }
+
+def export_logs(format='json', days=30, output=None):
+    """Export logs to file"""
+    init_log_db()
+    
+    conn = sqlite3.connect(LOG_DB)
+    c = conn.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    c.execute("""
+        SELECT * FROM request_log
+        WHERE timestamp > ?
+        ORDER BY timestamp DESC
+    """, (since,))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    columns = [desc[0] for desc in c.description]
+    
+    if format == 'json':
+        data = [dict(zip(columns, row)) for row in rows]
+        output_str = json.dumps(data, indent=2)
+    elif format == 'csv':
+        import csv
+        from io import StringIO
+        buf = StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(columns)
+        writer.writerows(rows)
+        output_str = buf.getvalue()
+    else:
+        print(f"Unknown format: {format}")
+        return
+    
+    if output:
+        with open(output, 'w') as f:
+            f.write(output_str)
+        print(f"Exported {len(rows)} logs to {output}")
+    else:
+        print(output_str)
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Request/response logging with search')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    sync_parser = subparsers.add_parser('sync', help='Sync from gateway DB')
+    sync_parser.add_argument('--days', type=int, default=7, help='Days to sync')
+    
+    search_parser = subparsers.add_parser('search', help='Search logs')
+    search_parser.add_argument('query', nargs='?', help='Search query')
+    search_parser.add_argument('-m', '--model', help='Filter by model')
+    search_parser.add_argument('-s', '--status', help='Filter by status')
+    search_parser.add_argument('-d', '--days', type=int, default=30, help='Days back')
+    search_parser.add_argument('-l', '--limit', type=int, default=20, help='Result limit')
+    search_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    stats_parser = subparsers.add_parser('stats', help='Show statistics')
+    stats_parser.add_argument('-d', '--days', type=int, default=30, help='Days back')
+    stats_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    export_parser = subparsers.add_parser('export', help='Export logs')
+    export_parser.add_argument('-f', '--format', choices=['json', 'csv'], default='json')
+    export_parser.add_argument('-d', '--days', type=int, default=30)
+    export_parser.add_argument('-o', '--output', help='Output file')
+    
+    subparsers.add_parser('init', help='Initialize log database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        init_log_db()
+        print("Log database initialized")
+        
+    elif args.command == 'sync':
+        sync_from_gateway(args.days)
+        
+    elif args.command == 'search':
+        results = search_logs(args.query or '', args.limit, args.model, args.status, args.days)
+        
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            print(f"Found {len(results)} results:")
+            for r in results:
+                prompt_preview = (r['prompt'] or '')[:80] if r['prompt'] else '(no prompt)'
+                response_preview = (r['response'] or '')[:80] if r['response'] else '(no response)'
+                print(f"\n  [{r['timestamp']}] {r['model']} ({r['provider']}) - {r['status']}")
+                print(f"    Prompt: {prompt_preview}")
+                print(f"    Response: {response_preview}")
+                if r['error']:
+                    print(f"    Error: {r['error'][:80]}")
+                print(f"    Tokens: {r['total_tokens']}, Latency: {r['latency_ms']}ms")
+                
+    elif args.command == 'stats':
+        stats = get_stats(args.days)
+        
+        if args.json:
+            print(json.dumps(stats, indent=2))
+        else:
+            print(f"=== Request Log Stats ({args.days} days) ===")
+            print(f"Total Requests:  {stats['total']:,}")
+            print(f"Successful:      {stats['success']:,}")
+            print(f"Errors:          {stats['errors']:,}")
+            print(f"Rate Limited:    {stats['rate_limited']:,}")
+            print(f"Avg Latency:     {stats['avg_latency']}ms")
+            print(f"Total Tokens:    {stats['total_tokens']:,}")
+            print()
+            print("Top Models:")
+            for m in stats['by_model']:
+                print(f"  {m['model']}: {m['count']} reqs, {m['avg_latency']}ms avg")
+                
+    elif args.command == 'export':
+        export_logs(args.format, args.days, args.output)
+
+if __name__ == '__main__':
+    main()

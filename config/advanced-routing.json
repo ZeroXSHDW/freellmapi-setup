@@ -1,0 +1,71 @@
+{
+  "latency_based_routing": {
+    "enabled": true,
+    "measurement_window_minutes": 10,
+    "min_requests_for_measurement": 5,
+    "latency_thresholds": {
+      "fast": 3000,
+      "normal": 10000,
+      "slow": 30000
+    },
+    "prefer_fast_for": ["fast", "coding"],
+    "prefer_quality_for": ["reasoning", "long_context"]
+  },
+  "cost_aware_routing": {
+    "enabled": true,
+    "prefer_free": true,
+    "max_cost_per_1k_tokens_usd": 0.01,
+    "fallback_to_paid": true
+  },
+  "provider_health_scoring": {
+    "enabled": true,
+    "weights": {
+      "success_rate": 0.4,
+      "latency_p50": 0.3,
+      "latency_p99": 0.2,
+      "availability": 0.1
+    },
+    "min_score_threshold": 0.6,
+    "recalculate_every_minutes": 5
+  },
+  "model_specialization": {
+    "code": {
+      "primary": ["qwen3.8-27b", "deepseek-v4-pro", "qwen3-coder-30-a3b-instruct"],
+      "fallback": ["qwen2.5-coder-32b-instruct", "glm-4.7-flash", "gpt-oss-20b"],
+      "require_tools": true
+    },
+    "reasoning": {
+      "primary": ["nemotron-3.5-lightning", "nemotron-3-ultra-550b", "glm-5.3"],
+      "fallback": ["glm-4.7-flash", "qwen3.8-27b", "gemini-2.5-flash"],
+      "require_tools": false,
+      "min_context": 64000
+    },
+    "vision": {
+      "primary": ["gemini-2.5-flash", "gemini-3.5-flash", "qwen3.8-omni-flash"],
+      "fallback": ["qwen3-omni-flash", "qwen3-vl-plus", "llama-4-scout-17b-16e-instruct"],
+      "require_vision": true
+    },
+    "fast": {
+      "primary": ["gpt-oss-20b", "qwen3.8-flash", "gemini-2.5-flash-lite"],
+      "fallback": ["deepseek-v4-flash", "glm-5.3-flash", "qwen3.7-flash"],
+      "max_latency_ms": 5000
+    },
+    "long_context": {
+      "primary": ["glm-5.3", "glm-5.3-flash", "gemini-2.5-flash"],
+      "fallback": ["qwen3.8-27b", "nemotron-3-ultra-550b", "llama-3.3-70b"],
+      "min_context": 200000
+    }
+  },
+  "circuit_breaker": {
+    "enabled": true,
+    "failure_threshold": 5,
+    "timeout_seconds": 60,
+    "half_open_requests": 3
+  },
+  "request_deduplication": {
+    "enabled": true,
+    "cache_ttl_seconds": 300,
+    "cache_size_mb": 100,
+    "hash_algorithm": "sha256"
+  }
+}

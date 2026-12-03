@@ -1,0 +1,568 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "omlx": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "oMLX",
+      "options": {
+        "baseURL": "http://127.0.0.1:8000/v1",
+        "apiKey": "REPLACE_ME"
+      },
+      "models": {
+        "Devstral-Small-2-24B-Instruct-2512-4bit": {
+          "name": "Devstral Small 2 24B Instruct (oMLX M5 Pro)",
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 393216,
+            "output": 8192
+          }
+        },
+        "Qwen3.5-9B-8bit": {
+          "name": "Qwen 3.5 9B 8-bit VLM (oMLX M5 Pro)",
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 262144,
+            "output": 8192
+          }
+        },
+        "gemma-4-26B-A4B-it-oQ3.5e-mtp": {
+          "name": "Gemma 4 26B A4B Vision MTP (oMLX M5 Pro)",
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          }
+        },
+        "Qwen3.5-4B-MLX-4bit": {
+          "name": "Qwen 3.5 4B MLX 4-bit VLM (oMLX M5 Pro)",
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 262144,
+            "output": 8192
+          }
+        },
+        "DeepSeek-R1-Distill-Qwen-14B-4bit": {
+          "name": "DeepSeek R1 Distill Qwen 14B (oMLX M5 Pro)",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        },
+        "Llama-3.2-3B-Instruct-4bit": {
+          "name": "Llama 3.2 3B Instruct (oMLX Fast Subagent)",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          }
+        },
+        "Qwen3-Omni-30B-A3B-Instruct-4bit-mlx": {
+          "name": "Qwen 3 Omni 30B A3B Instruct VLM (oMLX M5 Pro)",
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        },
+        "LFM3-Omni-2B": {
+          "name": "LFM3 Omni 2B VLM (oMLX M5 Pro)",
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "mlx-community--Qwen3.5-4B-MLX-4bit": {
+          "name": "Qwen 3.5 4B Vision Alias (oMLX M5 Pro)",
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          }
+        }
+      }
+    },
+    "kilo": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Kilo (free)",
+      "options": {
+        "baseURL": "https://api.kilo.ai/api/gateway",
+        "apiKey": "anonymous"
+      },
+      "models": {
+        "kilo-auto/free": {
+          "name": "Kilo Auto Free",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        }
+      }
+    },
+    "freellmapi": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "FreeLLMAPI",
+      "options": {
+        "baseURL": "http://127.0.0.1:3001/v1",
+        "apiKey": "${FREELLMAPI_API_KEY}"
+      },
+      "models": {
+        "auto": {
+          "name": "FreeLLMAPI Auto (router picks best)",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "fusion": {
+          "name": "FreeLLMAPI Fusion (panel + judge)",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "glm-5.3": {
+          "name": "GLM 5.3 (Zhipu)",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 800000,
+            "output": 8192
+          }
+        },
+        "glm-5.3-flash": {
+          "name": "GLM 5.3 Flash (Zhipu)",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 800000,
+            "output": 8192
+          }
+        },
+        "gemini-3.8-flash": {
+          "name": "Gemini 3.8 Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 838860,
+            "output": 8192
+          }
+        },
+        "gemini-2.5-flash": {
+          "name": "Gemini 2.5 Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 8192
+          }
+        },
+        "qwen3.8-27b": {
+          "name": "Qwen3.8 27B",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "gpt-oss-120b": {
+          "name": "GPT-OSS 120B",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "gpt-oss-20b": {
+          "name": "GPT-OSS 20B",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "gemma-4-26b-a4b-it": {
+          "name": "Gemma 4 26B A4B IT",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209600,
+            "output": 8192
+          }
+        },
+        "deepseek-v4-pro": {
+          "name": "DeepSeek V4 Pro",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "nemotron-3-ultra-550b": {
+          "name": "Nemotron 3 Ultra 550B (NVIDIA)",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "nemotron-3.5-lightning": {
+          "name": "Nemotron 3.5 Lightning (NVIDIA)",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "llama-3.3-70b": {
+          "name": "Llama 3.3 70B",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "mistral-small-3.2-24b": {
+          "name": "Mistral Small 3.2 24B",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "claude-sonnet-4-5": {
+          "name": "Claude Sonnet 4.5 (routed)",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "claude-haiku-4-5": {
+          "name": "Claude Haiku 4.5 (routed)",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "kilo-auto": {
+          "name": "Kilo Auto (keyless)",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "gemini-2.5-flash": {
+          "name": "Gemini 2.5 Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 8192
+          }
+        },
+        "gemini-3.5-flash": {
+          "name": "Gemini 3.5 Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 8192
+          }
+        },
+        "qwen3-coder-30-a3b-instruct": {
+          "name": "Qwen3 Coder 30B A3B Instruct",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "qwen2.5-coder-32b-instruct": {
+          "name": "Qwen2.5 Coder 32B Instruct",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "glm-4.7-flash": {
+          "name": "GLM 4.7 Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 800000,
+            "output": 8192
+          }
+        },
+        "qwen3.8-flash": {
+          "name": "Qwen3.8 Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "gemini-2.5-flash-lite": {
+          "name": "Gemini 2.5 Flash Lite",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 1048576,
+            "output": 8192
+          }
+        },
+        "qwen3.7-flash": {
+          "name": "Qwen3.7 Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "llama-3.3-70b": {
+          "name": "Llama 3.3 70B",
+          "modalities": {
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 104857,
+            "output": 8192
+          }
+        },
+        "qwen3.8-omni-flash": {
+          "name": "Qwen3.8 Omni Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "qwen3-omni-flash": {
+          "name": "Qwen3 Omni Flash",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "qwen3-vl-plus": {
+          "name": "Qwen3 VL Plus",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        },
+        "llama-4-scout-17b-16e-instruct": {
+          "name": "Llama 4 Scout 17B",
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 209715,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "model": "freellmapi/auto",
+  "small_model": "freellmapi/gpt-oss-20b",
+  "reasoning_model": "freellmapi/glm-5.3",
+  "mcp": {
+    "parrot-ssh": {
+      "type": "local",
+      "command": [
+        "python3",
+        "/Users/user/Documents/Parrot_OS_SSH/parrot-mcp-server.py"
+      ],
+      "enabled": true,
+      "environment": {
+        "SSH_AUTH_SOCK": ""
+      }
+    },
+    "midpage": {
+      "type": "remote",
+      "url": "https://app.midpage.ai/mcp",
+      "enabled": true
+    },
+    "fetch": {
+      "type": "local",
+      "command": [
+        "/Users/user/.local/bin/mcp-server-fetch"
+      ],
+      "enabled": true
+    },
+    "case-tracker-forensics": {
+      "type": "local",
+      "command": [
+        "/Users/user/Desktop/Case_Tracker/.legal_venv/bin/python",
+        "/Users/user/Desktop/Case_Tracker/src/case_forensics_mcp.py"
+      ],
+      "enabled": true
+    },
+    "irish-law-local": {
+      "type": "local",
+      "command": [
+        "/opt/homebrew/bin/node",
+        "/Users/user/Desktop/Case_Tracker/.vendor/irish-law-mcp/dist/index.js"
+      ],
+      "enabled": true
+    },
+    "ie-eli-mcp": {
+      "type": "local",
+      "command": [
+        "/Users/user/Desktop/Case_Tracker/.legal_venv/bin/python",
+        "-m",
+        "ie_eli_mcp"
+      ],
+      "enabled": true
+    }
+  },
+  "agents": {
+    "build": {
+      "model": "freellmapi/auto",
+      "description": "Parrot SSH operator; use parrotctl/MCP"
+    },
+    "fast": {
+      "model": "freellmapi/auto",
+      "description": "Quick responses"
+    },
+    "reasoning": {
+      "model": "freellmapi/nemotron-3.5-lightning",
+      "description": "Complex reasoning tasks"
+    },
+    "coding": {
+      "model": "freellmapi/auto",
+      "description": "Code generation and analysis"
+    },
+    "vision": {
+      "model": "freellmapi/auto",
+      "description": "Image analysis and vision tasks"
+    }
+  }
+}

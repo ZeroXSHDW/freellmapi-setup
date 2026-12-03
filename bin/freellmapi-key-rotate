@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+# freellmapi-key-rotate - API key rotation automation
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = "/tmp/freeapi.db"
+GATEWAY = "http://localhost:3001"
+KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+KEY_STATUS_FILE = Path.home() / '.freellmapi' / 'key_status.json'
+
+def load_key_status():
+    if KEY_STATUS_FILE.exists():
+        with open(KEY_STATUS_FILE) as f:
+            return json.load(f)
+    return {}
+
+def save_key_status(status):
+    with open(KEY_STATUS_FILE, 'w') as f:
+        json.dump(status, f, indent=2)
+
+def get_all_keys():
+    """Get all provider keys from database"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    
+    c.execute("""
+        SELECT id, platform, label, status, enabled, created_at, last_checked_at, last_health_error
+        FROM api_keys
+        ORDER BY platform, label
+    """)
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    keys = []
+    for row in rows:
+        keys.append({
+            'id': row[0],
+            'provider': row[1],
+            'name': row[2] or 'default',
+            'status': row[3],
+            'enabled': bool(row[4]),
+            'healthy': row[3] == 'healthy',
+            'created_at': row[5],
+            'updated_at': row[6],
+            'last_error': row[7] or ''
+        })
+    
+    return keys
+
+def test_key(provider, key_name):
+    """Test a specific provider key"""
+    # Try to make a request using this provider
+    url = f"{GATEWAY}/v1/chat/completions"
+    data = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "OK"}],
+        "max_tokens": 5,
+        "temperature": 0
+    }
+    
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode(),
+        headers={
+            'Authorization': f'Bearer {KEY}',
+            'Content-Type': 'application/json',
+            'X-Provider': provider  # Gateway should support this
+        }
+    )
+    
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.loads(resp.read().decode())
+            return True, None
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}: {e.read().decode()[:100]}"
+    except Exception as e:
+        return False, str(e)[:100]
+
+def check_key_health():
+    """Check health of all keys"""
+    keys = get_all_keys()
+    status = load_key_status()
+    
+    print(f"Checking {len(keys)} provider keys...")
+    
+    for key_info in keys:
+        provider = key_info.get('provider', 'unknown')
+        key_name = key_info.get('name', 'default')
+        enabled = key_info.get('enabled', False)
+        healthy = key_info.get('healthy', False)
+        last_error = key_info.get('last_error', '')
+        
+        key_id = f"{provider}:{key_name}"
+        
+        if key_id not in status:
+            status[key_id] = {
+                'provider': provider,
+                'name': key_name,
+                'first_seen': datetime.now().isoformat(),
+                'history': []
+            }
+        
+        status[key_id].update({
+            'enabled': enabled,
+            'healthy': healthy,
+            'last_error': last_error,
+            'last_checked': datetime.now().isoformat()
+        })
+        
+        # Add to history
+        status[key_id]['history'].append({
+            'timestamp': datetime.now().isoformat(),
+            'healthy': healthy,
+            'enabled': enabled,
+            'error': last_error
+        })
+        
+        # Keep last 100 history entries
+        if len(status[key_id]['history']) > 100:
+            status[key_id]['history'] = status[key_id]['history'][-100:]
+        
+        status_icon = "✅" if healthy else "❌" if enabled else "⚪"
+        print(f"  {status_icon} {provider}/{key_name}: {'Healthy' if healthy else 'Unhealthy' if enabled else 'Disabled'}")
+        if last_error:
+            print(f"    Error: {last_error[:80]}")
+    
+    save_key_status(status)
+    return status
+
+def detect_key_issues(status):
+    """Detect keys that need rotation"""
+    issues = []
+    
+    for key_id, info in status.items():
+        history = info.get('history', [])
+        if len(history) < 2:
+            continue
+        
+        # Check for repeated failures
+        recent = history[-10:]
+        failures = [h for h in recent if not h['healthy'] and h['enabled']]
+        
+        if len(failures) >= 3:
+            issues.append({
+                'key_id': key_id,
+                'provider': info['provider'],
+                'name': info['name'],
+                'issue': 'repeated_failures',
+                'failure_count': len(failures),
+                'last_error': info.get('last_error', ''),
+                'recommendation': 'rotate'
+            })
+        
+        # Check for long-term disabled
+        if not info['enabled'] and info.get('healthy') is False:
+            # Check if it's been disabled for a while
+            first_fail = None
+            for h in history:
+                if not h['healthy']:
+                    first_fail = h['timestamp']
+                    break
+            
+            if first_fail:
+                fail_date = datetime.fromisoformat(first_fail)
+                if datetime.now() - fail_date > timedelta(days=7):
+                    issues.append({
+                        'key_id': key_id,
+                        'provider': info['provider'],
+                        'name': info['name'],
+                        'issue': 'long_term_disabled',
+                        'days_disabled': (datetime.now() - fail_date).days,
+                        'recommendation': 'replace'
+                    })
+    
+    return issues
+
+def rotate_key(provider, old_key_name, new_key_value):
+    """Rotate a key via gateway API"""
+    url = f"{GATEWAY}/keys/{provider}/{old_key_name}"
+    data = {"key": new_key_value}
+    
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode(),
+        headers={
+            'Authorization': f'Bearer {KEY}',
+            'Content-Type': 'application/json'
+        },
+        method='PUT'
+    )
+    
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return True, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}: {e.read().decode()}"
+    except Exception as e:
+        return False, str(e)
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='API key rotation automation')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    check_parser = subparsers.add_parser('check', help='Check all key health')
+    check_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    issues_parser = subparsers.add_parser('issues', help='Detect keys needing rotation')
+    issues_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    rotate_parser = subparsers.add_parser('rotate', help='Rotate a key')
+    rotate_parser.add_argument('provider', help='Provider name')
+    rotate_parser.add_argument('key_name', help='Key name to replace')
+    rotate_parser.add_argument('new_key', help='New key value')
+    
+    history_parser = subparsers.add_parser('history', help='Show key history')
+    history_parser.add_argument('provider', help='Provider name')
+    history_parser.add_argument('key_name', nargs='?', help='Key name (optional)')
+    
+    monitor_parser = subparsers.add_parser('monitor', help='Continuous monitoring')
+    monitor_parser.add_argument('--interval', type=int, default=300, help='Check interval (seconds)')
+    monitor_parser.add_argument('--alert-webhook', help='Webhook for alerts')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'check':
+        status = check_key_health()
+        
+        if args.json:
+            print(json.dumps(status, indent=2))
+            
+    elif args.command == 'issues':
+        status = load_key_status()
+        issues = detect_key_issues(status)
+        
+        if args.json:
+            print(json.dumps(issues, indent=2))
+        else:
+            if issues:
+                print(f"Found {len(issues)} keys needing attention:")
+                for issue in issues:
+                    print(f"  ⚠️  {issue['provider']}/{issue['name']}: {issue['issue']}")
+                    print(f"     Recommendation: {issue['recommendation']}")
+                    if issue.get('last_error'):
+                        print(f"     Last error: {issue['last_error'][:80]}")
+            else:
+                print("No key issues detected")
+                
+    elif args.command == 'rotate':
+        print(f"Rotating key for {args.provider}/{args.key_name}...")
+        success, result = rotate_key(args.provider, args.key_name, args.new_key)
+        
+        if success:
+            print("✅ Key rotated successfully")
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"❌ Rotation failed: {result}")
+            
+    elif args.command == 'history':
+        status = load_key_status()
+        key_id = f"{args.provider}:{args.key_name}" if args.key_name else None
+        
+        if key_id and key_id in status:
+            info = status[key_id]
+            print(f"History for {args.provider}/{args.key_name}:")
+            for h in info.get('history', [])[-20:]:
+                status_str = "✅" if h['healthy'] else "❌" if h['enabled'] else "⚪"
+                print(f"  {status_str} {h['timestamp']} - {'Healthy' if h['healthy'] else 'Failed' if h['enabled'] else 'Disabled'}")
+                if h.get('error'):
+                    print(f"    Error: {h['error'][:80]}")
+        else:
+            # Show all keys for provider
+            for k, info in status.items():
+                if info['provider'] == args.provider:
+                    print(f"\n{info['provider']}/{info['name']}:")
+                    for h in info.get('history', [])[-10:]:
+                        status_str = "✅" if h['healthy'] else "❌" if h['enabled'] else "⚪"
+                        print(f"  {status_str} {h['timestamp']}")
+                        
+    elif args.command == 'monitor':
+        print(f"Starting continuous monitoring (interval: {args.interval}s)...")
+        print("Press Ctrl+C to stop")
+        
+        try:
+            while True:
+                print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Checking keys...")
+                status = check_key_health()
+                issues = detect_key_issues(status)
+                
+                if issues:
+                    print(f"⚠️  {len(issues)} issues detected!")
+                    for issue in issues:
+                        print(f"  {issue['provider']}/{issue['name']}: {issue['recommendation'].upper()}")
+                    
+                    if args.alert_webhook:
+                        # Send webhook alert
+                        data = {
+                            'timestamp': datetime.now().isoformat(),
+                            'issues': issues
+                        }
+                        req = urllib.request.Request(
+                            args.alert_webhook,
+                            data=json.dumps(data).encode(),
+                            headers={'Content-Type': 'application/json'}
+                        )
+                        try:
+                            urllib.request.urlopen(req, timeout=10)
+                        except:
+                            pass
+                
+                time.sleep(args.interval)
+                
+        except KeyboardInterrupt:
+            print("\nMonitoring stopped")
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,54 @@
+name: research-analysis
+description: Multi-perspective research and synthesis
+version: "1.0"
+params:
+  - name: topic
+    required: true
+    description: Research topic
+  - name: depth
+    required: false
+    default: "comprehensive"
+    description: Research depth (overview, comprehensive, deep)
+
+steps:
+  - id: researcher1
+    agent: researcher
+    prompt: |
+      Research "{{topic}}" with {{depth}} depth.
+      Focus on: current state, key players, technologies, trends.
+      Provide sources and citations.
+    output: research1
+    
+  - id: researcher2
+    agent: analyst
+    prompt: |
+      Analyze "{{topic}}" from a different angle:
+      {{research1}}
+      
+      Focus on: technical details, comparisons, trade-offs, future outlook.
+    output: research2
+    
+  - id: critic
+    agent: critic
+    prompt: |
+      Critically evaluate the research:
+      {{research1}}
+      {{research2}}
+      
+      Identify: gaps, biases, unsupported claims, missing perspectives.
+    output: critique
+    
+  - id: synthesize
+    agent: synthesizer
+    prompt: |
+      Synthesize a comprehensive report on "{{topic}}":
+      
+      Research 1: {{research1}}
+      Research 2: {{research2}}
+      Critique: {{critique}}
+      
+      Structure: Executive Summary, Key Findings, Analysis, Conclusions, Recommendations.
+    output: final_report
+    
+outputs:
+  - final_report

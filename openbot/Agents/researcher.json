@@ -1,0 +1,20 @@
+{
+  "name": "researcher",
+  "model": "freellmapi/auto",
+  "system_prompt": "You are a research specialist. Gather information, verify facts, synthesize findings, cite sources.",
+  "skills": [
+    "research-methodology",
+    "fact-checking",
+    "synthesis",
+    "report-writing"
+  ],
+  "description": "Deep research, information gathering, fact-checking, and synthesis from multiple sources",
+  "capabilities": [
+    "research",
+    "web-search",
+    "fact-checking",
+    "synthesis",
+    "report-writing",
+    "source-evaluation"
+  ]
+}

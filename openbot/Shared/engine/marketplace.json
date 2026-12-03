@@ -1,0 +1,32 @@
+{
+  "agents": {
+    "my_test_agent@1.0.0": {
+      "name": "my_test_agent",
+      "system": "openbot",
+      "version": "1.0.0",
+      "model": "freellmapi/auto",
+      "description": "Test agent",
+      "system_prompt": "You are a test agent",
+      "capabilities": [
+        "testing",
+        "fast"
+      ],
+      "tags": [
+        "testing",
+        "custom"
+      ],
+      "author": "local",
+      "downloads": 1,
+      "rating": 0,
+      "published_at": "2026-12-02T22:39:49.099387+00:00"
+    }
+  },
+  "categories": {
+    "testing": [
+      "my_test_agent@1.0.0"
+    ],
+    "custom": [
+      "my_test_agent@1.0.0"
+    ]
+  }
+}

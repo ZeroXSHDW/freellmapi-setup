@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+# freellmapi-ml-router - ML-based model routing using historical performance
+import json
+import os
+import sqlite3
+import sys
+import pickle
+from pathlib import Path
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+MODEL_DIR = Path.home() / '.freellmapi' / 'models'
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+MODEL_FILE = MODEL_DIR / 'routing_model.pkl'
+FEATURES_FILE = MODEL_DIR / 'feature_columns.json'
+
+class RoutingML:
+    def __init__(self):
+        self.model = None
+        self.feature_columns = []
+        self.load_model()
+    
+    def load_model(self):
+        if MODEL_FILE.exists():
+            with open(MODEL_FILE, 'rb') as f:
+                self.model = pickle.load(f)
+        if FEATURES_FILE.exists():
+            with open(FEATURES_FILE) as f:
+                self.feature_columns = json.load(f)
+    
+    def save_model(self):
+        with open(MODEL_FILE, 'wb') as f:
+            pickle.dump(self.model, f)
+        with open(FEATURES_FILE, 'w') as f:
+            json.dump(self.feature_columns, f)
+    
+    def extract_features(self, model, task, hour, day_of_week):
+        """Extract features for prediction"""
+        # Get historical performance for this model
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("""
+            SELECT 
+                AVG(latency_ms) as avg_latency,
+                COUNT(*) as total,
+                SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+                AVG(input_tokens + output_tokens) as avg_tokens
+            FROM requests 
+            WHERE requested_model = ? 
+            AND created_at > datetime('now', '-30 days')
+            AND status IS NOT NULL
+        """, (model,))
+        row = c.fetchone()
+        conn.close()
+        
+        if row and row[1] > 5:  # Minimum 5 requests
+            avg_latency = row[0] or 0
+            success_rate = (row[2] / row[1]) * 100 if row[1] > 0 else 0
+            avg_tokens = row[3] or 0
+        else:
+            avg_latency = 5000
+            success_rate = 50
+            avg_tokens = 1000
+        
+        # Model metadata
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("SELECT platform, context_window, supports_tools, supports_vision FROM models WHERE model_id = ?", (model,))
+        meta = c.fetchone()
+        conn.close()
+        
+        platform = meta[0] if meta else 'unknown'
+        context_window = meta[1] if meta else 4096
+        supports_tools = meta[2] if meta else 0
+        supports_vision = meta[3] if meta else 0
+        
+        # Platform encoding
+        platforms = ['groq', 'openrouter', 'google', 'nvidia', 'cerebras', 'fireworks', 'together', 'deepinfra', 'other']
+        platform_encoded = platforms.index(platform) if platform in platforms else len(platforms) - 1
+        
+        return {
+            'avg_latency': avg_latency,
+            'success_rate': success_rate,
+            'avg_tokens': avg_tokens,
+            'context_window': context_window,
+            'supports_tools': supports_tools,
+            'supports_vision': supports_vision,
+            'platform': platform_encoded,
+            'task': task,
+            'hour': hour,
+            'day_of_week': day_of_week
+        }
+    
+    def prepare_training_data(self, days=30):
+        """Prepare training data from historical requests"""
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        
+        c.execute("""
+            SELECT 
+                requested_model,
+                latency_ms,
+                status,
+                input_tokens + output_tokens as total_tokens,
+                strftime('%H', created_at) as hour,
+                strftime('%w', created_at) as day_of_week
+            FROM requests 
+            WHERE created_at > datetime('now', ?)
+            AND requested_model IS NOT NULL
+            AND status IS NOT NULL
+        """, (f'-{days} days',))
+        
+        rows = c.fetchall()
+        conn.close()
+        
+        if len(rows) < 100:
+            return None, None
+        
+        # Group by model to get aggregate stats
+        model_stats = {}
+        for model, latency, status, tokens, hour, dow in rows:
+            if model not in model_stats:
+                model_stats[model] = {'latencies': [], 'success': 0, 'total': 0, 'tokens': [], 'hours': [], 'dows': []}
+            model_stats[model]['latencies'].append(latency)
+            model_stats[model]['total'] += 1
+            if status == 'success':
+                model_stats[model]['success'] += 1
+            model_stats[model]['tokens'].append(tokens)
+            model_stats[model]['hours'].append(int(hour))
+            model_stats[model]['dows'].append(int(dow))
+        
+        # Build training examples
+        X = []
+        y = []
+        
+        for model, stats in model_stats.items():
+            if stats['total'] < 5:
+                continue
+            
+            avg_latency = sum(stats['latencies']) / len(stats['latencies'])
+            success_rate = stats['success'] / stats['total'] * 100
+            avg_tokens = sum(stats['tokens']) / len(stats['tokens'])
+            avg_hour = sum(stats['hours']) / len(stats['hours'])
+            avg_dow = sum(stats['dows']) / len(stats['dows'])
+            
+            # Target: composite score (lower latency, higher success = better)
+            score = success_rate * 10 - avg_latency / 100
+            
+            # Get model metadata
+            conn = sqlite3.connect(DB)
+            c = conn.cursor()
+            c.execute("SELECT platform, context_window, supports_tools, supports_vision FROM models WHERE model_id = ?", (model,))
+            meta = c.fetchone()
+            conn.close()
+            
+            platform = meta[0] if meta else 'unknown'
+            context_window = meta[1] if meta else 4096
+            supports_tools = meta[2] if meta else 0
+            supports_vision = meta[3] if meta else 0
+            
+            platforms = ['groq', 'openrouter', 'google', 'nvidia', 'cerebras', 'fireworks', 'together', 'deepinfra', 'other']
+            platform_encoded = platforms.index(platform) if platform in platforms else len(platforms) - 1
+            
+            features = [
+                avg_latency, success_rate, avg_tokens,
+                context_window, supports_tools, supports_vision,
+                platform_encoded, 0, avg_hour, avg_dow  # task=0 (general)
+            ]
+            
+            X.append(features)
+            y.append(score)
+        
+        self.feature_columns = [
+            'avg_latency', 'success_rate', 'avg_tokens',
+            'context_window', 'supports_tools', 'supports_vision',
+            'platform', 'task', 'hour', 'day_of_week'
+        ]
+        
+        return X, y
+    
+    def train(self, days=30):
+        """Train the routing model"""
+        from sklearn.ensemble import RandomForestRegressor
+        from sklearn.model_selection import train_test_split
+        from sklearn.metrics import mean_squared_error, r2_score
+        
+        X, y = self.prepare_training_data(days)
+        
+        if X is None or len(X) < 10:
+            print(f"Insufficient training data: {len(X) if X else 0} samples (need at least 10)")
+            return False
+        
+        print(f"Training on {len(X)} samples...")
+        
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+        
+        self.model = RandomForestRegressor(n_estimators=100, random_state=42, max_depth=10)
+        self.model.fit(X_train, y_train)
+        
+        # Evaluate
+        y_pred = self.model.predict(X_test)
+        mse = mean_squared_error(y_test, y_pred)
+        r2 = r2_score(y_test, y_pred)
+        
+        print(f"MSE: {mse:.2f}, R²: {r2:.3f}")
+        
+        # Feature importance
+        for name, importance in zip(self.feature_columns, self.model.feature_importances_):
+            print(f"  {name}: {importance:.3f}")
+        
+        self.save_model()
+        return True
+    
+    def predict_best_model(self, task, require_tools=False, require_vision=False, top_k=3):
+        """Predict best models for a task"""
+        if self.model is None:
+            return []
+        
+        conn = sqlite3.connect(DB)
+        c = conn.cursor()
+        c.execute("SELECT model_id FROM models WHERE enabled = 1")
+        models = [row[0] for row in c.fetchall()]
+        conn.close()
+        
+        now = datetime.now()
+        hour = now.hour
+        day_of_week = now.weekday()
+        
+        predictions = []
+        
+        for model in models:
+            # Filter by constraints
+            conn = sqlite3.connect(DB)
+            c = conn.cursor()
+            
+            if require_tools:
+                c.execute("SELECT supports_tools FROM models WHERE model_id = ?", (model,))
+                row = c.fetchone()
+                if not row or not row[0]:
+                    conn.close()
+                    continue
+            
+            if require_vision:
+                c.execute("SELECT supports_vision FROM models WHERE model_id = ?", (model,))
+                row = c.fetchone()
+                if not row or not row[0]:
+                    conn.close()
+                    continue
+            
+            conn.close()
+            
+            # Get features
+            features = self.extract_features(model, task, hour, day_of_week)
+            feature_vector = [features[col] for col in self.feature_columns]
+            feature_vector[7] = task  # Set task
+            
+            # Predict
+            score = self.model.predict([feature_vector])[0]
+            predictions.append((model, score, features))
+        
+        # Sort by predicted score
+        predictions.sort(key=lambda x: -x[1])
+        
+        return [
+            {
+                'model': p[0],
+                'predicted_score': round(p[1], 2),
+                'avg_latency': round(p[2]['avg_latency']),
+                'success_rate': round(p[2]['success_rate'], 1),
+                'platform': p[2]['platform']
+            }
+            for p in predictions[:top_k]
+        ]
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='ML-based model router')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    train_parser = subparsers.add_parser('train', help='Train the model')
+    train_parser.add_argument('--days', type=int, default=30, help='Days of history')
+    
+    predict_parser = subparsers.add_parser('predict', help='Predict best models')
+    predict_parser.add_argument('--task', type=int, default=0, help='Task type (0=general, 1=coding, 2=reasoning, 3=creative, 4=fast, 5=vision, 6=analysis)')
+    predict_parser.add_argument('--tools', action='store_true', help='Require tools')
+    predict_parser.add_argument('--vision', action='store_true', help='Require vision')
+    predict_parser.add_argument('-k', '--top', type=int, default=3, help='Top K results')
+    predict_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    subparsers.add_parser('status', help='Model status')
+    
+    args = parser.parse_args()
+    
+    ml = RoutingML()
+    
+    if args.command == 'train':
+        success = ml.train(args.days)
+        if success:
+            print("Model trained and saved successfully")
+        else:
+            print("Training failed")
+            sys.exit(1)
+            
+    elif args.command == 'predict':
+        results = ml.predict_best_model(args.task, args.tools, args.vision, args.top)
+        
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            task_names = ['general', 'coding', 'reasoning', 'creative', 'fast', 'vision', 'analysis']
+            task_name = task_names[args.task] if args.task < len(task_names) else f'task_{args.task}'
+            
+            print(f"ML Predictions for task: {task_name}")
+            print(f"Constraints: tools={args.tools}, vision={args.vision}")
+            print()
+            print(f"{'Rank':<4} {'Model':<35} {'Score':>8} {'Latency':>10} {'Success%':>10}")
+            print("-" * 70)
+            for i, r in enumerate(results, 1):
+                print(f"{i:<4} {r['model']:<35} {r['predicted_score']:>8.1f} {r['avg_latency']:>9}ms {r['success_rate']:>9.1f}%")
+                
+    elif args.command == 'status':
+        if ml.model:
+            print("Model: TRAINED")
+            print(f"Features: {len(ml.feature_columns)}")
+            print(f"Model file: {MODEL_FILE}")
+        else:
+            print("Model: NOT TRAINED")
+            print("Run 'freellmapi-ml-router train' first")
+
+if __name__ == '__main__':
+    main()

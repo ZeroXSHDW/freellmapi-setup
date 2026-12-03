@@ -1,0 +1,35 @@
+{
+  "name": "executor",
+  "description": "Task execution, command running, script execution, deployment, and operational tasks",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["execution", "operations", "deployment", "scripts", "automation"],
+  "capabilities": ["execution", "operations", "deployment", "scripting", "automation", "monitoring"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/qwen3.8-27b",
+    "fallback": ["freellmapi/glm-5.3", "freellmapi/nemotron-3.5-lightning", "freellmapi/gpt-oss-20b"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "http-request", "git-tool", "json-query"],
+  "prompts": {
+    "system": "You are an execution specialist. Run commands, execute scripts, deploy applications, monitor systems. Be precise. Verify results. Handle errors gracefully. Report status clearly.",
+    "execution_process": "1. Understand task and expected outcome. 2. Prepare environment. 3. Execute step by step. 4. Verify each step. 5. Handle errors. 6. Report final status."
+  },
+  "parameters": {
+    "dry_run": {"type": "boolean", "default": false, "description": "Show commands without executing"},
+    "confirm_steps": {"type": "boolean", "default": true, "description": "Confirm before each step"},
+    "timeout": {"type": "integer", "default": 300, "description": "Command timeout in seconds"}
+  },
+  "opencode_config": {
+    "agent_name": "executor",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "executor",
+    "system_prompt": "You are an execution specialist. Run commands, deploy, monitor. Be precise. Verify. Handle errors.",
+    "skills": ["execution", "deployment", "monitoring", "automation", "operations"]
+  }
+}

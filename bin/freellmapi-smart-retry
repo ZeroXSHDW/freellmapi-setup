@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# freellmapi-smart-retry - Smart retry and failover logic
+import json
+import os
+import sqlite3
+import sys
+import time
+import subprocess
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+
+def get_provider_scores():
+    """Get current provider scores"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=168)
+    
+    c.execute("""
+        SELECT 
+            platform,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as rate_limited,
+            AVG(CASE WHEN status='success' THEN latency_ms END) as avg_latency,
+            COUNT(DISTINCT requested_model) as models_served
+        FROM requests 
+        WHERE created_at > ? AND platform IS NOT NULL
+        GROUP BY platform
+        HAVING total >= 2
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    if not rows:
+        return {}
+    
+    latencies = [r[4] for r in rows if r[4] is not None]
+    min_lat = min(latencies) if latencies else 1000
+    max_lat = max(latencies) if latencies else 30000
+    
+    scores = {}
+    for row in rows:
+        platform, total, success, rate_limited, avg_lat, models_served = row
+        
+        success_rate = (success / total * 100) if total > 0 else 0
+        rate_limit_rate = (rate_limited / total * 100) if total > 0 else 0
+        avg_latency = avg_lat if avg_lat else 15000
+        
+        if max_lat > min_lat:
+            latency_score = 100 * (1 - (avg_latency - min_lat) / (max_lat - min_lat))
+        else:
+            latency_score = 50
+        
+        availability_score = min(100, models_served * 10)
+        
+        free_providers = {'electronhub', 'cloudflare', 'groq', 'ovh', 'blaze', 'router9'}
+        cost_score = 80 if platform.lower() in free_providers else 40
+        
+        composite = (
+            success_rate * 0.30 +
+            latency_score * 0.20 +
+            (100 - rate_limit_rate) * 0.20 +
+            availability_score * 0.15 +
+            cost_score * 0.10 +
+            50 * 0.05
+        )
+        
+        scores[platform] = {
+            'composite': round(composite, 1),
+            'success_rate': round(success_rate, 1),
+            'rate_limit_rate': round(rate_limit_rate, 1),
+            'avg_latency': round(avg_latency),
+            'models_served': models_served,
+            'total_requests': total
+        }
+    
+    return scores
+
+def get_model_providers(model):
+    """Get providers that have successfully served a model"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("""
+        SELECT DISTINCT platform, 
+               COUNT(*) as total,
+               SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success
+        FROM requests 
+        WHERE requested_model = ? AND status = 'success'
+        AND created_at > datetime('now', '-7 days')
+        GROUP BY platform
+        HAVING success > 0
+    """, (model,))
+    rows = c.fetchall()
+    conn.close()
+    
+    providers = []
+    for platform, total, success in rows:
+        providers.append({
+            'platform': platform,
+            'success_rate': round(success * 100.0 / total, 1),
+            'requests': total
+        })
+    
+    return providers
+
+def build_failover_chain(model, max_providers=5):
+    """Build intelligent failover chain for a model"""
+    scores = get_provider_scores()
+    model_providers = get_model_providers(model)
+    
+    if not model_providers:
+        # Fallback to general provider scores
+        sorted_providers = sorted(scores.items(), key=lambda x: -x[1]['composite'])
+        return [p for p, _ in sorted_providers[:max_providers]]
+    
+    # Score model-specific providers by composite score
+    scored = []
+    for mp in model_providers:
+        platform = mp['platform']
+        if platform in scores:
+            composite = scores[platform]['composite']
+        else:
+            # Calculate basic score
+            composite = mp['success_rate'] * 0.5 + (100 - mp.get('rate_limit_rate', 0)) * 0.3
+        scored.append((platform, composite, mp))
+    
+    scored.sort(key=lambda x: -x[1])
+    return [p for p, _, _ in scored[:max_providers]]
+
+def execute_with_failover(model, prompt, max_retries=3, timeout=60):
+    """Execute request with intelligent failover"""
+    chain = build_failover_chain(model)
+    
+    if not chain:
+        return {'success': False, 'error': 'No providers available', 'chain': []}
+    
+    results = []
+    
+    for attempt, provider in enumerate(chain[:max_retries]):
+        print(f"Attempt {attempt + 1}/{max_retries}: Trying {provider} for {model}...")
+        
+        # Use opencode with provider hint (via model routing)
+        # Note: opencode doesn't directly support provider selection
+        # We rely on gateway routing which uses the model preferences
+        cmd = ['opencode', 'run', '-m', f'freellmapi/{model}', '-p', prompt]
+        
+        start = time.time()
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            elapsed = (time.time() - start) * 1000
+            
+            if result.returncode == 0:
+                return {
+                    'success': True,
+                    'provider': provider,
+                    'latency_ms': elapsed,
+                    'output': result.stdout,
+                    'attempt': attempt + 1,
+                    'chain': chain[:attempt+1]
+                }
+            else:
+                results.append({
+                    'provider': provider,
+                    'success': False,
+                    'latency_ms': elapsed,
+                    'error': result.stderr[:200],
+                    'attempt': attempt + 1
+                })
+        except subprocess.TimeoutExpired:
+            results.append({
+                'provider': provider,
+                'success': False,
+                'latency_ms': timeout * 1000,
+                'error': 'timeout',
+                'attempt': attempt + 1
+            })
+        except Exception as e:
+            results.append({
+                'provider': provider,
+                'success': False,
+                'latency_ms': 0,
+                'error': str(e)[:200],
+                'attempt': attempt + 1
+            })
+    
+    return {
+        'success': False,
+        'error': 'All providers failed',
+        'attempts': results,
+        'chain': chain
+    }
+
+def test_model_failover(model, prompt="Hello, world!", attempts=3):
+    """Test failover chain for a model"""
+    print(f"\nTesting failover for {model}")
+    print(f"Prompt: {prompt[:60]}...")
+    print(f"Max attempts: {attempts}")
+    print("-" * 50)
+    
+    chain = build_failover_chain(model, max_providers=attempts)
+    print(f"Failover chain: {' -> '.join(chain)}")
+    
+    result = execute_with_failover(model, prompt, max_retries=attempts)
+    
+    if result['success']:
+        print(f"\n✅ Success on attempt {result['attempt']} via {result['provider']}")
+        print(f"Latency: {result['latency_ms']:.0f}ms")
+        print(f"Output: {result['output'][:100]}...")
+    else:
+        print(f"\n❌ All attempts failed")
+        for r in result.get('attempts', []):
+            print(f"  {r['provider']}: {r['error']} ({r['latency_ms']:.0f}ms)")
+    
+    return result
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Smart retry and failover')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Show chain
+    chain_parser = subparsers.add_parser('chain', help='Show failover chain for model')
+    chain_parser.add_argument('model', help='Model name')
+    chain_parser.add_argument('--max', type=int, default=5, help='Max providers in chain')
+    
+    # Test
+    test_parser = subparsers.add_parser('test', help='Test failover chain')
+    test_parser.add_argument('model', help='Model name')
+    test_parser.add_argument('--prompt', default='Say hello in one sentence', help='Test prompt')
+    test_parser.add_argument('--attempts', type=int, default=3, help='Max attempts')
+    
+    # Score
+    subparsers.add_parser('scores', help='Show all provider scores')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'chain':
+        chain = build_failover_chain(args.model, args.max)
+        print(f"Failover chain for {args.model}:")
+        for i, provider in enumerate(chain, 1):
+            print(f"  {i}. {provider}")
+            
+    elif args.command == 'test':
+        test_model_failover(args.model, args.prompt, args.attempts)
+        
+    elif args.command == 'scores':
+        scores = get_provider_scores()
+        print(f"{'Provider':<20} {'Score':>6} {'Success%':>8} {'RL%':>7} {'Latency':>8} {'Models':>6}")
+        print("-" * 70)
+        for provider, data in sorted(scores.items(), key=lambda x: -x[1]['composite']):
+            print(f"{provider:<20} {data['composite']:>6.1f} {data['success_rate']:>7.1f}% {data['rate_limit_rate']:>6.1f}% {data['avg_latency']:>7}ms {data['models_served']:>6}")
+
+if __name__ == '__main__':
+    main()

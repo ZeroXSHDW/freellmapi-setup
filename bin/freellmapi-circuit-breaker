@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+# freellmapi-circuit-breaker - Circuit breaker pattern for provider resilience
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+STATE_DIR = os.path.expanduser('~/freellmapi/circuit-breaker')
+os.makedirs(STATE_DIR, exist_ok=True)
+
+# Circuit breaker states
+CLOSED = 'closed'      # Normal operation, requests go through
+OPEN = 'open'          # Failing, requests blocked
+HALF_OPEN = 'half_open'  # Testing if provider recovered
+
+DEFAULT_CONFIG = {
+    'failure_threshold': 5,      # Failures before opening
+    'success_threshold': 3,      # Successes in half-open before closing
+    'timeout': 60,               # Seconds before half-open
+    'min_requests': 2,           # Minimum requests before evaluating
+    'window_seconds': 86400,     # Rolling window for failure rate (24 hours)
+    'failure_rate_threshold': 0.5,  # 50% failure rate opens circuit
+}
+
+def load_state():
+    state_file = os.path.join(STATE_DIR, 'state.json')
+    if os.path.exists(state_file):
+        with open(state_file, 'r') as f:
+            return json.load(f)
+    return {}
+
+def save_state(state):
+    state_file = os.path.join(STATE_DIR, 'state.json')
+    with open(state_file, 'w') as f:
+        json.dump(state, f, indent=2)
+
+def load_config():
+    config_file = os.path.join(STATE_DIR, 'config.json')
+    if os.path.exists(config_file):
+        with open(config_file, 'r') as f:
+            return json.load(f)
+    return DEFAULT_CONFIG.copy()
+
+def save_config(config):
+    config_file = os.path.join(STATE_DIR, 'config.json')
+    with open(config_file, 'w') as f:
+        json.dump(config, f, indent=2)
+
+def get_provider_stats(window_seconds=300):
+    """Get recent provider statistics"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(seconds=window_seconds)
+    
+    c.execute("""
+        SELECT 
+            platform,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) as failed,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as rate_limited
+        FROM requests 
+        WHERE created_at > ? AND platform IS NOT NULL
+        GROUP BY platform
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    stats = {}
+    for platform, total, success, failed, rate_limited in rows:
+        stats[platform] = {
+            'total': total,
+            'success': success,
+            'failed': failed,
+            'rate_limited': rate_limited,
+            'failure_rate': failed / total if total > 0 else 0,
+            'success_rate': success / total if total > 0 else 0
+        }
+    return stats
+
+def evaluate_circuits():
+    """Evaluate and update circuit breaker states"""
+    config = load_config()
+    state = load_state()
+    stats = get_provider_stats(config['window_seconds'])
+    
+    now = time.time()
+    changes = []
+    
+    for platform, data in stats.items():
+        if platform not in state:
+            state[platform] = {
+                'state': CLOSED,
+                'failures': 0,
+                'successes': 0,
+                'last_failure': 0,
+                'last_state_change': now,
+                'total_requests': 0
+            }
+        
+        s = state[platform]
+        s['total_requests'] = data['total']
+        
+        if s['state'] == CLOSED:
+            # Check if we should open
+            if data['total'] >= config['min_requests']:
+                if data['failure_rate'] >= config['failure_rate_threshold']:
+                    s['state'] = OPEN
+                    s['last_state_change'] = now
+                    changes.append((platform, CLOSED, OPEN, f"Failure rate {data['failure_rate']:.1%}"))
+                elif data['failed'] >= config['failure_threshold']:
+                    s['state'] = OPEN
+                    s['last_state_change'] = now
+                    changes.append((platform, CLOSED, OPEN, f"{data['failed']} failures"))
+        
+        elif s['state'] == OPEN:
+            # Check if timeout elapsed for half-open
+            if now - s['last_state_change'] >= config['timeout']:
+                s['state'] = HALF_OPEN
+                s['successes'] = 0
+                s['last_state_change'] = now
+                changes.append((platform, OPEN, HALF_OPEN, "Timeout elapsed"))
+        
+        elif s['state'] == HALF_OPEN:
+            # Check if we should close or reopen
+            if data['success'] >= config['success_threshold']:
+                s['state'] = CLOSED
+                s['failures'] = 0
+                s['last_state_change'] = now
+                changes.append((platform, HALF_OPEN, CLOSED, f"{data['success']} successes"))
+            elif data['failed'] > 0:
+                s['state'] = OPEN
+                s['last_state_change'] = now
+                changes.append((platform, HALF_OPEN, OPEN, f"Failed in half-open"))
+    
+    save_state(state)
+    return state, changes
+
+def get_circuit_status():
+    """Get current circuit breaker status for all providers"""
+    state, changes = evaluate_circuits()
+    stats = get_provider_stats(load_config()['window_seconds'])
+    
+    result = {}
+    for platform, s in state.items():
+        stat = stats.get(platform, {})
+        failure_rate = stat.get('failure_rate', 0)
+        success_rate = stat.get('success_rate', 0)
+        result[platform] = {
+            'state': s['state'],
+            'total_requests': s['total_requests'],
+            'recent_failure_rate': failure_rate,
+            'recent_success_rate': success_rate,
+            'failures_in_window': stat.get('failed', 0),
+            'successes_in_window': stat.get('success', 0),
+            'last_state_change': datetime.fromtimestamp(s['last_state_change']).isoformat(),
+            'time_in_state': int(time.time() - s['last_state_change'])
+        }
+    
+    return result, changes
+
+def should_allow_request(platform):
+    """Check if request should be allowed for provider"""
+    state, _ = evaluate_circuits()
+    if platform not in state:
+        return True, "No circuit breaker state"
+    
+    s = state[platform]
+    if s['state'] == CLOSED:
+        return True, "Circuit closed"
+    elif s['state'] == HALF_OPEN:
+        return True, "Circuit half-open (testing)"
+    else:
+        return False, "Circuit open (blocking requests)"
+
+def reset_circuit(platform):
+    """Manually reset a circuit to closed"""
+    state = load_state()
+    if platform in state:
+        state[platform]['state'] = CLOSED
+        state[platform]['failures'] = 0
+        state[platform]['successes'] = 0
+        state[platform]['last_state_change'] = time.time()
+        save_state(state)
+        return True
+    return False
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Circuit breaker for provider resilience')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    subparsers.add_parser('status', help='Show circuit breaker status')
+    subparsers.add_parser('evaluate', help='Evaluate and update circuits')
+    
+    check_parser = subparsers.add_parser('check', help='Check if request allowed')
+    check_parser.add_argument('provider', help='Provider name')
+    
+    reset_parser = subparsers.add_parser('reset', help='Reset circuit to closed')
+    reset_parser.add_argument('provider', help='Provider name')
+    
+    config_parser = subparsers.add_parser('config', help='Configure circuit breaker')
+    config_parser.add_argument('--failure-threshold', type=int)
+    config_parser.add_argument('--success-threshold', type=int)
+    config_parser.add_argument('--timeout', type=int)
+    config_parser.add_argument('--min-requests', type=int)
+    config_parser.add_argument('--window', type=int, dest='window_seconds')
+    config_parser.add_argument('--failure-rate', type=float, dest='failure_rate_threshold')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'status':
+        state, changes = get_circuit_status()
+        print(f"{'Provider':<20} {'State':<12} {'Requests':>8} {'Fail%':>7} {'Succ%':>7} {'Time in State':>12}")
+        print("-" * 80)
+        for platform, data in sorted(state.items(), key=lambda x: x[1]['state']):
+            print(f"{platform:<20} {data['state']:<12} {data['total_requests']:>8} {data['recent_failure_rate']:>6.1%} {data['recent_success_rate']:>6.1%} {data['time_in_state']:>10}s")
+        
+        if changes:
+            print("\nRecent state changes:")
+            for platform, old, new, reason in changes:
+                print(f"  {platform}: {old} -> {new} ({reason})")
+                
+    elif args.command == 'evaluate':
+        state, changes = get_circuit_status()
+        print(f"Evaluated {len(state)} providers")
+        if changes:
+            print("State changes:")
+            for platform, old, new, reason in changes:
+                print(f"  {platform}: {old} -> {new} ({reason})")
+        else:
+            print("No state changes")
+            
+    elif args.command == 'check':
+        allowed, reason = should_allow_request(args.provider)
+        status = "ALLOWED" if allowed else "BLOCKED"
+        print(f"{status}: {reason}")
+        sys.exit(0 if allowed else 1)
+        
+    elif args.command == 'reset':
+        if reset_circuit(args.provider):
+            print(f"Circuit for {args.provider} reset to CLOSED")
+        else:
+            print(f"No circuit state found for {args.provider}")
+            
+    elif args.command == 'config':
+        config = load_config()
+        if args.failure_threshold is not None:
+            config['failure_threshold'] = args.failure_threshold
+        if args.success_threshold is not None:
+            config['success_threshold'] = args.success_threshold
+        if args.timeout is not None:
+            config['timeout'] = args.timeout
+        if args.min_requests is not None:
+            config['min_requests'] = args.min_requests
+        if args.window_seconds is not None:
+            config['window_seconds'] = args.window_seconds
+        if args.failure_rate_threshold is not None:
+            config['failure_rate_threshold'] = args.failure_rate_threshold
+        save_config(config)
+        print("Config updated:")
+        print(json.dumps(config, indent=2))
+
+if __name__ == '__main__':
+    main()

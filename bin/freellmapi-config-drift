@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# freellmapi-config-drift - Configuration drift detection
+import json
+import os
+import sys
+import hashlib
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+CONFIG_FILES = [
+    '~/freellmapi/docker-compose.yml',
+    '~/freellmapi/.env',
+    '~/freellmapi/routing-prefs.json',
+    '~/freellmapi/advanced-routing.json',
+    '~/freellmapi/cost-config.json',
+    '~/.config/opencode/opencode.json',
+    '~/.vscode/extensions/freellmapi-opencode/extension.js',
+]
+
+STATE_FILE = Path.home() / '.freellmapi' / 'config_state.json'
+
+def get_file_hash(path):
+    """Get SHA256 hash of file"""
+    expanded = Path(path).expanduser()
+    if not expanded.exists():
+        return None
+    with open(expanded, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+def get_file_info(path):
+    """Get file metadata"""
+    expanded = Path(path).expanduser()
+    if not expanded.exists():
+        return None
+    stat = expanded.stat()
+    return {
+        'path': str(expanded),
+        'size': stat.st_size,
+        'mtime': stat.st_mtime,
+        'hash': get_file_hash(path)
+    }
+
+def load_state():
+    if STATE_FILE.exists():
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return {}
+
+def save_state(state):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(STATE_FILE, 'w') as f:
+        json.dump(state, f, indent=2)
+
+def scan_drift():
+    """Scan for configuration drift"""
+    state = load_state()
+    current = {}
+    drift = []
+    
+    for config_path in CONFIG_FILES:
+        info = get_file_info(config_path)
+        current[config_path] = info
+        
+        if config_path in state:
+            old = state[config_path]
+            if old and info:
+                if old['hash'] != info['hash']:
+                    drift.append({
+                        'file': config_path,
+                        'type': 'modified',
+                        'old_hash': old['hash'],
+                        'new_hash': info['hash'],
+                        'old_mtime': old['mtime'],
+                        'new_mtime': info['mtime']
+                    })
+                elif old['mtime'] != info['mtime']:
+                    drift.append({
+                        'file': config_path,
+                        'type': 'metadata_changed',
+                        'old_mtime': old['mtime'],
+                        'new_mtime': info['mtime']
+                    })
+            elif old and not info:
+                drift.append({
+                    'file': config_path,
+                    'type': 'deleted',
+                    'old_hash': old['hash']
+                })
+            elif not old and info:
+                drift.append({
+                    'file': config_path,
+                    'type': 'created',
+                    'new_hash': info['hash']
+                })
+        elif info:
+            drift.append({
+                'file': config_path,
+                'type': 'new',
+                'new_hash': info['hash']
+            })
+    
+    return current, drift
+
+def check_git_changes():
+    """Check for git changes in config directories"""
+    changes = []
+    
+    for config_path in CONFIG_FILES:
+        expanded = Path(config_path).expanduser()
+        if not expanded.exists():
+            continue
+        
+        repo_root = expanded.parent
+        while repo_root != repo_root.parent:
+            git_dir = repo_root / '.git'
+            if git_dir.exists():
+                break
+            repo_root = repo_root.parent
+        else:
+            continue
+        
+        try:
+            # Check if file is tracked
+            result = subprocess.run(
+                ['git', 'ls-files', '--error-unmatch', str(expanded.relative_to(repo_root))],
+                cwd=repo_root, capture_output=True, text=True
+            )
+            if result.returncode != 0:
+                changes.append({
+                    'file': config_path,
+                    'type': 'untracked',
+                    'repo': str(repo_root)
+                })
+                continue
+            
+            # Check for uncommitted changes
+            result = subprocess.run(
+                ['git', 'diff', '--name-only', str(expanded.relative_to(repo_root))],
+                cwd=repo_root, capture_output=True, text=True
+            )
+            if result.stdout.strip():
+                changes.append({
+                    'file': config_path,
+                    'type': 'uncommitted',
+                    'repo': str(repo_root),
+                    'diff': subprocess.run(
+                        ['git', 'diff', str(expanded.relative_to(repo_root))],
+                        cwd=repo_root, capture_output=True, text=True
+                    ).stdout
+                })
+            
+            # Check for staged changes
+            result = subprocess.run(
+                ['git', 'diff', '--cached', '--name-only', str(expanded.relative_to(repo_root))],
+                cwd=repo_root, capture_output=True, text=True
+            )
+            if result.stdout.strip():
+                changes.append({
+                    'file': config_path,
+                    'type': 'staged',
+                    'repo': str(repo_root),
+                    'diff': subprocess.run(
+                        ['git', 'diff', '--cached', str(expanded.relative_to(repo_root))],
+                        cwd=repo_root, capture_output=True, text=True
+                    ).stdout
+                })
+        except Exception:
+            pass
+    
+    return changes
+
+def check_docker_compose():
+    """Check docker-compose for drift"""
+    compose_path = Path('~/freellmapi/docker-compose.yml').expanduser()
+    if not compose_path.exists():
+        return []
+    
+    changes = []
+    
+    try:
+        # Get running container config
+        result = subprocess.run(
+            ['docker', 'inspect', 'freellmapi-freellmapi-1'],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0:
+            container_config = json.loads(result.stdout)[0]
+            
+            # Check image
+            with open(compose_path) as f:
+                compose_content = f.read()
+            
+            # Could compare more deeply here
+            changes.append({
+                'file': '~/freellmapi/docker-compose.yml',
+                'type': 'container_running',
+                'container_image': container_config['Config']['Image'],
+                'container_env': list(container_config['Config']['Env'].keys()) if container_config['Config']['Env'] else []
+            })
+    except Exception:
+        pass
+    
+    return changes
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Configuration drift detection')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    scan_parser = subparsers.add_parser('scan', help='Scan for drift')
+    scan_parser.add_argument('--json', action='store_true', help='Output JSON')
+    scan_parser.add_argument('--baseline', action='store_true', help='Create baseline')
+    
+    status_parser = subparsers.add_parser('status', help='Show current state')
+    status_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    git_parser = subparsers.add_parser('git', help='Check git changes')
+    git_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    docker_parser = subparsers.add_parser('docker', help='Check docker drift')
+    docker_parser.add_argument('--json', action='store_true', help='Output JSON')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'scan':
+        current, drift = scan_drift()
+        
+        if args.baseline:
+            save_state(current)
+            print("Baseline created")
+            return
+        
+        if args.json:
+            print(json.dumps({'drift': drift, 'scanned': len(CONFIG_FILES)}, indent=2))
+        else:
+            print(f"Scanned {len(CONFIG_FILES)} config files")
+            print(f"Drift detected: {len(drift)}")
+            print()
+            
+            for d in drift:
+                icons = {'modified': '🔄', 'created': '➕', 'deleted': '🗑️', 'metadata_changed': '📝', 'new': '📄'}
+                icon = icons.get(d['type'], '❓')
+                print(f"  {icon} {d['file']}: {d['type']}")
+                if 'old_hash' in d and 'new_hash' in d:
+                    print(f"    Old: {d['old_hash'][:16]}...")
+                    print(f"    New: {d['new_hash'][:16]}...")
+        
+        # Save new state
+        save_state(current)
+        
+    elif args.command == 'status':
+        state = load_state()
+        
+        if args.json:
+            print(json.dumps(state, indent=2))
+        else:
+            print("Configuration State:")
+            for path, info in state.items():
+                if info:
+                    print(f"  {path}: {info['size']} bytes, hash: {info['hash'][:16]}...")
+                else:
+                    print(f"  {path}: MISSING")
+                    
+    elif args.command == 'git':
+        changes = check_git_changes()
+        
+        if args.json:
+            print(json.dumps(changes, indent=2))
+        else:
+            print(f"Git changes: {len(changes)}")
+            for c in changes:
+                print(f"  {c['file']}: {c['type']} (repo: {c['repo']})")
+                if 'diff' in c:
+                    print(f"    Diff:\n{c['diff'][:500]}...")
+                    
+    elif args.command == 'docker':
+        changes = check_docker_compose()
+        
+        if args.json:
+            print(json.dumps(changes, indent=2))
+        else:
+            for c in changes:
+                print(f"Container: {c.get('container_image', 'unknown')}")
+                print(f"Env vars: {len(c.get('container_env', []))}")
+
+if __name__ == '__main__':
+    main()

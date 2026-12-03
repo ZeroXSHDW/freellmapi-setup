@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+# freellmapi-semantic-cache - Embedding-based semantic caching
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = Path.home() / '.freellmapi' / 'semantic_cache.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class SemanticCache:
+    def __init__(self, similarity_threshold=0.95):
+        self.threshold = similarity_threshold
+        self.init_db()
+        self.embedding_cache = {}
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS cache_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_hash TEXT NOT NULL,
+                prompt_embedding TEXT NOT NULL,
+                prompt_text TEXT NOT NULL,
+                response_text TEXT NOT NULL,
+                model TEXT NOT NULL,
+                tokens_used INTEGER,
+                cost_usd REAL,
+                created_at TEXT NOT NULL,
+                hit_count INTEGER DEFAULT 0,
+                last_hit_at TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS cache_stats (
+                date TEXT PRIMARY KEY,
+                hits INTEGER DEFAULT 0,
+                misses INTEGER DEFAULT 0,
+                tokens_saved INTEGER DEFAULT 0,
+                cost_saved_usd REAL DEFAULT 0
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_cache_model ON cache_entries(model)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_cache_created ON cache_entries(created_at)")
+        conn.commit()
+        conn.close()
+    
+    def _get_embedding(self, text):
+        """Get embedding for text (uses local model or API)"""
+        # Simple hash-based embedding for demo - in production use sentence-transformers
+        import hashlib
+        hash_obj = hashlib.md5(text.encode())
+        # Convert to pseudo-embedding vector
+        return [int(b) / 255.0 for b in hash_obj.digest()[:32]]
+    
+    def _cosine_similarity(self, a, b):
+        """Calculate cosine similarity between two vectors"""
+        dot = sum(x * y for x, y in zip(a, b))
+        norm_a = sum(x * x for x in a) ** 0.5
+        norm_b = sum(y * y for y in b) ** 0.5
+        if norm_a == 0 or norm_b == 0:
+            return 0
+        return dot / (norm_a * norm_b)
+    
+    def _request_hash(self, messages, model, tools=None):
+        """Generate deterministic hash for request"""
+        content = json.dumps({
+            'messages': messages,
+            'model': model,
+            'tools': tools
+        }, sort_keys=True)
+        return hashlib.sha256(content.encode()).hexdigest()[:16]
+    
+    def lookup(self, messages, model, tools=None):
+        """Look up similar cached response"""
+        prompt_text = json.dumps(messages)
+        embedding = self._get_embedding(prompt_text)
+        request_hash = self._request_hash(messages, model, tools)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        # Exact match first (fastest)
+        c.execute("""
+            SELECT response_text, tokens_used, cost_usd, hit_count
+            FROM cache_entries
+            WHERE request_hash = ? AND model = ?
+        """, (request_hash, model))
+        
+        row = c.fetchone()
+        if row:
+            # Update hit count
+            c.execute("""
+                UPDATE cache_entries SET hit_count = hit_count + 1, last_hit_at = ?
+                WHERE request_hash = ? AND model = ?
+            """, (datetime.now().isoformat(), request_hash, model))
+            tokens, cost = row[1], row[2]
+            hit_count = row[3] + 1
+            response = row[0]
+            conn.commit()
+            conn.close()
+            self._record_stat(hit=True, tokens=tokens, cost=cost)
+            return {
+                'hit': True,
+                'response': response,
+                'tokens_used': tokens,
+                'cost_usd': cost,
+                'hit_count': hit_count,
+                'match_type': 'exact'
+            }
+        
+        # Semantic similarity search
+        c.execute("""
+            SELECT id, prompt_embedding, prompt_text, response_text, tokens_used, cost_usd, hit_count
+            FROM cache_entries
+            WHERE model = ?
+            ORDER BY created_at DESC
+            LIMIT 1000
+        """, (model,))
+        
+        rows = c.fetchall()
+        conn.close()
+        
+        best_match = None
+        best_score = 0
+        
+        for row in rows:
+            try:
+                cached_embedding = json.loads(row[1])
+                score = self._cosine_similarity(embedding, cached_embedding)
+                if score > best_score and score >= self.threshold:
+                    best_score = score
+                    best_match = row
+            except:
+                continue
+        
+        if best_match:
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("""
+                UPDATE cache_entries SET hit_count = hit_count + 1, last_hit_at = ?
+                WHERE id = ?
+            """, (datetime.now().isoformat(), best_match[0]))
+            tokens, cost = best_match[4], best_match[5]
+            hit_count = best_match[6] + 1
+            response = best_match[3]
+            conn.commit()
+            conn.close()
+            self._record_stat(hit=True, tokens=tokens, cost=cost)
+            return {
+                'hit': True,
+                'response': response,
+                'tokens_used': tokens,
+                'cost_usd': cost,
+                'hit_count': hit_count,
+                'match_type': 'semantic',
+                'similarity': best_score
+            }
+        
+        self._record_stat(hit=False)
+        return {'hit': False}
+    
+    def store(self, messages, model, response_text, tokens_used=0, cost_usd=0, tools=None):
+        """Store response in cache"""
+        prompt_text = json.dumps(messages)
+        embedding = self._get_embedding(prompt_text)
+        request_hash = self._request_hash(messages, model, tools)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO cache_entries (request_hash, prompt_embedding, prompt_text, response_text, model, tokens_used, cost_usd, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (request_hash, json.dumps(embedding), prompt_text, response_text, model, tokens_used, cost_usd, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def _record_stat(self, hit, tokens=0, cost=0):
+        today = datetime.now().date().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if hit:
+            c.execute("""
+                INSERT INTO cache_stats (date, hits, tokens_saved, cost_saved_usd)
+                VALUES (?, 1, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET
+                    hits = hits + 1,
+                    tokens_saved = tokens_saved + excluded.tokens_saved,
+                    cost_saved_usd = cost_saved_usd + excluded.cost_saved_usd
+            """, (today, tokens, cost))
+        else:
+            c.execute("""
+                INSERT INTO cache_stats (date, misses)
+                VALUES (?, 1)
+                ON CONFLICT(date) DO UPDATE SET misses = misses + 1
+            """, (today,))
+        conn.commit()
+        conn.close()
+    
+    def get_stats(self, days=30):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        since = (datetime.now() - timedelta(days=days)).date().isoformat()
+        c.execute("""
+            SELECT date, hits, misses, tokens_saved, cost_saved_usd
+            FROM cache_stats
+            WHERE date >= ?
+            ORDER BY date
+        """, (since,))
+        rows = c.fetchall()
+        
+        # Total entries
+        c.execute("SELECT COUNT(*) FROM cache_entries")
+        total_entries = c.fetchone()[0]
+        
+        # Total hits
+        c.execute("SELECT SUM(hit_count) FROM cache_entries")
+        total_hits = c.fetchone()[0] or 0
+        
+        conn.close()
+        
+        total_hits_all = sum(r[1] for r in rows)
+        total_misses = sum(r[2] for r in rows)
+        total_tokens = sum(r[3] for r in rows)
+        total_cost = sum(r[4] for r in rows)
+        
+        hit_rate = total_hits_all / (total_hits_all + total_misses) * 100 if (total_hits_all + total_misses) > 0 else 0
+        
+        return {
+            'total_entries': total_entries,
+            'total_hits': total_hits,
+            'hit_rate': hit_rate,
+            'tokens_saved': total_tokens,
+            'cost_saved_usd': total_cost,
+            'daily': [
+                {'date': r[0], 'hits': r[1], 'misses': r[2], 'tokens_saved': r[3], 'cost_saved_usd': r[4]}
+                for r in rows
+            ]
+        }
+    
+    def clear(self, model=None, older_than_days=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        query = "DELETE FROM cache_entries WHERE 1=1"
+        params = []
+        if model:
+            query += " AND model = ?"
+            params.append(model)
+        if older_than_days:
+            cutoff = (datetime.now() - timedelta(days=older_than_days)).isoformat()
+            query += " AND created_at < ?"
+            params.append(cutoff)
+        
+        c.execute(query, params)
+        deleted = c.rowcount
+        conn.commit()
+        conn.close()
+        return deleted
+
+
+cache = SemanticCache()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Semantic cache for LLM responses')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    lookup_parser = subparsers.add_parser('lookup', help='Lookup cached response')
+    lookup_parser.add_argument('--model', required=True)
+    lookup_parser.add_argument('--prompt', required=True)
+    lookup_parser.add_argument('--threshold', type=float, default=0.95)
+    
+    store_parser = subparsers.add_parser('store', help='Store response in cache')
+    store_parser.add_argument('--model', required=True)
+    store_parser.add_argument('--prompt', required=True)
+    store_parser.add_argument('--response', required=True)
+    store_parser.add_argument('--tokens', type=int, default=0)
+    store_parser.add_argument('--cost', type=float, default=0)
+    
+    stats_parser = subparsers.add_parser('stats', help='Show cache statistics')
+    stats_parser.add_argument('--days', type=int, default=30)
+    stats_parser.add_argument('--json', action='store_true')
+    
+    clear_parser = subparsers.add_parser('clear', help='Clear cache')
+    clear_parser.add_argument('--model')
+    clear_parser.add_argument('--older-than', type=int, help='Days')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    global cache
+    cache = SemanticCache(args.threshold if args.command == 'lookup' else 0.95)
+    
+    if args.command == 'init':
+        cache.init_db()
+        print("Semantic cache database initialized")
+        
+    elif args.command == 'lookup':
+        messages = json.loads(args.prompt)
+        result = cache.lookup(messages, args.model)
+        print(json.dumps(result, indent=2))
+        
+    elif args.command == 'store':
+        messages = json.loads(args.prompt)
+        cache.store(messages, args.model, args.response, args.tokens, args.cost)
+        print("Stored in cache")
+        
+    elif args.command == 'stats':
+        stats = cache.get_stats(args.days)
+        if args.json:
+            print(json.dumps(stats, indent=2))
+        else:
+            print(f"Semantic Cache Stats (last {args.days} days)")
+            print(f"  Total Entries: {stats['total_entries']}")
+            print(f"  Total Hits: {stats['total_hits']}")
+            print(f"  Hit Rate: {stats['hit_rate']:.1f}%")
+            print(f"  Tokens Saved: {stats['tokens_saved']:,}")
+            print(f"  Cost Saved: ${stats['cost_saved_usd']:.4f}")
+            print(f"\n  Daily Breakdown:")
+            for d in stats['daily']:
+                print(f"    {d['date']}: {d['hits']} hits, {d['misses']} misses, {d['tokens_saved']} tokens, ${d['cost_saved_usd']:.4f}")
+                
+    elif args.command == 'clear':
+        deleted = cache.clear(args.model, args.older_than)
+        print(f"Cleared {deleted} entries")
+
+
+if __name__ == '__main__':
+    main()

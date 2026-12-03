@@ -1,0 +1,55 @@
+name: collaborative-debug
+description: Multi-agent debugging session
+version: "1.0"
+params:
+  - name: error
+    required: true
+    description: Error message or description
+  - name: context
+    required: false
+    default: ""
+    description: Code context or logs
+
+steps:
+  - id: analyze
+    agent: analyst
+    prompt: |
+      Analyze this error:
+      {{error}}
+      
+      Context: {{context}}
+      
+      Identify: root cause hypotheses, affected components, reproduction steps.
+    output: analysis
+    
+  - id: reason
+    agent: reasoner
+    prompt: |
+      Reason through the debugging process:
+      {{analysis}}
+      
+      Apply: systematic debugging, elimination, hypothesis testing.
+    output: reasoning
+    
+  - id: fix
+    agent: coder
+    prompt: |
+      Propose fixes based on:
+      Analysis: {{analysis}}
+      Reasoning: {{reasoning}}
+      
+      Provide: specific code changes, test cases, prevention measures.
+    output: fixes
+    
+  - id: verify
+    agent: tester
+    prompt: |
+      Create verification tests for the fixes:
+      {{fixes}}
+      
+      Include: unit tests, integration tests, regression tests.
+    output: tests
+    
+outputs:
+  - fixes
+  - tests

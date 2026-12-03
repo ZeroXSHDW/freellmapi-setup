@@ -1,0 +1,23 @@
+{
+  "version": "2.0.0",
+  "initialized_at": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'",
+  "freellmapi_endpoint": "http://127.0.0.1:3001/v1",
+  "api_key": "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0",
+  "default_model": "auto",
+  "agent_models": {
+    "researcher": "glm-5.3",
+    "analyst": "glm-5.3",
+    "coder": "qwen3-coder-30-a3b-instruct",
+    "developer": "qwen3-coder-30-a3b-instruct",
+    "reasoner": "nemotron-3.5-lightning",
+    "visionary": "gemini-2.5-flash",
+    "architect": "glm-5.3",
+    "reviewer": "nemotron-3.5-lightning",
+    "tester": "qwen3-coder-30-a3b-instruct",
+    "documenter": "gemini-2.5-flash",
+    "planner": "glm-5.3",
+    "executor": "qwen3.8-27b",
+    "critic": "nemotron-3.5-lightning",
+    "synthesizer": "gemini-2.5-flash"
+  }
+}

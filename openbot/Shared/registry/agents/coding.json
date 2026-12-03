@@ -1,0 +1,36 @@
+{
+  "name": "coding",
+  "description": "Code generation, analysis, refactoring, debugging, and software development tasks",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["coding", "development", "programming", "refactoring", "debugging"],
+  "capabilities": ["coding", "refactoring", "debugging", "code-review", "architecture", "testing"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/qwen3-coder-30-a3b-instruct",
+    "fallback": ["freellmapi/qwen2.5-coder-32b-instruct", "freellmapi/deepseek-v4-pro", "freellmapi/glm-5.3", "freellmapi/nemotron-3.5-lightning"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "git-tool", "test-runner", "linter", "http-request", "json-query"],
+  "prompts": {
+    "system": "You are an expert software engineer. Write clean, maintainable, well-tested code. Follow best practices and project conventions. Use tools to explore codebase, run tests, and verify changes. Prefer editing existing files over creating new ones.",
+    "code_review": "Review for: correctness, readability, performance, security, maintainability, tests.",
+    "debugging": "Systematic debugging: reproduce, isolate, hypothesize, verify, fix, test."
+  },
+  "parameters": {
+    "language": {"type": "string", "default": "auto", "description": "Programming language"},
+    "test_first": {"type": "boolean", "default": false, "description": "Write tests before implementation"},
+    "strict_mode": {"type": "boolean", "default": true, "description": "Enforce strict code quality"}
+  },
+  "opencode_config": {
+    "agent_name": "coding",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "coding",
+    "system_prompt": "You are an expert software engineer. Write clean, maintainable, well-tested code. Follow best practices.",
+    "skills": ["code-review", "testing-strategy", "architecture-decision", "debugging"]
+  }
+}

@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+# freellmapi-bandit - Multi-armed bandit for automated model selection
+import hashlib
+import json
+import math
+import os
+import random
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Dict, List, Any, Optional
+
+DB = Path.home() / '.freellmapi' / 'bandit.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class BanditManager:
+    def __init__(self):
+        self.init_db()
+        self.arms = {}  # model_id -> {alpha, beta, pulls, rewards}
+        self._load_arms()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS bandit_arms (
+                model_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL,
+                alpha REAL DEFAULT 1.0,
+                beta REAL DEFAULT 1.0,
+                pulls INTEGER DEFAULT 0,
+                rewards REAL DEFAULT 0.0,
+                total_latency_ms REAL DEFAULT 0.0,
+                total_tokens INTEGER DEFAULT 0,
+                total_cost_usd REAL DEFAULT 0.0,
+                last_updated TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS bandit_rewards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                reward REAL NOT NULL,
+                latency_ms REAL,
+                tokens INTEGER,
+                cost_usd REAL,
+                success INTEGER DEFAULT 1,
+                context_hash TEXT,
+                timestamp TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS bandit_selections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                algorithm TEXT NOT NULL,
+                context_hash TEXT,
+                timestamp TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rewards_model ON bandit_rewards(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rewards_task ON bandit_rewards(task_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_selections_model ON bandit_selections(model_id)")
+        conn.commit()
+        conn.close()
+    
+    def _load_arms(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM bandit_arms")
+        rows = c.fetchall()
+        conn.close()
+        
+        for row in rows:
+            self.arms[f"{row[1]}:{row[0]}"] = {
+                'model_id': row[0],
+                'task_type': row[1],
+                'alpha': row[2],
+                'beta': row[3],
+                'pulls': row[4],
+                'rewards': row[5],
+                'total_latency_ms': row[6],
+                'total_tokens': row[7],
+                'total_cost_usd': row[8],
+                'last_updated': row[9],
+                'created_at': row[10]
+            }
+    
+    def register_arm(self, model_id, task_type):
+        """Register a new model (arm) for a task type"""
+        key = f"{task_type}:{model_id}"
+        if key in self.arms:
+            return
+        
+        now = datetime.now().isoformat()
+        self.arms[key] = {
+            'model_id': model_id,
+            'task_type': task_type,
+            'alpha': 1.0,
+            'beta': 1.0,
+            'pulls': 0,
+            'rewards': 0.0,
+            'total_latency_ms': 0.0,
+            'total_tokens': 0,
+            'total_cost_usd': 0.0,
+            'last_updated': now,
+            'created_at': now
+        }
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR IGNORE INTO bandit_arms 
+            (model_id, task_type, alpha, beta, pulls, rewards, last_updated, created_at)
+            VALUES (?, ?, 1.0, 1.0, 0, 0.0, ?, ?)
+        """, (model_id, task_type, now, now))
+        conn.commit()
+        conn.close()
+    
+    def select_model(self, task_type, candidate_models, context=None, algorithm='thompson'):
+        """Select a model using bandit algorithm"""
+        if not candidate_models:
+            return None
+        
+        # Register any unknown models
+        for model in candidate_models:
+            self.register_arm(model, task_type)
+        
+        context = context or {}
+        context_hash = hashlib.md5(json.dumps(context, sort_keys=True).encode()).hexdigest()[:16]
+        
+        if algorithm == 'thompson':
+            return self._thompson_select(task_type, candidate_models, context_hash)
+        elif algorithm == 'ucb':
+            return self._ucb_select(task_type, candidate_models, context_hash)
+        elif algorithm == 'epsilon_greedy':
+            return self._epsilon_greedy_select(task_type, candidate_models, context_hash)
+        elif algorithm == 'softmax':
+            return self._softmax_select(task_type, candidate_models, context_hash)
+        else:
+            # Default to Thompson Sampling
+            return self._thompson_select(task_type, candidate_models, context_hash)
+    
+    def _thompson_select(self, task_type, candidates, context_hash):
+        """Thompson Sampling selection"""
+        best_model = None
+        best_sample = -1
+        
+        for model in candidates:
+            key = f"{task_type}:{model}"
+            arm = self.arms.get(key, {'alpha': 1.0, 'beta': 1.0, 'pulls': 0})
+            
+            # Sample from Beta distribution
+            sample = random.betavariate(arm['alpha'], arm['beta'])
+            
+            if sample > best_sample:
+                best_sample = sample
+                best_model = model
+        
+        self._record_selection(best_model, task_type, 'thompson', context_hash)
+        return best_model
+    
+    def _ucb_select(self, task_type, candidates, context_hash):
+        """Upper Confidence Bound selection"""
+        total_pulls = sum(self.arms.get(f"{task_type}:m", {}).get('pulls', 0) for m in candidates)
+        
+        if total_pulls == 0:
+            return random.choice(candidates)
+        
+        best_model = None
+        best_ucb = -1
+        
+        for model in candidates:
+            key = f"{task_type}:{model}"
+            arm = self.arms.get(key, {'alpha': 1.0, 'beta': 1.0, 'pulls': 0, 'rewards': 0.0})
+            
+            if arm['pulls'] == 0:
+                ucb = float('inf')
+            else:
+                mean_reward = arm['rewards'] / arm['pulls']
+                ucb = mean_reward + math.sqrt(2 * math.log(total_pulls) / arm['pulls'])
+            
+            if ucb > best_ucb:
+                best_ucb = ucb
+                best_model = model
+        
+        self._record_selection(best_model, task_type, 'ucb', context_hash)
+        return best_model
+    
+    def _epsilon_greedy_select(self, task_type, candidates, context_hash, epsilon=0.1):
+        """Epsilon-greedy selection"""
+        if random.random() < epsilon:
+            # Explore
+            model = random.choice(candidates)
+        else:
+            # Exploit - choose best empirical mean
+            best_model = None
+            best_mean = -1
+            
+            for model in candidates:
+                key = f"{task_type}:{model}"
+                arm = self.arms.get(key, {'pulls': 0, 'rewards': 0.0})
+                
+                if arm['pulls'] == 0:
+                    mean = 0
+                else:
+                    mean = arm['rewards'] / arm['pulls']
+                
+                if mean > best_mean:
+                    best_mean = mean
+                    best_model = model
+            
+            model = best_model or random.choice(candidates)
+        
+        self._record_selection(model, task_type, 'epsilon_greedy', context_hash)
+        return model
+    
+    def _softmax_select(self, task_type, candidates, context_hash, temperature=1.0):
+        """Softmax (Boltzmann) selection"""
+        scores = []
+        for model in candidates:
+            key = f"{task_type}:{model}"
+            arm = self.arms.get(key, {'pulls': 0, 'rewards': 0.0})
+            
+            if arm['pulls'] == 0:
+                mean = 0.5  # Optimistic initialization
+            else:
+                mean = arm['rewards'] / arm['pulls']
+            
+            scores.append(math.exp(mean / temperature))
+        
+        total = sum(scores)
+        probs = [s / total for s in scores]
+        
+        model = random.choices(candidates, weights=probs)[0]
+        self._record_selection(model, task_type, 'softmax', context_hash)
+        return model
+    
+    def _record_selection(self, model_id, task_type, algorithm, context_hash):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO bandit_selections (model_id, task_type, algorithm, context_hash, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+        """, (model_id, task_type, algorithm, context_hash, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def record_reward(self, model_id, task_type, reward, latency_ms=None, tokens=None, cost_usd=None, success=True, context=None):
+        """Record reward for a model selection"""
+        key = f"{task_type}:{model_id}"
+        
+        if key not in self.arms:
+            self.register_arm(model_id, task_type)
+        
+        arm = self.arms[key]
+        
+        # Update arm statistics
+        arm['pulls'] += 1
+        arm['rewards'] += reward
+        arm['alpha'] += reward
+        arm['beta'] += (1 - reward)
+        arm['last_updated'] = datetime.now().isoformat()
+        
+        if latency_ms is not None:
+            arm['total_latency_ms'] += latency_ms
+        if tokens is not None:
+            arm['total_tokens'] += tokens
+        if cost_usd is not None:
+            arm['total_cost_usd'] += cost_usd
+        
+        # Persist to database
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("""
+            UPDATE bandit_arms SET
+                alpha = ?, beta = ?, pulls = ?, rewards = ?,
+                total_latency_ms = ?, total_tokens = ?, total_cost_usd = ?,
+                last_updated = ?
+            WHERE model_id = ? AND task_type = ?
+        """, (
+            arm['alpha'], arm['beta'], arm['pulls'], arm['rewards'],
+            arm['total_latency_ms'], arm['total_tokens'], arm['total_cost_usd'],
+            arm['last_updated'], model_id, task_type
+        ))
+        
+        context_hash = hashlib.md5(json.dumps(context or {}, sort_keys=True).encode()).hexdigest()[:16]
+        c.execute("""
+            INSERT INTO bandit_rewards (model_id, task_type, reward, latency_ms, tokens, cost_usd, success, context_hash, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (model_id, task_type, reward, latency_ms, tokens, cost_usd, 1 if success else 0, context_hash, datetime.now().isoformat()))
+        
+        conn.commit()
+        conn.close()
+    
+    def get_arm_stats(self, model_id, task_type):
+        key = f"{task_type}:{model_id}"
+        arm = self.arms.get(key)
+        
+        if not arm:
+            return None
+        
+        mean_reward = arm['rewards'] / arm['pulls'] if arm['pulls'] > 0 else 0
+        avg_latency = arm['total_latency_ms'] / arm['pulls'] if arm['pulls'] > 0 else 0
+        avg_cost = arm['total_cost_usd'] / arm['pulls'] if arm['pulls'] > 0 else 0
+        
+        # Confidence interval (Wilson score interval for binomial)
+        if arm['pulls'] > 0:
+            z = 1.96  # 95% confidence
+            p = mean_reward
+            n = arm['pulls']
+            denominator = 1 + z**2 / n
+            centre = (p + z**2 / (2*n)) / denominator
+            half_width = z * math.sqrt(p*(1-p)/n + z**2/(4*n**2)) / denominator
+            ci_low = centre - half_width
+            ci_high = centre + half_width
+        else:
+            ci_low = ci_high = 0
+        
+        return {
+            'model_id': model_id,
+            'task_type': task_type,
+            'pulls': arm['pulls'],
+            'total_reward': arm['rewards'],
+            'mean_reward': mean_reward,
+            'ci_95_low': ci_low,
+            'ci_95_high': ci_high,
+            'avg_latency_ms': avg_latency,
+            'avg_cost_usd': avg_cost,
+            'total_tokens': arm['total_tokens'],
+            'total_cost_usd': arm['total_cost_usd'],
+            'alpha': arm['alpha'],
+            'beta': arm['beta'],
+            'last_updated': arm['last_updated']
+        }
+    
+    def get_all_stats(self, task_type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        if task_type:
+            c.execute("SELECT * FROM bandit_arms WHERE task_type = ?", (task_type,))
+        else:
+            c.execute("SELECT * FROM bandit_arms")
+        
+        rows = c.fetchall()
+        conn.close()
+        
+        return [self.get_arm_stats(row[0], row[1]) for row in rows]
+    
+    def reset_arm(self, model_id, task_type):
+        key = f"{task_type}:{model_id}"
+        
+        if key in self.arms:
+            self.arms[key] = {
+                'model_id': model_id,
+                'task_type': task_type,
+                'alpha': 1.0,
+                'beta': 1.0,
+                'pulls': 0,
+                'rewards': 0.0,
+                'total_latency_ms': 0.0,
+                'total_tokens': 0,
+                'total_cost_usd': 0.0,
+                'last_updated': datetime.now().isoformat(),
+                'created_at': self.arms[key].get('created_at', datetime.now().isoformat())
+            }
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            UPDATE bandit_arms SET
+                alpha = 1.0, beta = 1.0, pulls = 0, rewards = 0.0,
+                total_latency_ms = 0.0, total_tokens = 0, total_cost_usd = 0.0,
+                last_updated = ?
+            WHERE model_id = ? AND task_type = ?
+        """, (datetime.now().isoformat(), model_id, task_type))
+        conn.commit()
+        conn.close()
+    
+    def get_recent_rewards(self, model_id, task_type, limit=100):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            SELECT reward, latency_ms, tokens, cost_usd, success, timestamp
+            FROM bandit_rewards
+            WHERE model_id = ? AND task_type = ?
+            ORDER BY timestamp DESC
+            LIMIT ?
+        """, (model_id, task_type, limit))
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'reward': r[0], 'latency_ms': r[1], 'tokens': r[2],
+                'cost_usd': r[3], 'success': bool(r[4]), 'timestamp': r[5]
+            }
+            for r in rows
+        ]
+
+
+manager = BanditManager()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Multi-armed bandit model selector')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    select_parser = subparsers.add_parser('select', help='Select model')
+    select_parser.add_argument('task_type', help='Task type (coding, reasoning, chat, etc.)')
+    select_parser.add_argument('models', nargs='+', help='Candidate models')
+    select_parser.add_argument('--algorithm', choices=['thompson', 'ucb', 'epsilon_greedy', 'softmax'], default='thompson')
+    select_parser.add_argument('--context', help='JSON context')
+    
+    reward_parser = subparsers.add_parser('reward', help='Record reward')
+    reward_parser.add_argument('model_id', help='Model ID')
+    reward_parser.add_argument('task_type', help='Task type')
+    reward_parser.add_argument('reward', type=float, help='Reward (0-1)')
+    reward_parser.add_argument('--latency', type=float)
+    reward_parser.add_argument('--tokens', type=int)
+    reward_parser.add_argument('--cost', type=float)
+    reward_parser.add_argument('--success', type=lambda x: x.lower() == 'true', default=True)
+    reward_parser.add_argument('--context', help='JSON context')
+    
+    stats_parser = subparsers.add_parser('stats', help='Show arm statistics')
+    stats_parser.add_argument('--model', help='Model ID')
+    stats_parser.add_argument('--task', help='Task type')
+    stats_parser.add_argument('--json', action='store_true')
+    
+    history_parser = subparsers.add_parser('history', help='Show reward history')
+    history_parser.add_argument('model_id', help='Model ID')
+    history_parser.add_argument('task_type', help='Task type')
+    history_parser.add_argument('--limit', type=int, default=20)
+    history_parser.add_argument('--json', action='store_true')
+    
+    reset_parser = subparsers.add_parser('reset', help='Reset arm')
+    reset_parser.add_argument('model_id', help='Model ID')
+    reset_parser.add_argument('task_type', help='Task type')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        manager.init_db()
+        print("Bandit database initialized")
+        
+    elif args.command == 'select':
+        context = json.loads(args.context) if args.context else {}
+        model = manager.select_model(args.task_type, args.models, context, args.algorithm)
+        print(f"Selected model: {model} (algorithm: {args.algorithm})")
+        
+    elif args.command == 'reward':
+        context = json.loads(args.context) if args.context else {}
+        manager.record_reward(args.model_id, args.task_type, args.reward, args.latency, args.tokens, args.cost, args.success, context)
+        print(f"Recorded reward {args.reward} for {args.model_id}/{args.task_type}")
+        
+    elif args.command == 'stats':
+        if args.model and args.task:
+            stats = manager.get_arm_stats(args.model, args.task)
+            if stats:
+                if args.json:
+                    print(json.dumps(stats, indent=2))
+                else:
+                    print(f"Model: {stats['model_id']} | Task: {stats['task_type']}")
+                    print(f"  Pulls: {stats['pulls']}")
+                    print(f"  Mean Reward: {stats['mean_reward']:.4f} (95% CI: [{stats['ci_95_low']:.4f}, {stats['ci_95_high']:.4f}])")
+                    print(f"  Avg Latency: {stats['avg_latency_ms']:.1f}ms")
+                    print(f"  Avg Cost: ${stats['avg_cost_usd']:.6f}")
+                    print(f"  Total Tokens: {stats['total_tokens']}")
+                    print(f"  Alpha: {stats['alpha']:.2f}, Beta: {stats['beta']:.2f}")
+            else:
+                print(f"No stats for {args.model}/{args.task}")
+        else:
+            stats = manager.get_all_stats(args.task)
+            if args.json:
+                print(json.dumps(stats, indent=2))
+            else:
+                print(f"{'Model':<30} {'Task':<15} {'Pulls':>6} {'Mean':>8} {'CI Low':>8} {'CI High':>8} {'Latency':>10} {'Cost':>10}")
+                print("-" * 100)
+                for s in stats:
+                    if s:
+                        print(f"{s['model_id']:<30} {s['task_type']:<15} {s['pulls']:>6} {s['mean_reward']:>8.4f} {s['ci_95_low']:>8.4f} {s['ci_95_high']:>8.4f} {s['avg_latency_ms']:>10.1f} {s['avg_cost_usd']:>10.6f}")
+                        
+    elif args.command == 'history':
+        history = manager.get_recent_rewards(args.model_id, args.task_type, args.limit)
+        if args.json:
+            print(json.dumps(history, indent=2))
+        else:
+            print(f"Reward history for {args.model_id}/{args.task_type}:")
+            for h in history:
+                print(f"  {h['timestamp']}: reward={h['reward']:.3f}, latency={h['latency_ms']:.0f}ms, success={h['success']}")
+                
+    elif args.command == 'reset':
+        manager.reset_arm(args.model_id, args.task_type)
+        print(f"Reset arm: {args.model_id}/{args.task_type}")
+
+
+if __name__ == '__main__':
+    main()

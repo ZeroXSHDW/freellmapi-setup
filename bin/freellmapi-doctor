@@ -1,0 +1,38 @@
+#!/bin/bash
+# freellmapi-doctor - Full diagnostic
+echo "🔍 FreeLLMAPI Diagnostic"
+echo "========================="
+echo
+
+# 1. Docker
+echo "1. Docker:"
+docker ps --filter name=freellmapi --format "   {{.Status}} {{.Names}}"
+
+# 2. Gateway
+echo "2. Gateway:"
+curl -sf http://localhost:3001/health >/dev/null && echo "   ✅ Responding" || echo "   ❌ Not responding"
+
+# 3. API Key
+echo "3. API Key:"
+curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" http://localhost:3001/v1/models >/dev/null && echo "   ✅ Valid" || echo "   ❌ Invalid"
+
+# 4. Models
+echo "4. Models:"
+AVAIL=$(curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" http://localhost:3001/v1/models 2>/dev/null | jq '[.data[] | select(.available==true)] | length')
+TOTAL=$(curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" http://localhost:3001/v1/models 2>/dev/null | jq '.data | length')
+echo "   $AVAIL/$TOTAL models available"
+
+# 5. Keys
+echo "5. Provider Keys:"
+sqlite3 /tmp/freeapi.db "SELECT printf('   %-20s %s', platform, status) FROM api_keys WHERE status IN ('healthy','invalid') ORDER BY status DESC, platform;" 2>/dev/null
+
+# 6. OpenCode
+echo "6. OpenCode Config:"
+grep -q '"freellmapi"' ~/.config/opencode/opencode.json && echo "   ✅ Configured" || echo "   ❌ Not configured"
+
+# 7. Auto-start
+echo "7. Auto-start:"
+launchctl list | grep -q com.freellmapi && echo "   ✅ Enabled" || echo "   ❌ Disabled"
+
+echo
+echo "Run 'freellmapi-status' for quick status"

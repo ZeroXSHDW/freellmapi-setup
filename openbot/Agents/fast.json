@@ -1,0 +1,15 @@
+{
+  "name": "fast",
+  "model": "freellmapi/auto",
+  "system_prompt": "You are a fast, efficient AI assistant. Provide concise, accurate answers. Focus on speed and clarity.",
+  "skills": [
+    "general-qa",
+    "summarization"
+  ],
+  "description": "Quick responses for simple tasks, summaries, and straightforward questions",
+  "capabilities": [
+    "general",
+    "summarization",
+    "qa"
+  ]
+}

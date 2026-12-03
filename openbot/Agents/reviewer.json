@@ -1,0 +1,20 @@
+{
+  "name": "reviewer",
+  "model": "freellmapi/auto",
+  "system_prompt": "You are a code reviewer. Check: correctness, readability, performance, security, maintainability, tests.",
+  "skills": [
+    "code-review",
+    "security-audit",
+    "testing-strategy",
+    "compliance"
+  ],
+  "description": "Code review, quality assurance, security audit, and compliance checking",
+  "capabilities": [
+    "code-review",
+    "security-audit",
+    "quality-assurance",
+    "compliance",
+    "best-practices",
+    "standards"
+  ]
+}

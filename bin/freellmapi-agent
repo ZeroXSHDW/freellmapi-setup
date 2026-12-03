@@ -1,0 +1,1036 @@
+#!/usr/bin/env python3
+# freellmapi-agent - Multi-agent orchestration framework with workflows, tools, communication
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'agent.db'
+WORKSPACE_DIR = Path.home() / '.freellmapi' / 'agent_workspaces'
+DB.parent.mkdir(parents=True, exist_ok=True)
+WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+
+class AgentOrchestrator:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS agents (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                agent_type TEXT NOT NULL,  -- llm, tool, workflow, human, router
+                config TEXT NOT NULL,  -- JSON: model, system_prompt, tools, memory, etc.
+                capabilities TEXT,  -- JSON array: skills, domains, tools
+                status TEXT DEFAULT 'active',  -- active, inactive, deprecated
+                version TEXT DEFAULT '1.0.0',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS tools (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                tool_type TEXT NOT NULL,  -- function, api, shell, python, sql, http
+                schema TEXT NOT NULL,  -- JSON schema for parameters
+                implementation TEXT,  -- code or endpoint
+                permissions TEXT,  -- JSON: required permissions, scopes
+                returns TEXT,  -- JSON schema for return value
+                timeout_ms INTEGER DEFAULT 30000,
+                retries INTEGER DEFAULT 3,
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                definition TEXT NOT NULL,  -- JSON: nodes, edges, triggers, conditions
+                version TEXT DEFAULT '1.0.0',
+                status TEXT DEFAULT 'draft',  -- draft, active, archived
+                tags TEXT,  -- JSON array
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                trigger_type TEXT NOT NULL,  -- manual, schedule, event, webhook, api
+                trigger_data TEXT,  -- JSON
+                status TEXT DEFAULT 'pending',  -- pending, running, completed, failed, cancelled, paused
+                current_node TEXT,
+                context TEXT,  -- JSON: shared state, variables
+                started_at TEXT,
+                completed_at TEXT,
+                error_message TEXT,
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS node_executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                node_type TEXT NOT NULL,  -- agent, tool, condition, parallel, loop, human
+                agent_id TEXT,
+                tool_id TEXT,
+                input_data TEXT,  -- JSON
+                output_data TEXT,  -- JSON
+                status TEXT DEFAULT 'pending',  -- pending, running, completed, failed, skipped
+                started_at TEXT,
+                completed_at TEXT,
+                error_message TEXT,
+                retry_count INTEGER DEFAULT 0,
+                FOREIGN KEY (run_id) REFERENCES workflow_runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS agent_messages (
+                id TEXT PRIMARY KEY,
+                run_id TEXT,
+                from_agent_id TEXT,
+                to_agent_id TEXT,
+                message_type TEXT NOT NULL,  -- request, response, notification, handoff, broadcast
+                content TEXT NOT NULL,
+                metadata TEXT,  -- JSON
+                timestamp TEXT NOT NULL,
+                read INTEGER DEFAULT 0,
+                FOREIGN KEY (run_id) REFERENCES workflow_runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                run_id TEXT,
+                memory_type TEXT NOT NULL,  -- short_term, long_term, episodic, semantic, working
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                importance REAL DEFAULT 1.0,
+                expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (agent_id) REFERENCES agents(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS agent_skills (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                category TEXT,  -- reasoning, coding, analysis, creative, research, etc.
+                prompt_template TEXT,
+                required_tools TEXT,  -- JSON array
+                examples TEXT,  -- JSON array of few-shot examples
+                version TEXT DEFAULT '1.0.0',
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                cron_expression TEXT NOT NULL,
+                timezone TEXT DEFAULT 'UTC',
+                enabled INTEGER DEFAULT 1,
+                next_run_at TEXT,
+                last_run_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS webhooks (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                secret TEXT,
+                events TEXT,  -- JSON array: run_started, run_completed, run_failed, node_completed
+                headers TEXT,  -- JSON
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (workflow_id) REFERENCES workflows(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_agents_type ON agents(agent_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_tools_type ON tools(tool_type)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_workflows_status ON workflows(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_workflow ON workflow_runs(workflow_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON workflow_runs(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_executions_run ON node_executions(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_messages_run ON agent_messages(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_memory_agent ON agent_memory(agent_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_schedules_workflow ON schedules(workflow_id)")
+        conn.commit()
+        conn.close()
+    
+    # Agent management
+    def create_agent(self, id, name, agent_type, config, description="", capabilities=None, version="1.0.0", created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO agents (id, name, description, agent_type, config, capabilities, status, version, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+        """, (id, name, description, agent_type, json.dumps(config), json.dumps(capabilities or []), version, now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_agent(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM agents WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_agents(self, agent_type=None, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM agents WHERE 1=1"
+        params = []
+        if agent_type:
+            query += " AND agent_type = ?"
+            params.append(agent_type)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Tool management
+    def create_tool(self, id, name, tool_type, schema, description="", implementation=None, permissions=None, returns=None, timeout_ms=30000, retries=3):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO tools (id, name, description, tool_type, schema, implementation, permissions, returns, timeout_ms, retries, active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, description, tool_type, json.dumps(schema), implementation, json.dumps(permissions or {}), json.dumps(returns or {}), timeout_ms, retries, now, now))
+        conn.commit()
+        conn.close()
+    
+    def get_tool(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM tools WHERE id = ? AND active = 1", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_tools(self, tool_type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if tool_type:
+            c.execute("SELECT * FROM tools WHERE tool_type = ? AND active = 1", (tool_type,))
+        else:
+            c.execute("SELECT * FROM tools WHERE active = 1")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def execute_tool(self, tool_id, params):
+        """Execute a tool - mock implementation"""
+        tool = self.get_tool(tool_id)
+        if not tool:
+            return {"error": f"Tool not found: {tool_id}"}
+        
+        # Mock execution based on tool type
+        tool_type = tool['tool_type']
+        if tool_type == 'function':
+            return {"result": f"Executed function {tool['name']} with params: {params}", "mock": True}
+        elif tool_type == 'api':
+            return {"result": f"Called API {tool['implementation']}", "mock": True}
+        elif tool_type == 'shell':
+            return {"result": f"Ran shell command", "mock": True}
+        elif tool_type == 'python':
+            return {"result": f"Executed Python code", "mock": True}
+        elif tool_type == 'sql':
+            return {"result": f"Executed SQL query", "mock": True}
+        elif tool_type == 'http':
+            return {"result": f"Made HTTP request", "mock": True}
+        return {"error": f"Unknown tool type: {tool_type}"}
+    
+    # Workflow management
+    def create_workflow(self, id, name, definition, description="", version="1.0.0", tags=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO workflows (id, name, description, definition, version, status, tags, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)
+        """, (id, name, description, json.dumps(definition), version, json.dumps(tags or []), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_workflow(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM workflows WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_workflows(self, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM workflows WHERE status = ? ORDER BY updated_at DESC", (status,))
+        else:
+            c.execute("SELECT * FROM workflows ORDER BY updated_at DESC")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def activate_workflow(self, id):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE workflows SET status = 'active', updated_at = ? WHERE id = ?", (now, id))
+        conn.commit()
+        conn.close()
+    
+    # Workflow execution
+    def run_workflow(self, workflow_id, trigger_type="manual", trigger_data=None, context=None):
+        run_id = f"run_{workflow_id}_{uuid.uuid4().hex[:8]}"
+        now = datetime.now().isoformat()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT definition FROM workflows WHERE id = ? AND status = 'active'", (workflow_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return None
+        
+        definition = json.loads(row[0])
+        start_node = definition.get('start_node') or (definition.get('nodes', [{}])[0].get('id') if definition.get('nodes') else None)
+        
+        c.execute("""
+            INSERT INTO workflow_runs (id, workflow_id, trigger_type, trigger_data, status, current_node, context, started_at)
+            VALUES (?, ?, ?, ?, 'running', ?, ?, ?)
+        """, (run_id, workflow_id, trigger_type, json.dumps(trigger_data or {}), start_node, json.dumps(context or {}), now))
+        
+        # Create initial node executions
+        for node in definition.get('nodes', []):
+            c.execute("""
+                INSERT INTO node_executions (run_id, node_id, node_type, agent_id, tool_id, input_data, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending')
+            """, (run_id, node['id'], node.get('type', 'agent'), node.get('agent_id'), node.get('tool_id'), json.dumps({})))
+        
+        conn.commit()
+        conn.close()
+        
+        # Start execution (async in reality)
+        self._execute_workflow(run_id, definition)
+        
+        return run_id
+    
+    def _execute_workflow(self, run_id, definition):
+        """Execute workflow nodes - simplified synchronous execution"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        # Get run context
+        c.execute("SELECT context FROM workflow_runs WHERE id = ?", (run_id,))
+        row = c.fetchone()
+        context = json.loads(row[0]) if row else {}
+        
+        # Execute nodes in order (topological sort would be better)
+        for node in definition.get('nodes', []):
+            node_id = node['id']
+            node_type = node.get('type', 'agent')
+            
+            c.execute("UPDATE node_executions SET status = 'running', started_at = ? WHERE run_id = ? AND node_id = ?", (datetime.now().isoformat(), run_id, node_id))
+            conn.commit()
+            
+            try:
+                if node_type == 'agent':
+                    agent_id = node.get('agent_id')
+                    agent = self.get_agent(agent_id) if agent_id else None
+                    if agent:
+                        # Mock agent execution
+                        input_data = node.get('input_mapping', {})
+                        mapped_input = {k: context.get(v, v) for k, v in input_data.items()}
+                        output = {"response": f"Agent {agent['name']} processed: {mapped_input}", "mock": True}
+                        context[node.get('output_key', f"{node_id}_output")] = output
+                    else:
+                        output = {"error": f"Agent not found: {agent_id}"}
+                
+                elif node_type == 'tool':
+                    tool_id = node.get('tool_id')
+                    params = node.get('params', {})
+                    # Resolve params from context
+                    resolved_params = {}
+                    for k, v in params.items():
+                        if isinstance(v, str) and v.startswith('${') and v.endswith('}'):
+                            key = v[2:-1]
+                            resolved_params[k] = context.get(key, v)
+                        else:
+                            resolved_params[k] = v
+                    
+                    output = self.execute_tool(tool_id, resolved_params)
+                    context[node.get('output_key', f"{node_id}_output")] = output
+                
+                elif node_type == 'condition':
+                    # Evaluate condition
+                    condition = node.get('condition', 'true')
+                    # Simple eval - in reality use safe expression evaluator
+                    result = True  # mock
+                    context[node.get('output_key', f"{node_id}_result")] = result
+                    output = {"condition_result": result}
+                
+                elif node_type == 'parallel':
+                    # Execute sub-nodes in parallel (mock)
+                    output = {"parallel_results": "executed"}
+                
+                elif node_type == 'loop':
+                    # Execute loop (mock)
+                    output = {"loop_results": "completed"}
+                
+                elif node_type == 'human':
+                    # Human in the loop (mock)
+                    output = {"human_input": "approved"}
+                
+                else:
+                    output = {"error": f"Unknown node type: {node_type}"}
+                
+                c.execute("UPDATE node_executions SET status = 'completed', completed_at = ?, output_data = ? WHERE run_id = ? AND node_id = ?", (datetime.now().isoformat(), json.dumps(output), run_id, node_id))
+                
+                # Update run context
+                c.execute("UPDATE workflow_runs SET context = ?, current_node = ? WHERE id = ?", (json.dumps(context), node_id, run_id))
+                conn.commit()
+                
+            except Exception as e:
+                c.execute("UPDATE node_executions SET status = 'failed', completed_at = ?, error_message = ? WHERE run_id = ? AND node_id = ?", (datetime.now().isoformat(), str(e), run_id, node_id))
+                c.execute("UPDATE workflow_runs SET status = 'failed', error_message = ? WHERE id = ?", (str(e), run_id))
+                conn.commit()
+                break
+        
+        # Mark run as completed
+        c.execute("UPDATE workflow_runs SET status = 'completed', completed_at = ? WHERE id = ? AND status = 'running'", (datetime.now().isoformat(), run_id))
+        conn.commit()
+        conn.close()
+    
+    def get_run(self, run_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM workflow_runs WHERE id = ?", (run_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return None
+        
+        cols = [d[0] for d in c.description]
+        run = dict(zip(cols, row))
+        
+        c.execute("SELECT * FROM node_executions WHERE run_id = ? ORDER BY started_at", (run_id,))
+        exec_rows = c.fetchall()
+        exec_cols = [d[0] for d in c.description]
+        run['executions'] = [dict(zip(exec_cols, r)) for r in exec_rows]
+        
+        conn.close()
+        return run
+    
+    def list_runs(self, workflow_id=None, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM workflow_runs WHERE 1=1"
+        params = []
+        if workflow_id:
+            query += " AND workflow_id = ?"
+            params.append(workflow_id)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY started_at DESC LIMIT 50"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Agent communication
+    def send_message(self, run_id, from_agent_id, to_agent_id, message_type, content, metadata=None):
+        msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO agent_messages (id, run_id, from_agent_id, to_agent_id, message_type, content, metadata, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (msg_id, run_id, from_agent_id, to_agent_id, message_type, content, json.dumps(metadata or {}), now))
+        conn.commit()
+        conn.close()
+        return msg_id
+    
+    def get_messages(self, run_id, to_agent_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if to_agent_id:
+            c.execute("SELECT * FROM agent_messages WHERE run_id = ? AND to_agent_id = ? ORDER BY timestamp", (run_id, to_agent_id))
+        else:
+            c.execute("SELECT * FROM agent_messages WHERE run_id = ? ORDER BY timestamp", (run_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Memory management
+    def set_memory(self, agent_id, memory_type, key, value, importance=1.0, expires_at=None, run_id=None):
+        mem_id = f"mem_{uuid.uuid4().hex[:12]}"
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO agent_memory (id, agent_id, run_id, memory_type, key, value, importance, expires_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (mem_id, agent_id, run_id, memory_type, key, value, importance, expires_at, now, now))
+        conn.commit()
+        conn.close()
+    
+    def get_memory(self, agent_id, memory_type=None, key=None, run_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM agent_memory WHERE agent_id = ?"
+        params = [agent_id]
+        if memory_type:
+            query += " AND memory_type = ?"
+            params.append(memory_type)
+        if key:
+            query += " AND key = ?"
+            params.append(key)
+        if run_id:
+            query += " AND (run_id = ? OR run_id IS NULL)"
+            params.append(run_id)
+        query += " ORDER BY importance DESC, created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Skills
+    def create_skill(self, id, name, category, prompt_template, description="", required_tools=None, examples=None, version="1.0.0"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO agent_skills (id, name, description, category, prompt_template, required_tools, examples, version, active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        """, (id, name, description, category, prompt_template, json.dumps(required_tools or []), json.dumps(examples or []), version, now))
+        conn.commit()
+        conn.close()
+    
+    def list_skills(self, category=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if category:
+            c.execute("SELECT * FROM agent_skills WHERE category = ? AND active = 1", (category,))
+        else:
+            c.execute("SELECT * FROM agent_skills WHERE active = 1")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Schedules
+    def create_schedule(self, id, workflow_id, cron_expression, timezone="UTC"):
+        now = datetime.now().isoformat()
+        # Calculate next run (simplified)
+        next_run = now
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO schedules (id, workflow_id, cron_expression, timezone, enabled, next_run_at, created_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+        """, (id, workflow_id, cron_expression, timezone, next_run, now))
+        conn.commit()
+        conn.close()
+    
+    def list_schedules(self, workflow_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if workflow_id:
+            c.execute("SELECT * FROM schedules WHERE workflow_id = ?", (workflow_id,))
+        else:
+            c.execute("SELECT * FROM schedules WHERE enabled = 1")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Webhooks
+    def create_webhook(self, id, workflow_id, url, secret=None, events=None, headers=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO webhooks (id, workflow_id, url, secret, events, headers, active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+        """, (id, workflow_id, url, secret, json.dumps(events or []), json.dumps(headers or {}), now))
+        conn.commit()
+        conn.close()
+
+
+orchestrator = AgentOrchestrator()
+
+# Builtin tools
+BUILTIN_TOOLS = [
+    {
+        'id': 'web_search',
+        'name': 'Web Search',
+        'description': 'Search the web for information',
+        'tool_type': 'api',
+        'schema': {'type': 'object', 'properties': {'query': {'type': 'string'}, 'max_results': {'type': 'integer', 'default': 5}}, 'required': ['query']},
+        'implementation': 'https://api.search.example.com/search',
+        'returns': {'type': 'object', 'properties': {'results': {'type': 'array', 'items': {'type': 'object', 'properties': {'title': {'type': 'string'}, 'url': {'type': 'string'}, 'snippet': {'type': 'string'}}}}}}
+    },
+    {
+        'id': 'code_executor',
+        'name': 'Code Executor',
+        'description': 'Execute Python code in sandbox',
+        'tool_type': 'python',
+        'schema': {'type': 'object', 'properties': {'code': {'type': 'string'}, 'timeout': {'type': 'integer', 'default': 30}}, 'required': ['code']},
+        'returns': {'type': 'object', 'properties': {'stdout': {'type': 'string'}, 'stderr': {'type': 'string'}, 'return_value': {}}}
+    },
+    {
+        'id': 'file_reader',
+        'name': 'File Reader',
+        'description': 'Read file contents',
+        'tool_type': 'function',
+        'schema': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']},
+        'returns': {'type': 'object', 'properties': {'content': {'type': 'string'}, 'size': {'type': 'integer'}}}
+    },
+    {
+        'id': 'file_writer',
+        'name': 'File Writer',
+        'description': 'Write content to file',
+        'tool_type': 'function',
+        'schema': {'type': 'object', 'properties': {'path': {'type': 'string'}, 'content': {'type': 'string'}}, 'required': ['path', 'content']},
+        'returns': {'type': 'object', 'properties': {'success': {'type': 'boolean'}, 'path': {'type': 'string'}}}
+    },
+    {
+        'id': 'http_request',
+        'name': 'HTTP Request',
+        'description': 'Make HTTP requests',
+        'tool_type': 'http',
+        'schema': {'type': 'object', 'properties': {'url': {'type': 'string'}, 'method': {'type': 'string', 'default': 'GET'}, 'headers': {'type': 'object'}, 'body': {}}, 'required': ['url']},
+        'returns': {'type': 'object', 'properties': {'status': {'type': 'integer'}, 'headers': {'type': 'object'}, 'body': {'type': 'string'}}}
+    },
+    {
+        'id': 'sql_query',
+        'name': 'SQL Query',
+        'description': 'Execute SQL queries',
+        'tool_type': 'sql',
+        'schema': {'type': 'object', 'properties': {'query': {'type': 'string'}, 'params': {'type': 'array'}}, 'required': ['query']},
+        'returns': {'type': 'object', 'properties': {'rows': {'type': 'array'}, 'row_count': {'type': 'integer'}}}
+    },
+    {
+        'id': 'shell_command',
+        'name': 'Shell Command',
+        'description': 'Execute shell commands',
+        'tool_type': 'shell',
+        'schema': {'type': 'object', 'properties': {'command': {'type': 'string'}, 'cwd': {'type': 'string'}}, 'required': ['command']},
+        'returns': {'type': 'object', 'properties': {'stdout': {'type': 'string'}, 'stderr': {'type': 'string'}, 'exit_code': {'type': 'integer'}}}
+    }
+]
+
+# Builtin skills
+BUILTIN_SKILLS = [
+    {
+        'id': 'code_review',
+        'name': 'Code Review',
+        'category': 'coding',
+        'description': 'Review code for bugs, security, and best practices',
+        'prompt_template': 'You are an expert code reviewer. Review the following code for:\n1. Correctness and logic errors\n2. Security vulnerabilities\n3. Performance issues\n4. Code style and best practices\n5. Maintainability\n\nCode:\n```{{language}}\n{{code}}\n```\n\nProvide specific, actionable feedback with line references.',
+        'required_tools': [],
+        'examples': []
+    },
+    {
+        'id': 'debugging',
+        'name': 'Debugging Assistant',
+        'category': 'coding',
+        'description': 'Help debug code issues',
+        'prompt_template': 'You are a debugging expert. Help identify and fix the issue.\n\nCode:\n```{{language}}\n{{code}}\n```\n\nError: {{error}}\nExpected behavior: {{expected}}\n\nAnalyze the problem and provide a fix with explanation.',
+        'required_tools': ['code_executor'],
+        'examples': []
+    },
+    {
+        'id': 'research',
+        'name': 'Research Assistant',
+        'category': 'research',
+        'description': 'Conduct research on topics',
+        'prompt_template': 'You are a research assistant. Research the topic: {{topic}}\n\nRequirements:\n- Find authoritative sources\n- Summarize key findings\n- Provide citations\n- Identify gaps or controversies\n\nUse web_search tool to gather information.',
+        'required_tools': ['web_search'],
+        'examples': []
+    },
+    {
+        'id': 'data_analysis',
+        'name': 'Data Analysis',
+        'category': 'analysis',
+        'description': 'Analyze data and generate insights',
+        'prompt_template': 'You are a data analyst. Analyze the following data:\n\n{{data_description}}\n\nQuestions to answer:\n{{questions}}\n\nUse code_executor to run analysis, create visualizations, and generate insights.',
+        'required_tools': ['code_executor', 'file_reader'],
+        'examples': []
+    },
+    {
+        'id': 'creative_writing',
+        'name': 'Creative Writing',
+        'category': 'creative',
+        'description': 'Creative writing assistance',
+        'prompt_template': 'You are a creative writing assistant. Help with: {{task}}\n\nContext: {{context}}\n\nStyle: {{style}}\nLength: {{length}}',
+        'required_tools': [],
+        'examples': []
+    }
+]
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Multi-Agent Orchestration Framework')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Agent commands
+    agent_parser = subparsers.add_parser('agent', help='Manage agents')
+    agent_sub = agent_parser.add_subparsers(dest='agent_cmd', required=True)
+    
+    a_create = agent_sub.add_parser('create', help='Create agent')
+    a_create.add_argument('id', help='Agent ID')
+    a_create.add_argument('name', help='Name')
+    a_create.add_argument('type', choices=['llm', 'tool', 'workflow', 'human', 'router'])
+    a_create.add_argument('config', help='JSON config')
+    a_create.add_argument('--description', default='')
+    a_create.add_argument('--capabilities', help='JSON capabilities array')
+    a_create.add_argument('--version', default='1.0.0')
+    
+    a_list = agent_sub.add_parser('list', help='List agents')
+    a_list.add_argument('--type', help='Filter by type')
+    a_list.add_argument('--status', help='Filter by status')
+    
+    a_get = agent_sub.add_parser('get', help='Get agent')
+    a_get.add_argument('id', help='Agent ID')
+    
+    # Tool commands
+    tool_parser = subparsers.add_parser('tool', help='Manage tools')
+    tool_sub = tool_parser.add_subparsers(dest='tool_cmd', required=True)
+    
+    t_create = tool_sub.add_parser('create', help='Create tool')
+    t_create.add_argument('id', help='Tool ID')
+    t_create.add_argument('name', help='Name')
+    t_create.add_argument('type', choices=['function', 'api', 'shell', 'python', 'sql', 'http'])
+    t_create.add_argument('schema', help='JSON schema')
+    t_create.add_argument('--description', default='')
+    t_create.add_argument('--implementation', help='Implementation code/endpoint')
+    t_create.add_argument('--permissions', help='JSON permissions')
+    t_create.add_argument('--returns', help='JSON return schema')
+    t_create.add_argument('--timeout', type=int, default=30000)
+    t_create.add_argument('--retries', type=int, default=3)
+    
+    t_list = tool_sub.add_parser('list', help='List tools')
+    t_list.add_argument('--type', help='Filter by type')
+    t_list.add_argument('--init-builtin', action='store_true')
+    
+    t_get = tool_sub.add_parser('get', help='Get tool')
+    t_get.add_argument('id', help='Tool ID')
+    
+    t_exec = tool_sub.add_parser('exec', help='Execute tool')
+    t_exec.add_argument('id', help='Tool ID')
+    t_exec.add_argument('params', help='JSON parameters')
+    
+    # Workflow commands
+    wf_parser = subparsers.add_parser('workflow', help='Manage workflows')
+    wf_sub = wf_parser.add_subparsers(dest='wf_cmd', required=True)
+    
+    w_create = wf_sub.add_parser('create', help='Create workflow')
+    w_create.add_argument('id', help='Workflow ID')
+    w_create.add_argument('name', help='Name')
+    w_create.add_argument('definition', help='JSON workflow definition')
+    w_create.add_argument('--description', default='')
+    w_create.add_argument('--version', default='1.0.0')
+    w_create.add_argument('--tags', help='JSON tags array')
+    
+    w_list = wf_sub.add_parser('list', help='List workflows')
+    w_list.add_argument('--status', help='Filter by status')
+    
+    w_get = wf_sub.add_parser('get', help='Get workflow')
+    w_get.add_argument('id', help='Workflow ID')
+    
+    w_activate = wf_sub.add_parser('activate', help='Activate workflow')
+    w_activate.add_argument('id', help='Workflow ID')
+    
+    w_run = wf_sub.add_parser('run', help='Run workflow')
+    w_run.add_argument('id', help='Workflow ID')
+    w_run.add_argument('--trigger', default='manual', choices=['manual', 'schedule', 'event', 'webhook', 'api'])
+    w_run.add_argument('--data', help='JSON trigger data')
+    w_run.add_argument('--context', help='JSON initial context')
+    
+    w_runs = wf_sub.add_parser('runs', help='List runs')
+    w_runs.add_argument('--workflow', help='Filter by workflow')
+    w_runs.add_argument('--status', help='Filter by status')
+    
+    w_run_get = wf_sub.add_parser('run-get', help='Get run details')
+    w_run_get.add_argument('id', help='Run ID')
+    
+    # Message commands
+    msg_parser = subparsers.add_parser('message', help='Agent messages')
+    msg_sub = msg_parser.add_subparsers(dest='msg_cmd', required=True)
+    
+    m_send = msg_sub.add_parser('send', help='Send message')
+    m_send.add_argument('run_id', help='Run ID')
+    m_send.add_argument('from_agent', help='From agent ID')
+    m_send.add_argument('to_agent', help='To agent ID')
+    m_send.add_argument('type', choices=['request', 'response', 'notification', 'handoff', 'broadcast'])
+    m_send.add_argument('content', help='Message content')
+    m_send.add_argument('--metadata', help='JSON metadata')
+    
+    m_list = msg_sub.add_parser('list', help='List messages')
+    m_list.add_argument('run_id', help='Run ID')
+    m_list.add_argument('--to-agent', help='Filter by recipient')
+    
+    # Memory commands
+    mem_parser = subparsers.add_parser('memory', help='Agent memory')
+    mem_sub = mem_parser.add_subparsers(dest='mem_cmd', required=True)
+    
+    m_set = mem_sub.add_parser('set', help='Set memory')
+    m_set.add_argument('agent_id', help='Agent ID')
+    m_set.add_argument('type', choices=['short_term', 'long_term', 'episodic', 'semantic', 'working'])
+    m_set.add_argument('key', help='Memory key')
+    m_set.add_argument('value', help='Memory value')
+    m_set.add_argument('--importance', type=float, default=1.0)
+    m_set.add_argument('--expires', help='Expiration ISO datetime')
+    m_set.add_argument('--run-id', help='Run ID')
+    
+    m_get = mem_sub.add_parser('get', help='Get memory')
+    m_get.add_argument('agent_id', help='Agent ID')
+    m_get.add_argument('--type', help='Filter by type')
+    m_get.add_argument('--key', help='Filter by key')
+    m_get.add_argument('--run-id', help='Filter by run')
+    
+    # Skill commands
+    skill_parser = subparsers.add_parser('skill', help='Agent skills')
+    skill_sub = skill_parser.add_subparsers(dest='skill_cmd', required=True)
+    
+    s_create = skill_sub.add_parser('create', help='Create skill')
+    s_create.add_argument('id', help='Skill ID')
+    s_create.add_argument('name', help='Name')
+    s_create.add_argument('category', help='Category')
+    s_create.add_argument('prompt', help='Prompt template')
+    s_create.add_argument('--description', default='')
+    s_create.add_argument('--tools', help='JSON required tools array')
+    s_create.add_argument('--examples', help='JSON examples array')
+    s_create.add_argument('--version', default='1.0.0')
+    
+    s_list = skill_sub.add_parser('list', help='List skills')
+    s_list.add_argument('--category', help='Filter by category')
+    s_list.add_argument('--init-builtin', action='store_true')
+    
+    # Schedule commands
+    sched_parser = subparsers.add_parser('schedule', help='Schedules')
+    sched_sub = sched_parser.add_subparsers(dest='sched_cmd', required=True)
+    
+    sc_create = sched_sub.add_parser('create', help='Create schedule')
+    sc_create.add_argument('id', help='Schedule ID')
+    sc_create.add_argument('workflow_id', help='Workflow ID')
+    sc_create.add_argument('cron', help='Cron expression')
+    sc_create.add_argument('--timezone', default='UTC')
+    
+    sc_list = sched_sub.add_parser('list', help='List schedules')
+    sc_list.add_argument('--workflow', help='Filter by workflow')
+    
+    # Webhook commands
+    hook_parser = subparsers.add_parser('webhook', help='Webhooks')
+    hook_sub = hook_parser.add_subparsers(dest='hook_cmd', required=True)
+    
+    h_create = hook_sub.add_parser('create', help='Create webhook')
+    h_create.add_argument('id', help='Webhook ID')
+    h_create.add_argument('workflow_id', help='Workflow ID')
+    h_create.add_argument('url', help='Webhook URL')
+    h_create.add_argument('--secret', help='Secret for HMAC')
+    h_create.add_argument('--events', help='JSON events array')
+    h_create.add_argument('--headers', help='JSON headers')
+    
+    h_list = hook_sub.add_parser('list', help='List webhooks')
+    h_list.add_argument('--workflow', help='Filter by workflow')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        orchestrator.init_db()
+        print("Agent orchestrator database initialized")
+        
+    elif args.command == 'agent':
+        if args.agent_cmd == 'create':
+            orchestrator.create_agent(args.id, args.name, args.type, json.loads(args.config), args.description, json.loads(args.capabilities) if args.capabilities else None, args.version)
+            print(f"Created agent: {args.id}")
+        elif args.agent_cmd == 'list':
+            agents = orchestrator.list_agents(args.type, args.status)
+            print(f"{'ID':<30} {'Name':<30} {'Type':<12} {'Status':<10} {'Version':<10}")
+            print("-" * 95)
+            for a in agents:
+                print(f"{a['id']:<30} {a['name']:<30} {a['agent_type']:<12} {a['status']:<10} {a['version']:<10}")
+        elif args.agent_cmd == 'get':
+            agent = orchestrator.get_agent(args.id)
+            if agent:
+                print(json.dumps(agent, indent=2))
+            else:
+                print(f"Agent not found: {args.id}")
+                
+    elif args.command == 'tool':
+        if args.tool_cmd == 'create':
+            orchestrator.create_tool(args.id, args.name, args.type, json.loads(args.schema), args.description, args.implementation, json.loads(args.permissions) if args.permissions else None, json.loads(args.returns) if args.returns else None, args.timeout, args.retries)
+            print(f"Created tool: {args.id}")
+        elif args.tool_cmd == 'list':
+            if args.init_builtin:
+                for t in BUILTIN_TOOLS:
+                    orchestrator.create_tool(t['id'], t['name'], t['tool_type'], t['schema'], t['description'], t['implementation'], None, t.get('returns'))
+                print(f"Initialized {len(BUILTIN_TOOLS)} builtin tools")
+            else:
+                tools = orchestrator.list_tools(args.type)
+                print(f"{'ID':<25} {'Name':<25} {'Type':<12} {'Timeout':>8}")
+                print("-" * 75)
+                for t in tools:
+                    print(f"{t['id']:<25} {t['name']:<25} {t['tool_type']:<12} {t['timeout_ms']:>8}")
+        elif args.tool_cmd == 'get':
+            tool = orchestrator.get_tool(args.id)
+            if tool:
+                print(json.dumps(tool, indent=2))
+            else:
+                print(f"Tool not found: {args.id}")
+        elif args.tool_cmd == 'exec':
+            result = orchestrator.execute_tool(args.id, json.loads(args.params))
+            print(json.dumps(result, indent=2))
+            
+    elif args.command == 'workflow':
+        if args.wf_cmd == 'create':
+            orchestrator.create_workflow(args.id, args.name, json.loads(args.definition), args.description, args.version, json.loads(args.tags) if args.tags else None)
+            print(f"Created workflow: {args.id}")
+        elif args.wf_cmd == 'list':
+            workflows = orchestrator.list_workflows(args.status)
+            print(f"{'ID':<30} {'Name':<30} {'Status':<10} {'Version':<10} {'Tags'}")
+            print("-" * 100)
+            for w in workflows:
+                tags = json.loads(w['tags'] or '[]')
+                print(f"{w['id']:<30} {w['name']:<30} {w['status']:<10} {w['version']:<10} {', '.join(tags)}")
+        elif args.wf_cmd == 'get':
+            workflow = orchestrator.get_workflow(args.id)
+            if workflow:
+                print(json.dumps(workflow, indent=2))
+            else:
+                print(f"Workflow not found: {args.id}")
+        elif args.wf_cmd == 'activate':
+            orchestrator.activate_workflow(args.id)
+            print(f"Activated workflow: {args.id}")
+        elif args.wf_cmd == 'run':
+            run_id = orchestrator.run_workflow(args.id, args.trigger, json.loads(args.data) if args.data else None, json.loads(args.context) if args.context else None)
+            if run_id:
+                print(f"Started workflow run: {run_id}")
+            else:
+                print(f"Failed to start workflow: {args.id}")
+        elif args.wf_cmd == 'runs':
+            runs = orchestrator.list_runs(args.workflow, args.status)
+            print(f"{'Run ID':<40} {'Workflow':<30} {'Status':<12} {'Started':<20}")
+            print("-" * 105)
+            for r in runs:
+                print(f"{r['id']:<40} {r['workflow_id']:<30} {r['status']:<12} {r['started_at'][:19]:<20}")
+        elif args.wf_cmd == 'run-get':
+            run = orchestrator.get_run(args.id)
+            if run:
+                print(json.dumps(run, indent=2))
+            else:
+                print(f"Run not found: {args.id}")
+                
+    elif args.command == 'message':
+        if args.msg_cmd == 'send':
+            msg_id = orchestrator.send_message(args.run_id, args.from_agent, args.to_agent, args.type, args.content, json.loads(args.metadata) if args.metadata else None)
+            print(f"Sent message: {msg_id}")
+        elif args.msg_cmd == 'list':
+            messages = orchestrator.get_messages(args.run_id, args.to_agent)
+            print(f"{'ID':<20} {'From':<20} {'To':<20} {'Type':<15} {'Content':<50}")
+            print("-" * 125)
+            for m in messages:
+                print(f"{m['id']:<20} {m['from_agent_id']:<20} {m['to_agent_id']:<20} {m['message_type']:<15} {m['content'][:50]:<50}")
+                
+    elif args.command == 'memory':
+        if args.mem_cmd == 'set':
+            orchestrator.set_memory(args.agent_id, args.type, args.key, args.value, args.importance, args.expires, args.run_id)
+            print(f"Set memory for {args.agent_id}: {args.key}")
+        elif args.mem_cmd == 'get':
+            memories = orchestrator.get_memory(args.agent_id, args.type, args.key, args.run_id)
+            print(json.dumps(memories, indent=2))
+            
+    elif args.command == 'skill':
+        if args.skill_cmd == 'create':
+            orchestrator.create_skill(args.id, args.name, args.category, args.prompt, args.description, json.loads(args.tools) if args.tools else None, json.loads(args.examples) if args.examples else None, args.version)
+            print(f"Created skill: {args.id}")
+        elif args.skill_cmd == 'list':
+            if args.init_builtin:
+                for s in BUILTIN_SKILLS:
+                    orchestrator.create_skill(s['id'], s['name'], s['category'], s['prompt_template'], s['description'], s['required_tools'], s['examples'], s['version'])
+                print(f"Initialized {len(BUILTIN_SKILLS)} builtin skills")
+            else:
+                skills = orchestrator.list_skills(args.category)
+                print(f"{'ID':<25} {'Name':<25} {'Category':<15} {'Tools':<20}")
+                print("-" * 85)
+                for s in skills:
+                    tools = json.loads(s['required_tools'] or '[]')
+                    print(f"{s['id']:<25} {s['name']:<25} {s['category']:<15} {', '.join(tools):<20}")
+                    
+    elif args.command == 'schedule':
+        if args.sched_cmd == 'create':
+            orchestrator.create_schedule(args.id, args.workflow_id, args.cron, args.timezone)
+            print(f"Created schedule: {args.id}")
+        elif args.sched_cmd == 'list':
+            schedules = orchestrator.list_schedules(args.workflow)
+            print(f"{'ID':<30} {'Workflow':<30} {'Cron':<20} {'Next Run':<20}")
+            print("-" * 100)
+            for s in schedules:
+                print(f"{s['id']:<30} {s['workflow_id']:<30} {s['cron_expression']:<20} {s['next_run_at'][:19]:<20}")
+                
+    elif args.command == 'webhook':
+        if args.hook_cmd == 'create':
+            orchestrator.create_webhook(args.id, args.workflow_id, args.url, args.secret, json.loads(args.events) if args.events else None, json.loads(args.headers) if args.headers else None)
+            print(f"Created webhook: {args.id}")
+        elif args.hook_cmd == 'list':
+            # Note: webhooks stored in DB but no list method implemented yet
+            print("Webhook list not implemented yet")
+
+
+if __name__ == '__main__':
+    main()

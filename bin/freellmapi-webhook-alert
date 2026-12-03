@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+# freellmapi-webhook-alert - Webhook notification handler for alerts
+import json
+import os
+import sys
+import urllib.request
+import urllib.error
+from datetime import datetime
+
+WEBHOOKS_FILE = os.path.expanduser('~/.config/freellmapi/webhooks.json')
+
+def load_webhooks():
+    if os.path.exists(WEBHOOKS_FILE):
+        with open(WEBHOOKS_FILE, 'r') as f:
+            return json.load(f)
+    return []
+
+def save_webhooks(webhooks):
+    os.makedirs(os.path.dirname(WEBHOOKS_FILE), exist_ok=True)
+    with open(WEBHOOKS_FILE, 'w') as f:
+        json.dump(webhooks, f, indent=2)
+
+def send_webhook(webhook, payload):
+    try:
+        headers = {'Content-Type': 'application/json'}
+        if webhook.get('headers'):
+            headers.update(webhook['headers'])
+        
+        req = urllib.request.Request(
+            webhook['url'],
+            data=json.dumps(payload).encode(),
+            headers=headers,
+            method='POST'
+        )
+        resp = urllib.request.urlopen(req, timeout=10)
+        return resp.status < 400
+    except Exception as e:
+        print(f"Webhook {webhook.get('name', webhook['url'])} failed: {e}", file=sys.stderr)
+        return False
+
+def format_alert(alert_type, title, message, severity='info', data=None):
+    return {
+        'type': alert_type,
+        'title': title,
+        'message': message,
+        'severity': severity,
+        'timestamp': datetime.utcnow().isoformat() + 'Z',
+        'data': data or {}
+    }
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='freellmapi webhook alert sender')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Add webhook
+    add_parser = subparsers.add_parser('add', help='Add a webhook')
+    add_parser.add_argument('name', help='Webhook name')
+    add_parser.add_argument('url', help='Webhook URL')
+    add_parser.add_argument('--header', action='append', help='Custom header (key:value)')
+    add_parser.add_argument('--events', nargs='+', default=['all'], help='Events to trigger on')
+    
+    # List webhooks
+    subparsers.add_parser('list', help='List webhooks')
+    
+    # Remove webhook
+    remove_parser = subparsers.add_parser('remove', help='Remove a webhook')
+    remove_parser.add_argument('name', help='Webhook name')
+    
+    # Test webhook
+    test_parser = subparsers.add_parser('test', help='Test a webhook')
+    test_parser.add_argument('name', help='Webhook name')
+    
+    # Send alert
+    send_parser = subparsers.add_parser('send', help='Send an alert')
+    send_parser.add_argument('type', choices=['rate_limit', 'error', 'key_invalid', 'cost_budget', 'model_down', 'recovery', 'custom'])
+    send_parser.add_argument('title')
+    send_parser.add_argument('message')
+    send_parser.add_argument('--severity', choices=['info', 'warning', 'critical'], default='info')
+    send_parser.add_argument('--data', type=json.loads, default='{}', help='JSON data')
+    send_parser.add_argument('--webhook', help='Specific webhook to use (default: all)')
+    
+    args = parser.parse_args()
+    
+    webhooks = load_webhooks()
+    
+    if args.command == 'add':
+        headers = {}
+        if args.header:
+            for h in args.header:
+                if ':' in h:
+                    k, v = h.split(':', 1)
+                    headers[k.strip()] = v.strip()
+        
+        webhook = {
+            'name': args.name,
+            'url': args.url,
+            'headers': headers,
+            'events': args.events,
+            'created': datetime.utcnow().isoformat() + 'Z'
+        }
+        webhooks = [w for w in webhooks if w['name'] != args.name]
+        webhooks.append(webhook)
+        save_webhooks(webhooks)
+        print(f"Added webhook: {args.name}")
+        
+    elif args.command == 'list':
+        if not webhooks:
+            print("No webhooks configured")
+        else:
+            for w in webhooks:
+                print(f"  {w['name']}: {w['url']} (events: {', '.join(w['events'])})")
+                
+    elif args.command == 'remove':
+        webhooks = [w for w in webhooks if w['name'] != args.name]
+        save_webhooks(webhooks)
+        print(f"Removed webhook: {args.name}")
+        
+    elif args.command == 'test':
+        webhook = next((w for w in webhooks if w['name'] == args.name), None)
+        if not webhook:
+            print(f"Webhook not found: {args.name}", file=sys.stderr)
+            sys.exit(1)
+        
+        payload = format_alert('test', 'Test Alert', f'Test from freellmapi webhook {args.name}', 'info', {'test': True})
+        if send_webhook(webhook, payload):
+            print(f"Test sent successfully to {args.name}")
+        else:
+            print(f"Test failed for {args.name}")
+            sys.exit(1)
+            
+    elif args.command == 'send':
+        target_webhooks = webhooks
+        if args.webhook:
+            target_webhooks = [w for w in webhooks if w['name'] == args.webhook]
+            if not target_webhooks:
+                print(f"Webhook not found: {args.webhook}", file=sys.stderr)
+                sys.exit(1)
+        
+        payload = format_alert(args.type, args.title, args.message, args.severity, args.data)
+        success = 0
+        for webhook in target_webhooks:
+            if 'all' in webhook['events'] or args.type in webhook['events']:
+                if send_webhook(webhook, payload):
+                    success += 1
+        
+        print(f"Sent to {success}/{len(target_webhooks)} webhooks")
+
+if __name__ == '__main__':
+    main()

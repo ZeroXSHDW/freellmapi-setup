@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+# freellmapi-integration-test - Comprehensive integration test suite
+import json
+import os
+import subprocess
+import sys
+import time
+import requests
+from pathlib import Path
+
+BASE_URL = "http://localhost:3001"
+METRICS_URL = "http://localhost:9090"
+HEALTH_URL = "http://localhost:8080"
+GRAPHQL_URL = "http://localhost:4000/graphql"
+
+API_KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+class IntegrationTest:
+    def __init__(self):
+        self.results = []
+        self.session = requests.Session()
+        self.session.headers.update({'Authorization': f'Bearer {API_KEY}'})
+    
+    def run(self, name, test_fn):
+        print(f"\n{'='*60}")
+        print(f"TEST: {name}")
+        print(f"{'='*60}")
+        try:
+            start = time.time()
+            result = test_fn()
+            elapsed = time.time() - start
+            self.results.append({'name': name, 'passed': True, 'elapsed': elapsed, 'error': None})
+            print(f"✓ PASSED ({elapsed:.2f}s)")
+            return True
+        except Exception as e:
+            elapsed = time.time() - start if 'start' in locals() else 0
+            self.results.append({'name': name, 'passed': False, 'elapsed': elapsed, 'error': str(e)})
+            print(f"✗ FAILED ({elapsed:.2f}s): {e}")
+            return False
+    
+    def assert_equal(self, actual, expected, msg=""):
+        if actual != expected:
+            raise AssertionError(f"{msg}: expected {expected}, got {actual}")
+    
+    def assert_true(self, condition, msg=""):
+        if not condition:
+            raise AssertionError(f"{msg}: condition not met")
+    
+    # Gateway Tests
+    def test_gateway_health(self):
+        resp = self.session.get(f"{BASE_URL}/health", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_equal(data['status'], 'healthy')
+    
+    def test_gateway_models(self):
+        resp = self.session.get(f"{BASE_URL}/v1/models", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true(len(data['data']) > 0)
+        # Verify model structure
+        model = data['data'][0]
+        self.assert_true('id' in model)
+        self.assert_true('object' in model)
+    
+    def test_gateway_chat_completion(self):
+        payload = {
+            'model': 'auto',
+            'messages': [{'role': 'user', 'content': 'Say hello in one word'}],
+            'max_tokens': 10,
+            'temperature': 0
+        }
+        resp = self.session.post(f"{BASE_URL}/v1/chat/completions", json=payload, timeout=30)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('choices' in data)
+        self.assert_true(len(data['choices']) > 0)
+        self.assert_true('message' in data['choices'][0])
+    
+    def test_gateway_streaming(self):
+        payload = {
+            'model': 'auto',
+            'messages': [{'role': 'user', 'content': 'Count to 3'}],
+            'max_tokens': 20,
+            'stream': True
+        }
+        resp = self.session.post(f"{BASE_URL}/v1/chat/completions", json=payload, stream=True, timeout=30)
+        self.assert_equal(resp.status_code, 200)
+        chunks = []
+        for line in resp.iter_lines():
+            if line:
+                line = line.decode('utf-8')
+                if line.startswith('data: '):
+                    data_str = line[6:]
+                    if data_str != '[DONE]':
+                        chunks.append(json.loads(data_str))
+        self.assert_true(len(chunks) > 0)
+    
+    def test_gateway_tool_calling(self):
+        payload = {
+            'model': 'auto',
+            'messages': [{'role': 'user', 'content': 'What is 2+2? Use the calculator tool.'}],
+            'tools': [{
+                'type': 'function',
+                'function': {
+                    'name': 'calculator',
+                    'description': 'Calculate math expressions',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'expression': {'type': 'string'}
+                        },
+                        'required': ['expression']
+                    }
+                }
+            }],
+            'tool_choice': 'auto',
+            'max_tokens': 100
+        }
+        resp = self.session.post(f"{BASE_URL}/v1/chat/completions", json=payload, timeout=30)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('choices' in data)
+        # Tool call may or may not be invoked depending on model
+    
+    def test_gateway_embeddings(self):
+        payload = {
+            'model': 'auto',
+            'input': 'test embedding'
+        }
+        resp = self.session.post(f"{BASE_URL}/v1/embeddings", json=payload, timeout=15)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+        self.assert_true(len(data['data']) > 0)
+        self.assert_true('embedding' in data['data'][0])
+    
+    # Metrics Tests
+    def test_metrics_endpoint(self):
+        resp = requests.get(f"{METRICS_URL}/metrics", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        self.assert_true('freellmapi_requests_total' in resp.text)
+    
+    def test_metrics_models(self):
+        resp = requests.get(f"{METRICS_URL}/metrics/models", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('models' in data)
+    
+    def test_metrics_providers(self):
+        resp = requests.get(f"{METRICS_URL}/metrics/providers", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('providers' in data)
+    
+    def test_metrics_costs(self):
+        resp = requests.get(f"{METRICS_URL}/metrics/costs", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('total_cost_usd' in data)
+    
+    def test_metrics_dashboard(self):
+        resp = requests.get(f"{METRICS_URL}/dashboard", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        self.assert_true('freellmapi' in resp.text.lower())
+    
+    # Health Check Tests
+    def test_health_liveness(self):
+        resp = requests.get(f"{HEALTH_URL}/health/live", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_equal(data['status'], 'alive')
+    
+    def test_health_readiness(self):
+        resp = requests.get(f"{HEALTH_URL}/health/ready", timeout=5)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_equal(data['status'], 'ready')
+    
+    # CLI Tool Tests
+    def test_cli_status(self):
+        result = subprocess.run(['freellmapi-status'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        self.assert_true('freellmapi' in result.stdout.lower())
+    
+    def test_cli_verify(self):
+        result = subprocess.run(['freellmapi-verify'], capture_output=True, text=True, timeout=15)
+        self.assert_equal(result.returncode, 0)
+        self.assert_true('passed' in result.stdout.lower() or '✓' in result.stdout)
+    
+    def test_cli_model_select(self):
+        result = subprocess.run(['freellmapi-model-select', '--task', 'coding', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true('model' in data)
+    
+    def test_cli_router(self):
+        result = subprocess.run(['freellmapi-router', '--task', 'coding', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true('model' in data)
+    
+    def test_cli_cost_optimizer(self):
+        result = subprocess.run(['freellmapi-cost-optimizer', '--task', 'coding', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true('recommendations' in data)
+    
+    def test_cli_tenant(self):
+        result = subprocess.run(['freellmapi-tenant', 'list', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true(isinstance(data, list))
+    
+    def test_cli_rate_limit(self):
+        result = subprocess.run(['freellmapi-rate-limit', 'check', 'test-key', '--limit', '10', '--window', '60'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        self.assert_true('ALLOWED' in result.stdout)
+    
+    def test_cli_webhook(self):
+        result = subprocess.run(['freellmapi-webhook', 'list', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true(isinstance(data, list))
+    
+    def test_cli_circuit_breaker(self):
+        result = subprocess.run(['freellmapi-circuit-breaker', 'status', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true('providers' in data)
+    
+    def test_cli_anomaly_detect(self):
+        result = subprocess.run(['freellmapi-anomaly-detect', 'check', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true('anomalies' in data)
+    
+    def test_cli_sla(self):
+        result = subprocess.run(['freellmapi-sla', 'report', '--json'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assert_true('compliance' in data)
+    
+    def test_cli_backup(self):
+        result = subprocess.run(['freellmapi-backup', '--list'], capture_output=True, text=True, timeout=10)
+        self.assert_equal(result.returncode, 0)
+        self.assert_true('backup' in result.stdout.lower())
+    
+    # GraphQL Tests
+    def test_graphql_health(self):
+        query = '{ health { status checks { name status } } }'
+        resp = self.session.post(GRAPHQL_URL, json={'query': query}, timeout=10)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+        self.assert_equal(data['data']['health']['status'], 'healthy')
+    
+    def test_graphql_gateway(self):
+        query = '{ gateway { version modelsLoaded providersHealthy } }'
+        resp = self.session.post(GRAPHQL_URL, json={'query': query}, timeout=10)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+        self.assert_true(data['data']['gateway']['modelsLoaded'] > 0)
+    
+    def test_graphql_models(self):
+        query = '{ models { id name provider supportsTools supportsVision } }'
+        resp = self.session.post(GRAPHQL_URL, json={'query': query}, timeout=10)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+        self.assert_true(len(data['data']['models']) > 0)
+    
+    def test_graphql_tenants(self):
+        query = '{ tenants { edges { node { id name displayName status } } } }'
+        resp = self.session.post(GRAPHQL_URL, json={'query': query}, timeout=10)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+    
+    def test_graphql_metrics(self):
+        query = '{ metrics(timeRange: {start: "2026-12-01T00:00:00", end: "2026-12-02T00:00:00"}) { totalRequests totalCost errorRate } }'
+        resp = self.session.post(GRAPHQL_URL, json={'query': query}, timeout=10)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+    
+    def test_graphql_routing(self):
+        query = '{ routingPreferences(task: "coding") { task models { modelId priority } fallbackChain } }'
+        resp = self.session.post(GRAPHQL_URL, json={'query': query}, timeout=10)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+    
+    def test_graphql_recommendation(self):
+        query = '{ modelRecommendation(task: "coding", requireTools: true, requireVision: false) { modelId score reasoning } }'
+        resp = self.session.post(GRAPHQL_URL, json={'query': query}, timeout=10)
+        self.assert_equal(resp.status_code, 200)
+        data = resp.json()
+        self.assert_true('data' in data)
+    
+    # Run all tests
+    def run_all(self):
+        tests = [
+            # Gateway
+            ("Gateway Health", self.test_gateway_health),
+            ("Gateway Models List", self.test_gateway_models),
+            ("Gateway Chat Completion", self.test_gateway_chat_completion),
+            ("Gateway Streaming", self.test_gateway_streaming),
+            ("Gateway Tool Calling", self.test_gateway_tool_calling),
+            ("Gateway Embeddings", self.test_gateway_embeddings),
+            # Metrics
+            ("Metrics Endpoint", self.test_metrics_endpoint),
+            ("Metrics Models", self.test_metrics_models),
+            ("Metrics Providers", self.test_metrics_providers),
+            ("Metrics Costs", self.test_metrics_costs),
+            ("Metrics Dashboard", self.test_metrics_dashboard),
+            # Health
+            ("Health Liveness", self.test_health_liveness),
+            ("Health Readiness", self.test_health_readiness),
+            # CLI
+            ("CLI Status", self.test_cli_status),
+            ("CLI Verify", self.test_cli_verify),
+            ("CLI Model Select", self.test_cli_model_select),
+            ("CLI Router", self.test_cli_router),
+            ("CLI Cost Optimizer", self.test_cli_cost_optimizer),
+            ("CLI Tenant", self.test_cli_tenant),
+            ("CLI Rate Limit", self.test_cli_rate_limit),
+            ("CLI Webhook", self.test_cli_webhook),
+            ("CLI Circuit Breaker", self.test_cli_circuit_breaker),
+            ("CLI Anomaly Detect", self.test_cli_anomaly_detect),
+            ("CLI SLA", self.test_cli_sla),
+            ("CLI Backup", self.test_cli_backup),
+            # GraphQL
+            ("GraphQL Health", self.test_graphql_health),
+            ("GraphQL Gateway", self.test_graphql_gateway),
+            ("GraphQL Models", self.test_graphql_models),
+            ("GraphQL Tenants", self.test_graphql_tenants),
+            ("GraphQL Metrics", self.test_graphql_metrics),
+            ("GraphQL Routing", self.test_graphql_routing),
+            ("GraphQL Recommendation", self.test_graphql_recommendation),
+        ]
+        
+        passed = 0
+        failed = 0
+        
+        for name, test_fn in tests:
+            if self.run(name, test_fn):
+                passed += 1
+            else:
+                failed += 1
+        
+        print(f"\n{'='*60}")
+        print(f"SUMMARY: {passed} passed, {failed} failed")
+        print(f"{'='*60}")
+        
+        if failed > 0:
+            print("\nFailed tests:")
+            for r in self.results:
+                if not r['passed']:
+                    print(f"  - {r['name']}: {r['error']}")
+        
+        return failed == 0
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Integration test suite')
+    parser.add_argument('--base-url', default=BASE_URL, help='Gateway base URL')
+    parser.add_argument('--metrics-url', default=METRICS_URL, help='Metrics URL')
+    parser.add_argument('--health-url', default=HEALTH_URL, help='Health URL')
+    parser.add_argument('--graphql-url', default=GRAPHQL_URL, help='GraphQL URL')
+    parser.add_argument('--api-key', default=API_KEY, help='API key')
+    parser.add_argument('--filter', help='Run only tests matching filter')
+    args = parser.parse_args()
+    
+    global BASE_URL, METRICS_URL, HEALTH_URL, GRAPHQL_URL
+    BASE_URL = args.base_url
+    METRICS_URL = args.metrics_url
+    HEALTH_URL = args.health_url
+    GRAPHQL_URL = args.graphql_url
+    
+    test = IntegrationTest()
+    test.session.headers.update({'Authorization': f'Bearer {args.api_key}'})
+    
+    success = test.run_all()
+    sys.exit(0 if success else 1)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# freellmapi-prompts - Prompt template library
+import json
+import os
+import sys
+from datetime import datetime
+
+TEMPLATES_DIR = os.path.expanduser('~/freellmapi/prompt-templates')
+os.makedirs(TEMPLATES_DIR, exist_ok=True)
+
+BUILTIN_TEMPLATES = {
+    'coding': {
+        'name': 'Coding Assistant',
+        'description': 'General purpose coding helper',
+        'system': 'You are an expert software engineer. Write clean, efficient, well-documented code.',
+        'template': 'Task: {task}\nLanguage: {language}\nRequirements: {requirements}\n\nWrite the code:',
+        'variables': ['task', 'language', 'requirements'],
+        'category': 'coding'
+    },
+    'code-review': {
+        'name': 'Code Review',
+        'description': 'Review code for bugs, style, and improvements',
+        'system': 'You are a senior engineer doing a code review. Be thorough but constructive.',
+        'template': 'Please review this code:\n\n```{language}\n{code}\n```\n\nFocus on: {focus}',
+        'variables': ['language', 'code', 'focus'],
+        'category': 'coding'
+    },
+    'debug': {
+        'name': 'Debug Helper',
+        'description': 'Help debug code issues',
+        'system': 'You are an expert debugger. Analyze the problem systematically.',
+        'template': 'Error: {error}\nCode:\n```{language}\n{code}\n```\nContext: {context}\n\nWhat is the issue and how to fix it?',
+        'variables': ['error', 'language', 'code', 'context'],
+        'category': 'coding'
+    },
+    'explain': {
+        'name': 'Code Explainer',
+        'description': 'Explain how code works',
+        'system': 'You are a teacher explaining code to a developer. Be clear and use examples.',
+        'template': 'Explain this code:\n\n```{language}\n{code}\n```\n\nTarget audience: {audience}',
+        'variables': ['language', 'code', 'audience'],
+        'category': 'coding'
+    },
+    'reasoning': {
+        'name': 'Complex Reasoning',
+        'description': 'Multi-step reasoning tasks',
+        'system': 'You are an analytical thinker. Break down complex problems step by step.',
+        'template': 'Problem: {problem}\n\nConstraints: {constraints}\n\nThink through this step by step:',
+        'variables': ['problem', 'constraints'],
+        'category': 'reasoning'
+    },
+    'architecture': {
+        'name': 'Architecture Design',
+        'description': 'System architecture decisions',
+        'system': 'You are a software architect. Consider scalability, maintainability, and tradeoffs.',
+        'template': 'Design a system for: {requirements}\n\nScale: {scale}\nTech preferences: {tech}\n\nProvide architecture with components, data flow, and tradeoffs:',
+        'variables': ['requirements', 'scale', 'tech'],
+        'category': 'reasoning'
+    },
+    'creative': {
+        'name': 'Creative Writing',
+        'description': 'Creative content generation',
+        'system': 'You are a creative writer. Be engaging and original.',
+        'template': 'Write a {format} about: {topic}\n\nTone: {tone}\nLength: {length}\nKey elements: {elements}',
+        'variables': ['format', 'topic', 'tone', 'length', 'elements'],
+        'category': 'creative'
+    },
+    'summarize': {
+        'name': 'Summarization',
+        'description': 'Summarize text content',
+        'system': 'You are an expert summarizer. Capture key points concisely.',
+        'template': 'Summarize this text:\n\n{text}\n\nFormat: {format}\nMax length: {length}',
+        'variables': ['text', 'format', 'length'],
+        'category': 'analysis'
+    },
+    'api-design': {
+        'name': 'API Design',
+        'description': 'Design REST/GraphQL APIs',
+        'system': 'You are an API designer. Follow REST best practices and consider developer experience.',
+        'template': 'Design an API for: {domain}\n\nEntities: {entities}\nOperations needed: {operations}\n\nProvide endpoints, request/response schemas, and error handling:',
+        'variables': ['domain', 'entities', 'operations'],
+        'category': 'coding'
+    },
+    'test-generation': {
+        'name': 'Test Generation',
+        'description': 'Generate unit/integration tests',
+        'system': 'You are a test engineer. Write comprehensive, maintainable tests.',
+        'template': 'Generate tests for:\n\n```{language}\n{code}\n```\n\nTest type: {test_type}\nFramework: {framework}\nCoverage targets: {coverage}',
+        'variables': ['language', 'code', 'test_type', 'framework', 'coverage'],
+        'category': 'coding'
+    },
+    'refactor': {
+        'name': 'Refactoring',
+        'description': 'Refactor code for clarity/performance',
+        'system': 'You are a refactoring expert. Improve code without changing behavior.',
+        'template': 'Refactor this code:\n\n```{language}\n{code}\n```\n\nGoals: {goals}\nConstraints: {constraints}',
+        'variables': ['language', 'code', 'goals', 'constraints'],
+        'category': 'coding'
+    }
+}
+
+def load_custom_templates():
+    """Load user-defined templates"""
+    templates = {}
+    for f in os.listdir(TEMPLATES_DIR):
+        if f.endswith('.json'):
+            try:
+                with open(os.path.join(TEMPLATES_DIR, f), 'r') as fp:
+                    t = json.load(fp)
+                    templates[t['id']] = t
+            except:
+                pass
+    return templates
+
+def get_all_templates():
+    """Get all templates (builtin + custom)"""
+    custom = load_custom_templates()
+    all_templates = BUILTIN_TEMPLATES.copy()
+    all_templates.update(custom)
+    return all_templates
+
+def render_template(template_id, variables):
+    """Render a template with variables"""
+    templates = get_all_templates()
+    if template_id not in templates:
+        return None, f"Template '{template_id}' not found"
+    
+    t = templates[template_id]
+    template_str = t['template']
+    
+    missing = [v for v in t['variables'] if v not in variables]
+    if missing:
+        return None, f"Missing variables: {', '.join(missing)}"
+    
+    try:
+        rendered = template_str.format(**variables)
+        return {
+            'system': t['system'],
+            'prompt': rendered,
+            'template': t,
+            'variables_used': variables
+        }, None
+    except KeyError as e:
+        return None, f"Missing variable in template: {e}"
+
+def save_template(template_id, name, description, system, template, variables, category):
+    """Save a custom template"""
+    t = {
+        'id': template_id,
+        'name': name,
+        'description': description,
+        'system': system,
+        'template': template,
+        'variables': variables,
+        'category': category,
+        'created': datetime.now().isoformat()
+    }
+    
+    path = os.path.join(TEMPLATES_DIR, f"{template_id}.json")
+    with open(path, 'w') as f:
+        json.dump(t, f, indent=2)
+    
+    return True
+
+def delete_template(template_id):
+    """Delete a custom template"""
+    path = os.path.join(TEMPLATES_DIR, f"{template_id}.json")
+    if os.path.exists(path):
+        os.remove(path)
+        return True
+    return False
+
+def list_templates(category=None):
+    """List all templates"""
+    templates = get_all_templates()
+    
+    if category:
+        templates = {k: v for k, v in templates.items() if v.get('category') == category}
+    
+    return templates
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Prompt template library')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    list_parser = subparsers.add_parser('list', help='List templates')
+    list_parser.add_argument('--category', help='Filter by category')
+    
+    show_parser = subparsers.add_parser('show', help='Show template details')
+    show_parser.add_argument('template_id', help='Template ID')
+    
+    render_parser = subparsers.add_parser('render', help='Render template')
+    render_parser.add_argument('template_id', help='Template ID')
+    render_parser.add_argument('--var', action='append', nargs=2, metavar=('KEY', 'VALUE'), help='Variable values')
+    
+    create_parser = subparsers.add_parser('create', help='Create custom template')
+    create_parser.add_argument('template_id', help='Template ID')
+    create_parser.add_argument('--name', required=True)
+    create_parser.add_argument('--description', required=True)
+    create_parser.add_argument('--system', required=True)
+    create_parser.add_argument('--template', required=True)
+    create_parser.add_argument('--variables', nargs='+', required=True)
+    create_parser.add_argument('--category', default='custom')
+    
+    delete_parser = subparsers.add_parser('delete', help='Delete custom template')
+    delete_parser.add_argument('template_id', help='Template ID')
+    
+    categories_parser = subparsers.add_parser('categories', help='List categories')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'list':
+        templates = list_templates(args.category)
+        categories = {}
+        for tid, t in templates.items():
+            cat = t.get('category', 'other')
+            if cat not in categories:
+                categories[cat] = []
+            categories[cat].append((tid, t))
+        
+        for cat, items in sorted(categories.items()):
+            print(f"\n{cat.upper()}:")
+            for tid, t in items:
+                builtin = " (builtin)" if tid in BUILTIN_TEMPLATES else ""
+                print(f"  {tid}: {t['name']}{builtin}")
+                print(f"    {t['description']}")
+                print(f"    Variables: {', '.join(t['variables'])}")
+                
+    elif args.command == 'show':
+        templates = get_all_templates()
+        if args.template_id not in templates:
+            print(f"Template '{args.template_id}' not found")
+            return
+        
+        t = templates[args.template_id]
+        print(f"ID: {args.template_id}")
+        print(f"Name: {t['name']}")
+        print(f"Category: {t.get('category', 'other')}")
+        print(f"Description: {t['description']}")
+        print(f"Variables: {', '.join(t['variables'])}")
+        print(f"\nSystem prompt:\n{t['system']}")
+        print(f"\nTemplate:\n{t['template']}")
+        
+    elif args.command == 'render':
+        variables = dict(args.var) if args.var else {}
+        result, error = render_template(args.template_id, variables)
+        
+        if error:
+            print(f"Error: {error}")
+            return
+        
+        print(f"System: {result['system']}")
+        print(f"\nPrompt:\n{result['prompt']}")
+        
+    elif args.command == 'create':
+        save_template(args.template_id, args.name, args.description, 
+                     args.system, args.template, args.variables, args.category)
+        print(f"Created template: {args.template_id}")
+        
+    elif args.command == 'delete':
+        if delete_template(args.template_id):
+            print(f"Deleted template: {args.template_id}")
+        else:
+            print(f"Template not found or is builtin: {args.template_id}")
+            
+    elif args.command == 'categories':
+        templates = get_all_templates()
+        cats = set(t.get('category', 'other') for t in templates.values())
+        for cat in sorted(cats):
+            count = sum(1 for t in templates.values() if t.get('category') == cat)
+            print(f"  {cat}: {count} templates")
+
+if __name__ == '__main__':
+    main()

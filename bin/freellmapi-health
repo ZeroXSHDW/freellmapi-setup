@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+# freellmapi-health - Comprehensive health check endpoint for load balancers
+
+import http.server
+import socketserver
+import json
+import subprocess
+import os
+import sys
+import sqlite3
+import time
+
+PORT = int(os.environ.get('HEALTH_PORT', '8080'))
+GATEWAY = "http://localhost:3001"
+KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+DB = "/tmp/freeapi.db"
+
+class HealthHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health' or self.path == '/healthz' or self.path == '/ready':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(self.check_health()).encode())
+        elif self.path == '/health/live':
+            # Liveness probe - just check process is alive
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"status": "alive"}')
+        elif self.path == '/health/ready':
+            # Readiness probe - check all dependencies
+            health = self.check_health()
+            if health['status'] == 'healthy':
+                self.send_response(200)
+            else:
+                self.send_response(503)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(health).encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+    
+    def check_health(self):
+        checks = {}
+        overall = "healthy"
+        
+        # Gateway
+        try:
+            import urllib.request
+            req = urllib.request.Request(GATEWAY + "/health")
+            resp = urllib.request.urlopen(req, timeout=5)
+            checks['gateway'] = {"status": "healthy" if resp.status == 200 else "unhealthy"}
+        except Exception as e:
+            checks['gateway'] = {"status": "unhealthy", "error": str(e)}
+            overall = "unhealthy"
+        
+        # Docker container
+        try:
+            result = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], 
+                                  capture_output=True, text=True, timeout=5)
+            checks['docker'] = {"status": "healthy" if "freellmapi" in result.stdout else "unhealthy"}
+        except Exception as e:
+            checks['docker'] = {"status": "unhealthy", "error": str(e)}
+            overall = "degraded"
+        
+        # Database
+        try:
+            conn = sqlite3.connect(DB)
+            c = conn.cursor()
+            c.execute("PRAGMA integrity_check;")
+            integrity = c.fetchone()[0]
+            checks['database'] = {"status": "healthy" if integrity == "ok" else "unhealthy"}
+            conn.close()
+        except Exception as e:
+            checks['database'] = {"status": "unhealthy", "error": str(e)}
+            overall = "unhealthy"
+        
+        # Model count
+        try:
+            import urllib.request
+            req = urllib.request.Request(GATEWAY + "/v1/models", headers={"Authorization": f"Bearer {KEY}"})
+            resp = urllib.request.urlopen(req, timeout=10)
+            data = json.loads(resp.read())
+            available = sum(1 for m in data.get("data", []) if m.get("available"))
+            checks['models'] = {
+                "status": "healthy" if available > 100 else "degraded",
+                "total": len(data.get("data", [])),
+                "available": available
+            }
+            if available < 50:
+                overall = "degraded"
+        except Exception as e:
+            checks['models'] = {"status": "unhealthy", "error": str(e)}
+            overall = "degraded"
+        
+        # Provider keys
+        try:
+            conn = sqlite3.connect(DB)
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*) FROM api_keys WHERE status='healthy'")
+            healthy = c.fetchone()[0]
+            c.execute("SELECT COUNT(*) FROM api_keys WHERE status='invalid'")
+            invalid = c.fetchone()[0]
+            conn.close()
+            checks['provider_keys'] = {
+                "status": "healthy" if healthy > 30 and invalid < 15 else "degraded",
+                "healthy": healthy,
+                "invalid": invalid
+            }
+            if healthy < 20 or invalid > 20:
+                overall = "degraded"
+        except Exception as e:
+            checks['provider_keys'] = {"status": "unhealthy", "error": str(e)}
+            overall = "degraded"
+        
+        # Metrics server
+        try:
+            import urllib.request
+            req = urllib.request.Request("http://localhost:9090/metrics")
+            resp = urllib.request.urlopen(req, timeout=5)
+            metrics_ok = "freellmapi_gateway_up 1" in resp.read().decode()
+            checks['metrics'] = {"status": "healthy" if metrics_ok else "unhealthy"}
+        except Exception as e:
+            checks['metrics'] = {"status": "unhealthy", "error": str(e)}
+            overall = "degraded"
+        
+        # Recent error rate
+        try:
+            conn = sqlite3.connect(DB)
+            c = conn.cursor()
+            c.execute("""SELECT status, error_type FROM requests ORDER BY id DESC LIMIT 100""")
+            rows = c.fetchall()
+            conn.close()
+            if rows:
+                total = len(rows)
+                errors = sum(1 for s, e in rows if s != 'success' and e != 'rate_limit')
+                error_rate = (errors * 100.0 / total) if total > 0 else 0
+                checks['recent_error_rate'] = {
+                    "status": "healthy" if error_rate < 50 else "degraded",
+                    "rate": round(error_rate, 1),
+                    "sample_size": total
+                }
+                if error_rate > 80:
+                    overall = "degraded"
+        except Exception as e:
+            checks['recent_error_rate'] = {"status": "unknown", "error": str(e)}
+        
+        return {
+            "status": overall,
+            "timestamp": time.time(),
+            "checks": checks
+        }
+    
+    def log_message(self, format, *args):
+        pass
+
+if __name__ == '__main__':
+    with socketserver.TCPServer(("", PORT), HealthHandler) as httpd:
+        print(f"Health check server running on http://localhost:{PORT}/health")
+        print(f"  Liveness: http://localhost:{PORT}/health/live")
+        print(f"  Readiness: http://localhost:{PORT}/health/ready")
+        httpd.serve_forever()

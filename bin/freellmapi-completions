@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+Generate shell completions for all freellmapi CLI tools
+Supports: bash, zsh, fish
+"""
+import os
+import subprocess
+import sys
+
+TOOLS_DIR = os.path.expanduser("~/.local/bin")
+
+def get_all_tools():
+    """Get all freellmapi CLI tools"""
+    tools = []
+    for f in sorted(os.listdir(TOOLS_DIR)):
+        if f.startswith('freellmapi-') and os.access(os.path.join(TOOLS_DIR, f), os.X_OK):
+            tools.append(f)
+    return tools
+
+def get_tool_help(tool):
+    """Get help text for a tool"""
+    try:
+        result = subprocess.run(
+            [os.path.join(TOOLS_DIR, tool), '--help'],
+            capture_output=True, text=True, timeout=5
+        )
+        return result.stdout
+    except:
+        return ""
+
+def parse_subcommands(help_text):
+    """Parse subcommands from help text"""
+    subcommands = []
+    in_commands = False
+    for line in help_text.split('\n'):
+        if 'command' in line.lower() or 'subcommand' in line.lower():
+            in_commands = True
+            continue
+        if in_commands and line.strip() and not line.startswith(' '):
+            break
+        if in_commands and line.strip().startswith('  '):
+            parts = line.strip().split()
+            if parts:
+                subcommands.append(parts[0])
+    return subcommands
+
+def generate_bash_completion(tools):
+    """Generate bash completion script"""
+    script = """# FreeLLMAPI CLI Tools - Bash Completion
+# Source this file in your .bashrc or copy to /etc/bash_completion.d/
+
+_freellmapi_complete() {
+    local cur prev opts
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    # Main tools
+    local tools="
+"""
+
+    for tool in tools:
+        script += f"        {tool} \\\n"
+
+    script += """    "
+
+    # Check if completing a subcommand
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "${tools}" -- ${cur}) )
+        return 0
+    fi
+
+    # Tool-specific completions
+    case "${COMP_WORDS[1]}" in
+"""
+
+    for tool in tools:
+        help_text = get_tool_help(tool)
+        subcommands = parse_subcommands(help_text)
+        if subcommands:
+            script += f'        {tool})\n'
+            script += f'            local cmds="{ " ".join(subcommands) }"\n'
+            script += f'            COMPREPLY=( $(compgen -W "${{cmds}}" -- ${cur}) )\n'
+            script += f'            ;;\n'
+
+    script += """    esac
+
+    return 0
+}
+
+# Register completions for each tool
+"""
+    for tool in tools:
+        script += f"complete -F _freellmapi_complete {tool}\n"
+
+    return script
+
+def generate_zsh_completion(tools):
+    """Generate zsh completion script"""
+    script = """# FreeLLMAPI CLI Tools - Zsh Completion
+# Source this file in your .zshrc or copy to a directory in $fpath
+
+# Main tools list
+_freellmapi_tools=(
+"""
+
+    for tool in tools:
+        script += f"    {tool}\n"
+
+    script += """)
+
+_freellmapi_complete() {
+    local -a completions
+    local -a response
+    local cur="${words[CURRENT]}"
+
+    if (( CURRENT == 2 )); then
+        completions=(${_freellmapi_tools})
+    else
+        local tool="${words[2]}"
+        case "${tool}" in
+"""
+
+    for tool in tools:
+        help_text = get_tool_help(tool)
+        subcommands = parse_subcommands(help_text)
+        if subcommands:
+            script += f'            {tool})\n'
+            script += f'                completions=({" ".join(subcommands)})\n'
+            script += f'                ;;\n'
+
+    script += """        esac
+    fi
+
+    _describe 'completions' completions
+}
+
+compdef _freellmapi_complete freellmapi
+for tool in ${_freellmapi_tools}; do
+    compdef _freellmapi_complete $tool
+done
+"""
+    return script
+
+def generate_fish_completion(tools):
+    """Generate fish completion script"""
+    script = """# FreeLLMAPI CLI Tools - Fish Completion
+# Save to ~/.config/fish/completions/freellmapi.fish
+
+"""
+
+    for tool in tools:
+        help_text = get_tool_help(tool)
+        subcommands = parse_subcommands(help_text)
+        script += f"complete -c {tool} -f\n"
+        if subcommands:
+            script += f"complete -c {tool} -n '__fish_use_subcommand' -a '{' '.join(subcommands)}'\n"
+        script += "\n"
+
+    # Also add completion for the main freellmapi command if it exists
+    script += """complete -c freellmapi -f
+complete -c freellmapi -n '__fish_use_subcommand' -a '""" + ' '.join(tools) + """'
+"""
+    return script
+
+def main():
+    tools = get_all_tools()
+    print(f"Found {len(tools)} tools", file=sys.stderr)
+
+    shell = sys.argv[1] if len(sys.argv) > 1 else 'bash'
+
+    if shell == 'bash':
+        print(generate_bash_completion(tools))
+    elif shell == 'zsh':
+        print(generate_zsh_completion(tools))
+    elif shell == 'fish':
+        print(generate_fish_completion(tools))
+    else:
+        print(f"Unknown shell: {shell}", file=sys.stderr)
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()

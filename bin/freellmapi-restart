@@ -1,0 +1,6 @@
+#!/bin/bash
+# freellmapi-restart - Restart freellmapi gateway
+cd ~/freellmapi && docker compose restart freellmapi
+echo "Gateway restarted. Waiting for health..."
+sleep 5
+curl -sf http://localhost:3001/health >/dev/null && echo "✅ Gateway healthy" || echo "❌ Gateway not responding"

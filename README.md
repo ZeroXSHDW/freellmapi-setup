@@ -1,0 +1,183 @@
+# FreeLLMAPI System Folder
+
+This is the organized system folder for the FreeLLMAPI gateway, providing unified access to all components.
+
+## Quick Access
+
+```bash
+# System status
+~/freellmapi-system/scripts/status.sh
+
+# Start all services
+~/freellmapi-system/scripts/start-all.sh
+
+# Stop all services
+~/freellmapi-system/scripts/stop-all.sh
+
+# Restart all services
+~/freellmapi-system/scripts/restart-all.sh
+
+# Opencode integration
+~/freellmapi-system/scripts/opencode-freellmapi.sh link
+~/freellmapi-system/scripts/opencode-freellmapi.sh test
+~/freellmapi-system/scripts/opencode-freellmapi.sh agent coding "Write a function"
+
+# OpenBot integration
+~/freellmapi-system/scripts/openbot-freellmapi.sh init
+~/freellmapi-system/scripts/openbot-freellmapi.sh agent researcher "Analyze this"
+```
+
+## Directory Structure
+
+```
+freellmapi-system/
+├── MANIFEST.md              # Complete system documentation
+├── bin/                     # 96 CLI tools (freellmapi-*)
+├── config/                  # All configuration files
+│   ├── docker-compose.yml
+│   ├── .env
+│   ├── routing-prefs.json
+│   ├── advanced-routing.json
+│   ├── cost-config.json
+│   ├── prometheus.yml
+│   ├── grafana-dashboard.json
+│   └── grafana-datasources.yml
+├── launch-agents/           # 5 macOS launchd services
+│   ├── com.freellmapi.plist
+│   ├── com.freellmapi.alert.plist
+│   ├── com.freellmapi.health.plist
+│   ├── com.freellmapi.metrics.plist
+│   └── com.freellmapi.warm.plist
+├── opencode/                # Opencode configuration
+│   └── opencode.json        # 37 models, 5 agents, 6 MCP servers
+├── openbot/                 # OpenBot integration
+│   ├── Agents/
+│   ├── Downloads/
+│   └── Shared/              # Shared context, prompts, outputs
+├── docs/                    # Dashboard HTML files
+│   ├── dashboard.html
+│   ├── admin-dashboard.html
+│   ├── interactive-dashboard.html
+│   └── metrics-dashboard.html
+├── scripts/                 # Utility scripts
+│   ├── start-all.sh
+│   ├── stop-all.sh
+│   ├── restart-all.sh
+│   ├── status.sh
+│   ├── opencode-freellmapi.sh
+│   └── openbot-freellmapi.sh
+├── data/                    # Symlink to ~/.freellmapi (databases)
+├── logs/                    # Symlink to ~/freellmapi/logs
+└── backups/                 # Symlink to ~/freellmapi/backups
+```
+
+## Service Endpoints
+
+| Service | URL | Auth |
+|---------|-----|------|
+| Gateway API | http://127.0.0.1:3001/v1 | Bearer token |
+| Gateway Models | http://127.0.0.1:3001/v1/models | Bearer token |
+| Metrics | http://127.0.0.1:9090/metrics | None |
+| Metrics Dashboard | http://127.0.0.1:9090/dashboard | None |
+| Health | http://127.0.0.1:8080/health | None |
+| Interactive Dashboard | http://127.0.0.1:8081/interactive-dashboard.html | None |
+| GraphQL Playground | http://127.0.0.1:4000 | None |
+
+## API Key
+
+```
+freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0
+```
+
+## Opencode Usage
+
+```bash
+# With freellmapi provider
+opencode --provider freellmapi --model auto "your prompt"
+
+# With specific agent
+opencode --provider freellmapi --model auto --agent coding "Write a Python function"
+opencode --provider freellmapi --model auto --agent reasoning "Solve this problem"
+opencode --provider freellmapi --model auto --agent vision "Analyze this image"
+```
+
+## CLI Tools (96 total)
+
+Run `freellmapi-<TAB>` for completion. Key tools:
+
+| Category | Tools |
+|----------|-------|
+| Core | status, verify, doctor, test, backup, restore |
+| Monitoring | metrics, perf, daily-report, analytics, alert, alert-rules |
+| Cost | cost, cost-budget, cost-optimizer, cost-forecast, chargeback |
+| Reliability | circuit-breaker, anomaly-detect, sla, resilience-test, disaster-recovery |
+| Models | benchmark, compare, capability-matrix, model-discovery, warm |
+| Security | security, key-monitor, key-rotate, config-drift, policy, guardrails |
+| MLOps | experiment, eval, serve, optimize, data, model-pipeline, model-registry, modelcard, federated, finetune, rag, agent |
+
+## OpenBot Integration
+
+OpenBot agents can access freellmapi via:
+
+1. **Direct API**: `http://127.0.0.1:3001/v1` with Bearer token
+2. **Opencode CLI**: Using the freellmapi provider
+3. **Shared Context**: Files in `~/freellmapi-system/openbot/Shared/`
+
+### Agent Model Mapping
+
+| OpenBot Agent | freellmapi Model |
+|---------------|------------------|
+| researcher/analyst | glm-5.3 |
+| coder/developer | qwen3-coder-30-a3b-instruct |
+| reasoner | nemotron-3.5-lightning |
+| visionary | gemini-2.5-flash |
+| general | auto |
+
+## Verification
+
+```bash
+# Full system verification
+freellmapi-verify
+
+# Run all 96 tests
+freellmapi-test
+
+# Check status
+~/freellmapi-system/scripts/status.sh
+```
+
+## Backup & Recovery
+
+```bash
+# Manual backup
+freellmapi-backup
+
+# List backups
+ls ~/freellmapi/backups/
+
+# Restore
+freellmapi-restore ~/freellmapi/backups/freeapi.db.20261202-163614.gz
+```
+
+## Logs
+
+- Gateway: `~/freellmapi/freellmapi.log`
+- Errors: `~/freellmapi/freellmapi-error.log`
+- Alerts: `~/freellmapi/alert.log`
+- Warmup: `~/freellmapi/warm.log`
+- Metrics: `~/freellmapi/metrics.log`
+
+## Troubleshooting
+
+1. **Gateway not responding**: Check Docker `docker ps | grep freellmapi`
+2. **Models not loading**: Verify API keys at `http://127.0.0.1:3001/keys`
+3. **Opencode not working**: Run `freellmapi-verify` and check provider config
+4. **Services not starting**: Check launchctl `launchctl list | grep freellmapi`
+
+## Version
+
+- System: FreeLLMAPI Gateway + Opencode + OpenBot
+- CLI Tools: 96
+- Launch Agents: 5
+- Models: 338 (287 available, 125 with tools)
+- Provider Keys: 71 (54 healthy, 7 invalid, 10 unknown)

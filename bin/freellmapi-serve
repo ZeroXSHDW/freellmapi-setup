@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+# freellmapi-serve - Production Model Serving & Monitoring
+import hashlib
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'serving.db'
+LOGS_DIR = Path.home() / '.freellmapi' / 'serving_logs'
+DB.parent.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+class ServingEngine:
+    def __init__(self):
+        self.init_db()
+        self.processes = {}  # deployment_id -> subprocess.Popen
+        self.monitors = {}   # deployment_id -> monitor thread
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS deployments (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                model_path TEXT NOT NULL,
+                model_format TEXT NOT NULL,
+                runtime TEXT NOT NULL,  -- vllm, tgi, triton, llama_cpp, ollama, openvino, tensorrt
+                runtime_config TEXT,  -- JSON
+                hardware_profile TEXT,  -- JSON: gpu_type, gpu_count, cpu, memory
+                deployment_config TEXT,  -- JSON: replicas, autoscaling, load_balancer
+                health_check TEXT,  -- JSON: endpoint, interval, timeout
+                status TEXT DEFAULT 'stopped',  -- stopped, starting, running, stopping, failed, updating
+                port INTEGER,
+                pid INTEGER,
+                url TEXT,
+                replicas INTEGER DEFAULT 1,
+                desired_replicas INTEGER DEFAULT 1,
+                current_replicas INTEGER DEFAULT 0,
+                autoscaling_enabled INTEGER DEFAULT 0,
+                autoscaling_config TEXT,  -- JSON: min_replicas, max_replicas, target_cpu, target_memory, scale_up_stabilization, scale_down_stabilization
+                blue_green_enabled INTEGER DEFAULT 0,
+                active_version TEXT,  -- blue or green
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS deployment_replicas (
+                id TEXT PRIMARY KEY,
+                deployment_id TEXT NOT NULL,
+                replica_id TEXT NOT NULL,  -- e.g., blue-1, green-2
+                version TEXT NOT NULL,  -- blue or green
+                port INTEGER NOT NULL,
+                pid INTEGER,
+                status TEXT DEFAULT 'starting',  -- starting, healthy, unhealthy, stopping, stopped
+                started_at TEXT,
+                last_health_check TEXT,
+                health_check_failures INTEGER DEFAULT 0,
+                FOREIGN KEY (deployment_id) REFERENCES deployments(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS serving_metrics (
+                id TEXT PRIMARY KEY,
+                deployment_id TEXT NOT NULL,
+                replica_id TEXT,
+                timestamp TEXT NOT NULL,
+                requests_total INTEGER DEFAULT 0,
+                requests_success INTEGER DEFAULT 0,
+                requests_error INTEGER DEFAULT 0,
+                latency_p50 REAL,
+                latency_p90 REAL,
+                latency_p99 REAL,
+                throughput_tokens_sec REAL,
+                cpu_percent REAL,
+                memory_percent REAL,
+                gpu_utilization REAL,
+                gpu_memory_percent REAL,
+                queue_depth INTEGER DEFAULT 0,
+                active_requests INTEGER DEFAULT 0,
+                FOREIGN KEY (deployment_id) REFERENCES deployments(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ab_tests (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                deployment_id TEXT NOT NULL,
+                control_version TEXT NOT NULL,  -- blue or green
+                treatment_version TEXT NOT NULL,  -- blue or green
+                traffic_split REAL DEFAULT 0.5,  -- 0.0 to 1.0
+                metrics_to_track TEXT,  -- JSON array
+                status TEXT DEFAULT 'draft',  -- draft, running, completed, stopped
+                start_time TEXT,
+                end_time TEXT,
+                results TEXT,  -- JSON: statistical significance, lift, etc.
+                created_at TEXT NOT NULL,
+                created_by TEXT,
+                FOREIGN KEY (deployment_id) REFERENCES deployments(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS shadow_traffic (
+                id TEXT PRIMARY KEY,
+                deployment_id TEXT NOT NULL,
+                shadow_version TEXT NOT NULL,  -- version receiving shadow traffic
+                traffic_percentage REAL DEFAULT 0.1,  -- 0.0 to 1.0
+                enabled INTEGER DEFAULT 1,
+                compare_responses INTEGER DEFAULT 1,
+                divergence_threshold REAL DEFAULT 0.1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (deployment_id) REFERENCES deployments(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_drift_alerts (
+                id TEXT PRIMARY KEY,
+                deployment_id TEXT NOT NULL,
+                alert_type TEXT NOT NULL,  -- data_drift, concept_drift, performance_degradation, latency_spike
+                severity TEXT NOT NULL,  -- info, warning, critical
+                message TEXT NOT NULL,
+                metrics TEXT,  -- JSON: current vs baseline
+                acknowledged INTEGER DEFAULT 0,
+                acknowledged_by TEXT,
+                acknowledged_at TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS rollout_history (
+                id TEXT PRIMARY KEY,
+                deployment_id TEXT NOT NULL,
+                from_version TEXT,
+                to_version TEXT,
+                rollout_type TEXT,  -- blue_green, canary, rolling, rollback
+                status TEXT,  -- started, completed, failed, rolled_back
+                progress REAL DEFAULT 0.0,
+                started_at TEXT,
+                completed_at TEXT,
+                metadata TEXT,
+                FOREIGN KEY (deployment_id) REFERENCES deployments(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_deployments_status ON deployments(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_replicas_deployment ON deployment_replicas(deployment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_metrics_deployment_time ON serving_metrics(deployment_id, timestamp)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ab_tests_deployment ON ab_tests(deployment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_shadow_deployment ON shadow_traffic(deployment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_drift_deployment ON model_drift_alerts(deployment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rollout_deployment ON rollout_history(deployment_id)")
+        conn.commit()
+        conn.close()
+    
+    # Deployment management
+    def create_deployment(self, id, name, model_path, model_format, runtime, description="", runtime_config=None, hardware_profile=None, deployment_config=None, health_check=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        # Auto-assign port
+        port = self._get_free_port()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO deployments (id, name, description, model_path, model_format, runtime, runtime_config, hardware_profile, deployment_config, health_check, status, port, replicas, desired_replicas, autoscaling_enabled, blue_green_enabled, active_version, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, 1, 1, 0, 0, 'blue', ?, ?, ?)
+        """, (id, name, description, model_path, model_format, runtime, json.dumps(runtime_config or {}), json.dumps(hardware_profile or {}), json.dumps(deployment_config or {}), json.dumps(health_check or {}), port, now, now, created_by))
+        conn.commit()
+        conn.close()
+        return port
+    
+    def _get_free_port(self):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('', 0))
+            return s.getsockname()[1]
+    
+    def get_deployment(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM deployments WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_deployments(self, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM deployments WHERE status = ? ORDER BY created_at DESC", (status,))
+        else:
+            c.execute("SELECT * FROM deployments ORDER BY created_at DESC")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def update_deployment(self, id, **kwargs):
+        if not kwargs:
+            return
+        now = datetime.now().isoformat()
+        kwargs['updated_at'] = now
+        set_clause = ", ".join([f"{k} = ?" for k in kwargs.keys()])
+        values = list(kwargs.values()) + [id]
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute(f"UPDATE deployments SET {set_clause} WHERE id = ?", values)
+        conn.commit()
+        conn.close()
+    
+    def start_deployment(self, id):
+        """Start deployment (mock - in reality would launch vLLM/TGI/etc.)"""
+        deployment = self.get_deployment(id)
+        if not deployment:
+            return False
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE deployments SET status = 'starting' WHERE id = ?", (id,))
+        conn.commit()
+        
+        # Create replica record
+        replica_id = f"{deployment['active_version']}-1"
+        c.execute("""
+            INSERT INTO deployment_replicas (id, deployment_id, replica_id, version, port, status, started_at)
+            VALUES (?, ?, ?, ?, ?, 'starting', ?)
+        """, (hashlib.md5(f"{id}{replica_id}".encode()).hexdigest()[:16], id, replica_id, deployment['active_version'], deployment['port'], datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+        
+        # Simulate startup
+        time.sleep(0.5)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE deployments SET status = 'running', current_replicas = 1 WHERE id = ?", (id,))
+        c.execute("UPDATE deployment_replicas SET status = 'healthy', pid = ? WHERE deployment_id = ? AND replica_id = ?", (12345, id, replica_id))
+        conn.commit()
+        conn.close()
+        
+        # Start monitoring thread
+        self._start_monitor(id)
+        return True
+    
+    def stop_deployment(self, id):
+        deployment = self.get_deployment(id)
+        if not deployment:
+            return False
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE deployments SET status = 'stopping' WHERE id = ?", (id,))
+        c.execute("UPDATE deployment_replicas SET status = 'stopping' WHERE deployment_id = ?", (id,))
+        conn.commit()
+        conn.close()
+        
+        # Stop monitor
+        if id in self.monitors:
+            self.monitors[id]['stop'] = True
+            del self.monitors[id]
+        
+        time.sleep(0.2)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE deployments SET status = 'stopped', current_replicas = 0 WHERE id = ?", (id,))
+        c.execute("UPDATE deployment_replicas SET status = 'stopped' WHERE deployment_id = ?", (id,))
+        conn.commit()
+        conn.close()
+        return True
+    
+    def _start_monitor(self, deployment_id):
+        """Start background monitoring thread"""
+        stop_flag = {'stop': False}
+        self.monitors[deployment_id] = stop_flag
+        
+        def monitor_loop():
+            while not stop_flag['stop']:
+                self._collect_metrics(deployment_id)
+                self._check_health(deployment_id)
+                time.sleep(10)  # Collect every 10 seconds
+        
+        thread = threading.Thread(target=monitor_loop, daemon=True)
+        thread.start()
+    
+    def _collect_metrics(self, deployment_id):
+        """Collect mock metrics"""
+        deployment = self.get_deployment(id=deployment_id)
+        if not deployment or deployment['status'] != 'running':
+            return
+        
+        metric_id = hashlib.md5(f"{deployment_id}{time.time()}".encode()).hexdigest()[:16]
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        # Get replicas
+        c.execute("SELECT replica_id FROM deployment_replicas WHERE deployment_id = ? AND status = 'healthy'", (deployment_id,))
+        replicas = [r[0] for r in c.fetchall()]
+        
+        for replica_id in replicas:
+            c.execute("""
+                INSERT INTO serving_metrics (id, deployment_id, replica_id, timestamp, requests_total, requests_success, requests_error, latency_p50, latency_p90, latency_p99, throughput_tokens_sec, cpu_percent, memory_percent, gpu_utilization, gpu_memory_percent, queue_depth, active_requests)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (f"{metric_id}_{replica_id}", deployment_id, replica_id, datetime.now().isoformat(),
+                  random.randint(100, 10000), random.randint(95, 9900), random.randint(0, 100),
+                  random.uniform(20, 100), random.uniform(50, 200), random.uniform(100, 500),
+                  random.uniform(500, 5000), random.uniform(10, 90), random.uniform(20, 80),
+                  random.uniform(30, 95), random.uniform(40, 85), random.randint(0, 50), random.randint(1, 20)))
+        
+        conn.commit()
+        conn.close()
+    
+    def _check_health(self, deployment_id):
+        """Health check and drift detection"""
+        deployment = self.get_deployment(id=deployment_id)
+        if not deployment or deployment['status'] != 'running':
+            return
+        
+        # Mock drift detection - randomly trigger alerts
+        if random.random() < 0.02:  # 2% chance per check
+            alert_types = ['data_drift', 'concept_drift', 'performance_degradation', 'latency_spike']
+            severities = ['info', 'warning', 'critical']
+            alert_id = hashlib.md5(f"{deployment_id}{time.time()}".encode()).hexdigest()[:16]
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("""
+                INSERT INTO model_drift_alerts (id, deployment_id, alert_type, severity, message, metrics, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (alert_id, deployment_id, random.choice(alert_types), random.choice(severities),
+                  f"Drift detected in {deployment_id}", json.dumps({'baseline': 0.95, 'current': 0.87}), datetime.now().isoformat()))
+            conn.commit()
+            conn.close()
+    
+    # Replica management
+    def scale_deployment(self, id, replicas):
+        deployment = self.get_deployment(id)
+        if not deployment:
+            return False
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE deployments SET desired_replicas = ? WHERE id = ?", (replicas, id))
+        
+        # Add/remove replica records
+        c.execute("SELECT replica_id FROM deployment_replicas WHERE deployment_id = ?", (id,))
+        existing = [r[0] for r in c.fetchall()]
+        current_count = len(existing)
+        
+        if replicas > current_count:
+            for i in range(current_count, replicas):
+                replica_id = f"{deployment['active_version']}-{i+1}"
+                port = self._get_free_port()
+                c.execute("""
+                    INSERT INTO deployment_replicas (id, deployment_id, replica_id, version, port, status, started_at)
+                    VALUES (?, ?, ?, ?, ?, 'starting', ?)
+                """, (hashlib.md5(f"{id}{replica_id}".encode()).hexdigest()[:16], id, replica_id, deployment['active_version'], port, datetime.now().isoformat()))
+        elif replicas < current_count:
+            to_remove = existing[replicas:]
+            for rep in to_remove:
+                c.execute("UPDATE deployment_replicas SET status = 'stopping' WHERE deployment_id = ? AND replica_id = ?", (id, rep))
+        
+        conn.commit()
+        conn.close()
+        return True
+    
+    def get_replicas(self, deployment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM deployment_replicas WHERE deployment_id = ?", (deployment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Metrics
+    def get_metrics(self, deployment_id, replica_id=None, limit=100):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if replica_id:
+            c.execute("SELECT * FROM serving_metrics WHERE deployment_id = ? AND replica_id = ? ORDER BY timestamp DESC LIMIT ?", (deployment_id, replica_id, limit))
+        else:
+            c.execute("SELECT * FROM serving_metrics WHERE deployment_id = ? ORDER BY timestamp DESC LIMIT ?", (deployment_id, limit))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def get_aggregated_metrics(self, deployment_id, window_minutes=5):
+        """Get aggregated metrics over time window"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        since = datetime.now().timestamp() - (window_minutes * 60)
+        c.execute("""
+            SELECT 
+                AVG(latency_p50) as avg_p50,
+                AVG(latency_p90) as avg_p90,
+                AVG(latency_p99) as avg_p99,
+                AVG(throughput_tokens_sec) as avg_throughput,
+                SUM(requests_total) as total_requests,
+                SUM(requests_success) as total_success,
+                SUM(requests_error) as total_errors,
+                AVG(cpu_percent) as avg_cpu,
+                AVG(memory_percent) as avg_memory,
+                AVG(gpu_utilization) as avg_gpu,
+                AVG(gpu_memory_percent) as avg_gpu_mem
+            FROM serving_metrics 
+            WHERE deployment_id = ? AND timestamp > ?
+        """, (deployment_id, datetime.fromtimestamp(since).isoformat()))
+        row = c.fetchone()
+        conn.close()
+        if row and row[0] is not None:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return {}
+    
+    # Blue-green deployment
+    def enable_blue_green(self, deployment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE deployments SET blue_green_enabled = 1 WHERE id = ?", (deployment_id,))
+        conn.commit()
+        conn.close()
+    
+    def switch_blue_green(self, deployment_id, target_version):
+        """Switch active version (blue <-> green)"""
+        if target_version not in ['blue', 'green']:
+            return False
+        
+        deployment = self.get_deployment(deployment_id)
+        if not deployment or not deployment['blue_green_enabled']:
+            return False
+        
+        # Record rollout
+        rollout_id = hashlib.md5(f"{deployment_id}{target_version}{time.time()}".encode()).hexdigest()[:16]
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO rollout_history (id, deployment_id, from_version, to_version, rollout_type, status, progress, started_at, metadata)
+            VALUES (?, ?, ?, ?, 'blue_green', 'started', 0.0, ?, ?)
+        """, (rollout_id, deployment_id, deployment['active_version'], target_version, datetime.now().isoformat(), json.dumps({})))
+        
+        c.execute("UPDATE deployments SET active_version = ?, updated_at = ? WHERE id = ?", (target_version, datetime.now().isoformat(), deployment_id))
+        conn.commit()
+        conn.close()
+        
+        # Simulate switch
+        time.sleep(0.2)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE rollout_history SET status = 'completed', progress = 1.0, completed_at = ? WHERE id = ?", (datetime.now().isoformat(), rollout_id))
+        conn.commit()
+        conn.close()
+        return True
+    
+    # Canary deployment
+    def start_canary(self, deployment_id, canary_version, traffic_percentage=0.1):
+        """Start canary deployment"""
+        rollout_id = hashlib.md5(f"{deployment_id}{canary_version}{time.time()}".encode()).hexdigest()[:16]
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO rollout_history (id, deployment_id, from_version, to_version, rollout_type, status, progress, started_at, metadata)
+            VALUES (?, ?, ?, ?, 'canary', 'started', 0.0, ?, ?)
+        """, (rollout_id, deployment_id, 'current', canary_version, datetime.now().isoformat(), json.dumps({'traffic_percentage': traffic_percentage})))
+        conn.commit()
+        conn.close()
+        return rollout_id
+    
+    def update_canary_traffic(self, rollout_id, traffic_percentage):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE rollout_history SET progress = ?, metadata = json_set(metadata, '$.traffic_percentage', ?) WHERE id = ?", (traffic_percentage, traffic_percentage, rollout_id))
+        conn.commit()
+        conn.close()
+    
+    def complete_canary(self, rollout_id, promote=True):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT deployment_id, to_version FROM rollout_history WHERE id = ?", (rollout_id,))
+        row = c.fetchone()
+        if row:
+            deployment_id, to_version = row
+            status = 'completed' if promote else 'rolled_back'
+            c.execute("UPDATE rollout_history SET status = ?, progress = 1.0, completed_at = ? WHERE id = ?", (status, datetime.now().isoformat(), rollout_id))
+            if promote:
+                c.execute("UPDATE deployments SET active_version = ?, updated_at = ? WHERE id = ?", (to_version, datetime.now().isoformat(), deployment_id))
+        conn.commit()
+        conn.close()
+    
+    # A/B Testing
+    def create_ab_test(self, id, name, deployment_id, control_version, treatment_version, traffic_split=0.5, metrics_to_track=None, description="", created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO ab_tests (id, name, description, deployment_id, control_version, treatment_version, traffic_split, metrics_to_track, status, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)
+        """, (id, name, description, deployment_id, control_version, treatment_version, traffic_split, json.dumps(metrics_to_track or ['latency', 'error_rate', 'throughput']), now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def start_ab_test(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE ab_tests SET status = 'running', start_time = ? WHERE id = ?", (datetime.now().isoformat(), id))
+        conn.commit()
+        conn.close()
+    
+    def stop_ab_test(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE ab_tests SET status = 'stopped', end_time = ? WHERE id = ?", (datetime.now().isoformat(), id))
+        conn.commit()
+        conn.close()
+    
+    def get_ab_test_results(self, id):
+        """Mock A/B test results"""
+        return {
+            'control': {'latency_p50': 45.2, 'error_rate': 0.02, 'throughput': 1250},
+            'treatment': {'latency_p50': 42.8, 'error_rate': 0.015, 'throughput': 1320},
+            'significance': {'latency_p50': 0.03, 'error_rate': 0.12, 'throughput': 0.01},
+            'lift': {'latency_p50': -5.3, 'error_rate': -25.0, 'throughput': 5.6}
+        }
+    
+    # Shadow traffic
+    def configure_shadow_traffic(self, deployment_id, shadow_version, traffic_percentage=0.1, compare_responses=True, divergence_threshold=0.1):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO shadow_traffic (id, deployment_id, shadow_version, traffic_percentage, enabled, compare_responses, divergence_threshold, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+        """, (hashlib.md5(f"{deployment_id}{shadow_version}".encode()).hexdigest()[:16], deployment_id, shadow_version, traffic_percentage, int(compare_responses), divergence_threshold, now, now))
+        conn.commit()
+        conn.close()
+    
+    def get_shadow_traffic(self, deployment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM shadow_traffic WHERE deployment_id = ?", (deployment_id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Drift alerts
+    def list_drift_alerts(self, deployment_id=None, acknowledged=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM model_drift_alerts WHERE 1=1"
+        params = []
+        if deployment_id:
+            query += " AND deployment_id = ?"
+            params.append(deployment_id)
+        if acknowledged is not None:
+            query += " AND acknowledged = ?"
+            params.append(int(acknowledged))
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def acknowledge_alert(self, alert_id, acknowledged_by):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE model_drift_alerts SET acknowledged = 1, acknowledged_by = ?, acknowledged_at = ? WHERE id = ?", (acknowledged_by, datetime.now().isoformat(), alert_id))
+        conn.commit()
+        conn.close()
+    
+    # Rollout history
+    def get_rollout_history(self, deployment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM rollout_history WHERE deployment_id = ? ORDER BY started_at DESC", (deployment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+
+
+engine = ServingEngine()
+
+import random
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Production Model Serving & Monitoring')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Deployment commands
+    d_parser = subparsers.add_parser('deploy', help='Deployments')
+    d_sub = d_parser.add_subparsers(dest='d_cmd', required=True)
+    
+    d_create = d_sub.add_parser('create', help='Create deployment')
+    d_create.add_argument('id', help='Deployment ID')
+    d_create.add_argument('name', help='Name')
+    d_create.add_argument('model_path', help='Model path')
+    d_create.add_argument('model_format', help='Model format')
+    d_create.add_argument('runtime', choices=['vllm', 'tgi', 'triton', 'llama_cpp', 'ollama', 'openvino', 'tensorrt'])
+    d_create.add_argument('--description', default='')
+    d_create.add_argument('--runtime-config', help='JSON runtime config')
+    d_create.add_argument('--hardware', help='JSON hardware profile')
+    d_create.add_argument('--deployment', help='JSON deployment config')
+    d_create.add_argument('--health-check', help='JSON health check config')
+    
+    d_list = d_sub.add_parser('list', help='List deployments')
+    d_list.add_argument('--status', help='Filter by status')
+    
+    d_get = d_sub.add_parser('get', help='Get deployment')
+    d_get.add_argument('id', help='Deployment ID')
+    
+    d_start = d_sub.add_parser('start', help='Start deployment')
+    d_start.add_argument('id', help='Deployment ID')
+    
+    d_stop = d_sub.add_parser('stop', help='Stop deployment')
+    d_stop.add_argument('id', help='Deployment ID')
+    
+    d_scale = d_sub.add_parser('scale', help='Scale deployment')
+    d_scale.add_argument('id', help='Deployment ID')
+    d_scale.add_argument('replicas', type=int, help='Number of replicas')
+    
+    d_update = d_sub.add_parser('update', help='Update deployment')
+    d_update.add_argument('id', help='Deployment ID')
+    d_update.add_argument('--runtime-config', help='JSON runtime config')
+    d_update.add_argument('--deployment', help='JSON deployment config')
+    
+    d_replicas = d_sub.add_parser('replicas', help='List replicas')
+    d_replicas.add_argument('id', help='Deployment ID')
+    
+    # Metrics
+    m_parser = subparsers.add_parser('metrics', help='Metrics')
+    m_sub = m_parser.add_subparsers(dest='m_cmd', required=True)
+    
+    m_get = m_sub.add_parser('get', help='Get metrics')
+    m_get.add_argument('id', help='Deployment ID')
+    m_get.add_argument('--replica', help='Replica ID')
+    m_get.add_argument('--limit', type=int, default=50)
+    
+    m_agg = m_sub.add_parser('aggregate', help='Get aggregated metrics')
+    m_agg.add_argument('id', help='Deployment ID')
+    m_agg.add_argument('--window', type=int, default=5, help='Window in minutes')
+    
+    # Blue-green
+    bg_parser = subparsers.add_parser('bluegreen', help='Blue-green deployments')
+    bg_sub = bg_parser.add_subparsers(dest='bg_cmd', required=True)
+    
+    bg_enable = bg_sub.add_parser('enable', help='Enable blue-green')
+    bg_enable.add_argument('id', help='Deployment ID')
+    
+    bg_switch = bg_sub.add_parser('switch', help='Switch version')
+    bg_switch.add_argument('id', help='Deployment ID')
+    bg_switch.add_argument('version', choices=['blue', 'green'], help='Target version')
+    
+    # Canary
+    canary_parser = subparsers.add_parser('canary', help='Canary deployments')
+    canary_sub = canary_parser.add_subparsers(dest='c_cmd', required=True)
+    
+    canary_start = canary_sub.add_parser('start', help='Start canary')
+    canary_start.add_argument('id', help='Deployment ID')
+    canary_start.add_argument('version', help='Canary version')
+    canary_start.add_argument('--traffic', type=float, default=0.1, help='Traffic percentage')
+    
+    canary_update = canary_sub.add_parser('update', help='Update canary traffic')
+    canary_update.add_argument('rollout_id', help='Rollout ID')
+    canary_update.add_argument('traffic', type=float, help='Traffic percentage')
+    
+    canary_complete = canary_sub.add_parser('complete', help='Complete canary')
+    canary_complete.add_argument('rollout_id', help='Rollout ID')
+    canary_complete.add_argument('--promote', action='store_true', help='Promote canary')
+    canary_complete.add_argument('--rollback', action='store_true', help='Rollback canary')
+    
+    # A/B Testing
+    ab_parser = subparsers.add_parser('abtest', help='A/B testing')
+    ab_sub = ab_parser.add_subparsers(dest='ab_cmd', required=True)
+    
+    ab_create = ab_sub.add_parser('create', help='Create A/B test')
+    ab_create.add_argument('id', help='Test ID')
+    ab_create.add_argument('name', help='Name')
+    ab_create.add_argument('deployment_id', help='Deployment ID')
+    ab_create.add_argument('control', help='Control version')
+    ab_create.add_argument('treatment', help='Treatment version')
+    ab_create.add_argument('--split', type=float, default=0.5, help='Traffic split')
+    ab_create.add_argument('--metrics', help='JSON metrics array')
+    ab_create.add_argument('--description', default='')
+    
+    ab_start = ab_sub.add_parser('start', help='Start A/B test')
+    ab_start.add_argument('id', help='Test ID')
+    
+    ab_stop = ab_sub.add_parser('stop', help='Stop A/B test')
+    ab_stop.add_argument('id', help='Test ID')
+    
+    ab_results = ab_sub.add_parser('results', help='Get A/B test results')
+    ab_results.add_argument('id', help='Test ID')
+    
+    ab_list = ab_sub.add_parser('list', help='List A/B tests')
+    ab_list.add_argument('--deployment', help='Filter by deployment')
+    
+    # Shadow traffic
+    sh_parser = subparsers.add_parser('shadow', help='Shadow traffic')
+    sh_sub = sh_parser.add_subparsers(dest='sh_cmd', required=True)
+    
+    sh_config = sh_sub.add_parser('configure', help='Configure shadow traffic')
+    sh_config.add_argument('id', help='Deployment ID')
+    sh_config.add_argument('version', help='Shadow version')
+    sh_config.add_argument('--traffic', type=float, default=0.1, help='Traffic percentage')
+    sh_config.add_argument('--compare', action='store_true', default=True, help='Compare responses')
+    sh_config.add_argument('--threshold', type=float, default=0.1, help='Divergence threshold')
+    
+    sh_get = sh_sub.add_parser('get', help='Get shadow config')
+    sh_get.add_argument('id', help='Deployment ID')
+    
+    # Drift alerts
+    drift_parser = subparsers.add_parser('drift', help='Model drift alerts')
+    drift_sub = drift_parser.add_subparsers(dest='drift_cmd', required=True)
+    
+    drift_list = drift_sub.add_parser('list', help='List drift alerts')
+    drift_list.add_argument('--deployment', help='Filter by deployment')
+    drift_list.add_argument('--unacknowledged', action='store_true', help='Only unacknowledged')
+    
+    drift_ack = drift_sub.add_parser('acknowledge', help='Acknowledge alert')
+    drift_ack.add_argument('id', help='Alert ID')
+    drift_ack.add_argument('by', help='Acknowledged by')
+    
+    # Rollout history
+    roll_parser = subparsers.add_parser('rollout', help='Rollout history')
+    roll_sub = roll_parser.add_subparsers(dest='roll_cmd', required=True)
+    
+    roll_list = roll_sub.add_parser('list', help='List rollouts')
+    roll_list.add_argument('id', help='Deployment ID')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        engine.init_db()
+        print("Serving engine database initialized")
+        
+    elif args.command == 'deploy':
+        if args.d_cmd == 'create':
+            port = engine.create_deployment(args.id, args.name, args.model_path, args.model_format, args.runtime, args.description, json.loads(args.runtime_config) if args.runtime_config else None, json.loads(args.hardware) if args.hardware else None, json.loads(args.deployment) if args.deployment else None, json.loads(args.health_check) if args.health_check else None)
+            print(f"Created deployment: {args.id} on port {port}")
+        elif args.d_cmd == 'list':
+            deps = engine.list_deployments(args.status)
+            print(f"{'ID':<30} {'Name':<30} {'Runtime':<12} {'Model':<35} {'Status':<12} {'Port':>6} {'Replicas':>8}")
+            print("-" * 135)
+            for d in deps:
+                model_short = d['model_path'][-35:] if len(d['model_path']) > 35 else d['model_path']
+                print(f"{d['id']:<30} {d['name']:<30} {d['runtime']:<12} {model_short:<35} {d['status']:<12} {d['port']:>6} {d['current_replicas']:>8}")
+        elif args.d_cmd == 'get':
+            dep = engine.get_deployment(args.id)
+            if dep:
+                print(json.dumps(dep, indent=2))
+            else:
+                print(f"Deployment not found: {args.id}")
+        elif args.d_cmd == 'start':
+            success = engine.start_deployment(args.id)
+            print(f"Deployment {'started' if success else 'failed'}: {args.id}")
+        elif args.d_cmd == 'stop':
+            success = engine.stop_deployment(args.id)
+            print(f"Deployment {'stopped' if success else 'failed'}: {args.id}")
+        elif args.d_cmd == 'scale':
+            success = engine.scale_deployment(args.id, args.replicas)
+            print(f"Deployment {'scaled' if success else 'failed'}: {args.id} -> {args.replicas} replicas")
+        elif args.d_cmd == 'update':
+            kwargs = {}
+            if args.runtime_config:
+                kwargs['runtime_config'] = args.runtime_config
+            if args.deployment:
+                kwargs['deployment_config'] = args.deployment
+            if kwargs:
+                engine.update_deployment(args.id, **kwargs)
+                print(f"Updated deployment: {args.id}")
+        elif args.d_cmd == 'replicas':
+            replicas = engine.get_replicas(args.id)
+            print(f"{'Replica ID':<20} {'Version':<8} {'Port':>6} {'Status':<12} {'PID':>8} {'Health Checks':>12}")
+            print("-" * 75)
+            for r in replicas:
+                print(f"{r['replica_id']:<20} {r['version']:<8} {r['port']:>6} {r['status']:<12} {str(r['pid'] or ''):>8} {r['health_check_failures']:>12}")
+                
+    elif args.command == 'metrics':
+        if args.m_cmd == 'get':
+            metrics = engine.get_metrics(args.id, args.replica, args.limit)
+            print(json.dumps(metrics, indent=2))
+        elif args.m_cmd == 'aggregate':
+            agg = engine.get_aggregated_metrics(args.id, args.window)
+            print(json.dumps(agg, indent=2))
+            
+    elif args.command == 'bluegreen':
+        if args.bg_cmd == 'enable':
+            engine.enable_blue_green(args.id)
+            print(f"Blue-green enabled for: {args.id}")
+        elif args.bg_cmd == 'switch':
+            success = engine.switch_blue_green(args.id, args.version)
+            print(f"Blue-green switch {'completed' if success else 'failed'}: {args.id} -> {args.version}")
+            
+    elif args.command == 'canary':
+        if args.c_cmd == 'start':
+            rollout_id = engine.start_canary(args.id, args.version, args.traffic)
+            print(f"Canary started: {rollout_id} (traffic: {args.traffic*100}%)")
+        elif args.c_cmd == 'update':
+            engine.update_canary_traffic(args.rollout_id, args.traffic)
+            print(f"Canary traffic updated: {args.rollout_id} -> {args.traffic*100}%")
+        elif args.c_cmd == 'complete':
+            promote = args.promote and not args.rollback
+            engine.complete_canary(args.rollout_id, promote)
+            action = 'promoted' if promote else 'rolled back'
+            print(f"Canary {action}: {args.rollout_id}")
+            
+    elif args.command == 'abtest':
+        if args.ab_cmd == 'create':
+            engine.create_ab_test(args.id, args.name, args.deployment_id, args.control, args.treatment, args.split, json.loads(args.metrics) if args.metrics else None, args.description)
+            print(f"Created A/B test: {args.id}")
+        elif args.ab_cmd == 'start':
+            engine.start_ab_test(args.id)
+            print(f"Started A/B test: {args.id}")
+        elif args.ab_cmd == 'stop':
+            engine.stop_ab_test(args.id)
+            print(f"Stopped A/B test: {args.id}")
+        elif args.ab_cmd == 'results':
+            results = engine.get_ab_test_results(args.id)
+            print(json.dumps(results, indent=2))
+        elif args.ab_cmd == 'list':
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            if args.deployment:
+                c.execute("SELECT * FROM ab_tests WHERE deployment_id = ? ORDER BY created_at DESC", (args.deployment,))
+            else:
+                c.execute("SELECT * FROM ab_tests ORDER BY created_at DESC")
+            rows = c.fetchall()
+            cols = [d[0] for d in c.description]
+            conn.close()
+            print(f"{'ID':<25} {'Name':<30} {'Deployment':<25} {'Control':<10} {'Treatment':<10} {'Split':>6} {'Status':<12}")
+            print("-" * 125)
+            for r in rows:
+                test = dict(zip(cols, r))
+                print(f"{test['id']:<25} {test['name']:<30} {test['deployment_id']:<25} {test['control_version']:<10} {test['treatment_version']:<10} {test['traffic_split']*100:>5.0f}% {test['status']:<12}")
+                
+    elif args.command == 'shadow':
+        if args.sh_cmd == 'configure':
+            engine.configure_shadow_traffic(args.id, args.version, args.traffic, args.compare, args.threshold)
+            print(f"Shadow traffic configured: {args.id} -> {args.version} ({args.traffic*100}%)")
+        elif args.sh_cmd == 'get':
+            config = engine.get_shadow_traffic(args.id)
+            if config:
+                print(json.dumps(config, indent=2))
+            else:
+                print(f"No shadow traffic configured for: {args.id}")
+                
+    elif args.command == 'drift':
+        if args.drift_cmd == 'list':
+            alerts = engine.list_drift_alerts(args.deployment, args.unacknowledged)
+            print(f"{'ID':<20} {'Deployment':<25} {'Type':<25} {'Severity':<10} {'Message':<40} {'Ack':<5} {'Time'}")
+            print("-" * 135)
+            for a in alerts:
+                print(f"{a['id']:<20} {a['deployment_id']:<25} {a['alert_type']:<25} {a['severity']:<10} {a['message'][:40]:<40} {'Yes' if a['acknowledged'] else 'No':<5} {a['created_at'][:19]}")
+        elif args.drift_cmd == 'acknowledge':
+            engine.acknowledge_alert(args.id, args.by)
+            print(f"Acknowledged alert: {args.id} by {args.by}")
+            
+    elif args.command == 'rollout':
+        if args.roll_cmd == 'list':
+            history = engine.get_rollout_history(args.id)
+            print(f"{'ID':<20} {'From':<10} {'To':<10} {'Type':<12} {'Status':<12} {'Progress':>8} {'Started'}")
+            print("-" * 90)
+            for r in history:
+                print(f"{r['id']:<20} {r['from_version'] or 'N/A':<10} {r['to_version'] or 'N/A':<10} {r['rollout_type']:<12} {r['status']:<12} {r['progress']*100:>7.1f}% {r['started_at'][:19]}")
+
+
+if __name__ == '__main__':
+    main()

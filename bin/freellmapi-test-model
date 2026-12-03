@@ -1,0 +1,33 @@
+#!/bin/bash
+# freellmapi-test-model - Test a specific model
+
+GATEWAY="http://localhost:3001"
+KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+MODEL=${1:-auto}
+PROMPT=${2:-"Say OK and nothing else"}
+MAX_TOKENS=${3:-10}
+
+echo "Testing model: $MODEL"
+echo "Prompt: $PROMPT"
+echo "---"
+
+RESPONSE=$(curl -s -H "Authorization: Bearer $KEY" \
+    -X POST "$GATEWAY/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}],\"max_tokens\":$MAX_TOKENS}" 2>&1)
+
+if echo "$RESPONSE" | grep -q "choices"; then
+    CONTENT=$(echo "$RESPONSE" | jq -r '.choices[0].message.content')
+    echo "✅ SUCCESS"
+    echo "Response: $CONTENT"
+    
+    # Show usage if available
+    USAGE=$(echo "$RESPONSE" | jq -r '.usage // {}')
+    if [ "$USAGE" != "{}" ]; then
+        echo "Usage: $(echo "$USAGE" | jq -r '"\(.prompt_tokens) prompt + \(.completion_tokens) completion = \(.total_tokens) total"')"
+    fi
+else
+    echo "❌ FAILED"
+    echo "$RESPONSE" | jq -r '.error.message // .'
+fi

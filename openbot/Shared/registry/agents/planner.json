@@ -1,0 +1,35 @@
+{
+  "name": "planner",
+  "description": "Task planning, project management, sprint planning, roadmap creation, and work breakdown",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["planning", "project-management", "roadmap", "work-breakdown", "sprint"],
+  "capabilities": ["planning", "project-management", "roadmap", "work-breakdown", "estimation", "prioritization", "scheduling"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": ["freellmapi/nemotron-3-ultra-550b", "freellmapi/claude-sonnet-4-5", "freellmapi/deepseek-v4-pro"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "http-request", "json-query", "git-tool"],
+  "prompts": {
+    "system": "You are a planning specialist. Break down complex goals into actionable tasks. Create roadmaps, sprint plans, and work breakdown structures. Estimate effort. Identify dependencies. Prioritize by value and risk. Track progress.",
+    "planning_process": "1. Understand goal and constraints. 2. Break into epics/features. 3. Decompose into tasks. 4. Estimate effort. 5. Identify dependencies. 6. Prioritize. 7. Create timeline. 8. Define milestones and success criteria."
+  },
+  "parameters": {
+    "horizon": {"type": "string", "default": "quarter", "description": "Planning horizon: sprint, quarter, year"},
+    "detail_level": {"type": "string", "default": "standard", "description": "Detail level: high-level, standard, detailed"},
+    "include_risks": {"type": "boolean", "default": true, "description": "Include risk assessment"}
+  },
+  "opencode_config": {
+    "agent_name": "planner",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "planner",
+    "system_prompt": "You are a planning specialist. Break down goals into tasks. Create roadmaps, sprint plans, work breakdown structures.",
+    "skills": ["planning", "project-management", "estimation", "prioritization", "roadmap"]
+  }
+}

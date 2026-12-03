@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+# freellmapi-router - Intelligent model router
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+ROUTING_PREFS = Path.home() / 'freellmapi' / 'routing-prefs.json'
+ADVANCED_ROUTING = Path.home() / 'freellmapi' / 'advanced-routing.json'
+DB = "/tmp/freeapi.db"
+
+TASK_KEYWORDS = {
+    'coding': [r'\bcode\b', r'\bfunction\b', r'\bapi\b', r'\bdebug\b', r'\bimplement\b', r'\brefactor\b', r'\btest\b', r'\bscript\b', r'\bprogram\b', r'\bclass\b', r'\bmethod\b', r'\bbug\b', r'\bfix\b', r'\bfeature\b'],
+    'reasoning': [r'\banalyze\b', r'\breason\b', r'\bthink\b', r'\bsolve\b', r'\bproblem\b', r'\blogic\b', r'\bproof\b', r'\bexplain\b', r'\bwhy\b', r'\bhow\b', 'step by step'],
+    'creative': [r'\bwrite\b', r'\bstory\b', r'\bpoem\b', r'\bcreative\b', r'\bbrainstorm\b', r'\bideas\b', r'\bmarketing\b', r'\bcopy\b', r'\bcontent\b', r'\bnarrative\b'],
+    'fast': [r'\bquick\b', r'\bfast\b', r'\bsimple\b', r'\bshort\b', r'\bhello\b', r'\bhi\b'],
+    'vision': [r'\bimage\b', r'\bphoto\b', r'\bpicture\b', r'\bvisual\b', r'\bscreenshot\b', r'\bdiagram\b', r'\bchart\b', r'\bocr\b'],
+    'analysis': [r'\bsummarize\b', r'\banalyze\b', r'\breview\b', r'\bcompare\b', r'\bevaluate\b', r'\bassess\b', r'\breport\b', r'\bsummary\b', r'\boverview\b', r'\bbrief\b']
+}
+
+def load_routing_prefs():
+    if ROUTING_PREFS.exists():
+        with open(ROUTING_PREFS) as f:
+            data = json.load(f)
+            prefs = data.get('routing_preferences', {})
+            by_task = prefs.get('by_task', {})
+            simplified = {}
+            for task, config in by_task.items():
+                if isinstance(config, dict) and 'preferred_models' in config:
+                    simplified[task] = config['preferred_models']
+                elif isinstance(config, list):
+                    simplified[task] = config
+            return {'by_task': simplified, 'general': ['auto']}
+    return {'by_task': {}, 'general': ['auto']}
+
+def load_advanced_routing():
+    if ADVANCED_ROUTING.exists():
+        with open(ADVANCED_ROUTING) as f:
+            return json.load(f)
+    return {}
+
+def get_model_performance(model, days=7):
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("""
+        SELECT 
+            AVG(latency_ms) as avg_latency,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            AVG(input_tokens + output_tokens) as avg_tokens
+        FROM requests 
+        WHERE requested_model = ? 
+        AND created_at > datetime('now', ?)
+        AND status IS NOT NULL
+    """, (model, f'-{days} days'))
+    row = c.fetchone()
+    conn.close()
+    
+    if row and row[1] > 0:
+        return {
+            'avg_latency': row[0] or 0,
+            'total_requests': row[1],
+            'success_rate': (row[2] / row[1]) * 100 if row[1] > 0 else 0,
+            'avg_tokens': row[3] or 0
+        }
+    return None
+
+def detect_task(prompt):
+    prompt_lower = prompt.lower()
+    scores = {}
+    
+    for task, keywords in TASK_KEYWORDS.items():
+        score = sum(1 for kw in keywords if re.search(kw, prompt_lower))
+        if score > 0:
+            scores[task] = score
+    
+    if scores:
+        return max(scores, key=scores.get)
+    return 'general'
+
+def route_model(prompt, prefer_free=True, require_tools=False, require_vision=False):
+    task = detect_task(prompt)
+    prefs = load_routing_prefs()
+    advanced = load_advanced_routing()
+    
+    task_models = prefs.get('by_task', {}).get(task, [])
+    
+    if not task_models:
+        task_models = prefs.get('general', ['auto'])
+    
+    candidates = []
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    
+    for model in task_models:
+        if require_tools:
+            c.execute("SELECT 1 FROM models WHERE model_id = ? AND json_extract(supported_parameters, '$') LIKE '%tools%'", (model,))
+            if not c.fetchone():
+                continue
+        
+        if require_vision:
+            c.execute("SELECT 1 FROM models WHERE model_id = ? AND (modalities LIKE '%image%' OR modalities LIKE '%vision%')", (model,))
+            if not c.fetchone():
+                continue
+        
+        perf = get_model_performance(model)
+        if perf and perf['success_rate'] < 50:
+            continue
+        
+        candidates.append({
+            'model': model,
+            'task': task,
+            'performance': perf
+        })
+    
+    conn.close()
+    
+    if not candidates:
+        return {'model': 'auto', 'task': task, 'reason': 'No candidates, using auto'}
+    
+    for c in candidates:
+        score = 0
+        perf = c['performance']
+        
+        if perf:
+            score += max(0, 1000 - perf['avg_latency']) / 10
+            score += perf['success_rate']
+        else:
+            score += 500
+        
+        if prefer_free:
+            free_models = ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.8-flash', 
+                          'nemotron-3.5-lightning', 'qwen3.8-27b', 'llama-3.3-70b',
+                          'glm-5.3', 'gpt-oss-20b', 'gpt-oss-120b', 'mistral-small-3.2-24b']
+            if c['model'] in free_models:
+                score += 200
+        
+        c['score'] = score
+    
+    candidates.sort(key=lambda x: -x['score'])
+    
+    best = candidates[0]
+    return {
+        'model': best['model'],
+        'task': task,
+        'score': best['score'],
+        'reason': f"Task: {task}, Score: {best['score']:.1f}",
+        'alternatives': [c['model'] for c in candidates[1:4]]
+    }
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Intelligent model router')
+    parser.add_argument('prompt', nargs='?', help='Prompt to route')
+    parser.add_argument('-f', '--file', help='Load prompt from file')
+    parser.add_argument('--prefer-paid', action='store_true', help='Prefer paid models')
+    parser.add_argument('--tools', action='store_true', help='Require tool support')
+    parser.add_argument('--vision', action='store_true', help='Require vision support')
+    parser.add_argument('--json', action='store_true', help='Output JSON')
+    parser.add_argument('--explain', action='store_true', help='Explain routing decision')
+    
+    args = parser.parse_args()
+    
+    if args.file:
+        with open(args.file) as f:
+            prompt = f.read()
+    elif args.prompt:
+        prompt = args.prompt
+    else:
+        print("Error: Provide prompt or --file")
+        return 1
+    
+    result = route_model(prompt, prefer_free=not args.prefer_paid, require_tools=args.tools, require_vision=args.vision)
+    
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Recommended model: {result['model']}")
+        print(f"Detected task: {result['task']}")
+        print(f"Reason: {result['reason']}")
+        if result.get('alternatives'):
+            print(f"Alternatives: {', '.join(result['alternatives'])}")
+        
+        if args.explain:
+            print("\nRouting logic:")
+            print(f"  1. Detected task type: {result['task']}")
+            prefs = load_routing_prefs()
+            task_models = prefs.get('by_task', {}).get(result['task'], prefs.get('general', ['auto']))
+            print(f"  2. Candidate models for '{result['task']}': {', '.join(task_models)}")
+            print(f"  3. Filtered by constraints (tools={args.tools}, vision={args.vision})")
+            print(f"  4. Scored by performance + {'cost' if not args.prefer_paid else 'quality'}")
+            print(f"  5. Selected: {result['model']} (score: {result['score']:.1f})")
+    
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())

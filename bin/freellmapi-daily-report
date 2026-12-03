@@ -1,0 +1,131 @@
+#!/bin/bash
+# freellmapi-daily-report - Generate daily summary report with costs and budget
+
+DB="/tmp/freeapi.db"
+DATE=$(date +%Y-%m-%d)
+REPORT_DIR="$HOME/freellmapi/reports"
+mkdir -p "$REPORT_DIR"
+
+REPORT_FILE="$REPORT_DIR/daily-report-$DATE.md"
+
+# Get cost summary
+COST_SUMMARY=$(/Users/user/.local/bin/freellmapi-cost-budget check 2>&1)
+COST_REPORT=$(/Users/user/.local/bin/freellmapi-cost-budget report 2>&1)
+
+cat > "$REPORT_FILE" <<EOF
+# FreeLLMAPI Daily Report - $DATE
+
+## Summary
+$(sqlite3 "$DB" "
+SELECT 
+  '| Metric | Value |' as header,
+  '|--------|-------|' as sep,
+  '| Total Requests | ' || COUNT(*) || ' |' as r1,
+  '| Successful | ' || SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) || ' |' as r2,
+  '| Failed | ' || SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) || ' |' as r3,
+  '| Rate Limited | ' || SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) || ' |' as r4,
+  '| Auth Errors | ' || SUM(CASE WHEN error_type='auth_error' THEN 1 ELSE 0 END) || ' |' as r5,
+  '| Model Unavailable | ' || SUM(CASE WHEN error_type='model_unavailable' THEN 1 ELSE 0 END) || ' |' as r6,
+  '| Empty Response | ' || SUM(CASE WHEN error_type='empty_response' THEN 1 ELSE 0 END) || ' |' as r7,
+  '| Avg Latency (success) | ' || ROUND(AVG(CASE WHEN status='success' THEN latency_ms END)) || 'ms |' as r8,
+  '| P50 Latency | ' || (
+    SELECT latency_ms FROM (
+      SELECT latency_ms FROM requests 
+      WHERE status='success' AND latency_ms>0 AND created_at > datetime('now', '-1 day')
+      ORDER BY latency_ms
+    ) LIMIT 1 OFFSET (SELECT COUNT(*)/2 FROM requests WHERE status='success' AND latency_ms>0 AND created_at > datetime('now', '-1 day'))
+  ) || 'ms |' as r9
+FROM requests 
+WHERE created_at > datetime('now', '-1 day')
+" 2>/dev/null | tail -n +3 | tr '\n' '\n')
+
+## Cost & Budget
+\`\`\`
+$COST_SUMMARY
+\`\`\`
+
+## Top Models by Usage
+\`\`\`
+$(sqlite3 "$DB" "
+SELECT 
+  requested_model as Model,
+  COUNT(*) as Requests,
+  SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as Success,
+  ROUND(
+    (SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) * 100.0) / COUNT(*), 1
+  ) as SuccessRate,
+  ROUND(AVG(CASE WHEN status='success' THEN latency_ms END)) as AvgLatency
+FROM requests 
+WHERE created_at > datetime('now', '-1 day')
+AND requested_model IS NOT NULL
+GROUP BY requested_model
+ORDER BY Requests DESC
+LIMIT 15
+" 2>/dev/null | column -t -s '|')
+\`\`\`
+
+## Provider Health
+\`\`\`
+$(sqlite3 "$DB" "
+SELECT 
+  platform as Provider,
+  COUNT(*) as Requests,
+  SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as Success,
+  ROUND(
+    (SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) * 100.0) / COUNT(*), 1
+  ) as SuccessRate,
+  ROUND(AVG(CASE WHEN status='success' THEN latency_ms END)) as AvgLatency
+FROM requests 
+WHERE created_at > datetime('now', '-1 day')
+AND platform IS NOT NULL
+GROUP BY platform
+ORDER BY SuccessRate DESC, Requests DESC
+" 2>/dev/null | column -t -s '|')
+\`\`\`
+
+## Error Breakdown
+\`\`\`
+$(sqlite3 "$DB" "
+SELECT 
+  error_type as Type,
+  COUNT(*) as Count,
+  GROUP_CONCAT(DISTINCT platform) as Providers
+FROM requests 
+WHERE created_at > datetime('now', '-1 day')
+AND status != 'success'
+AND error_type IS NOT NULL
+GROUP BY error_type
+ORDER BY Count DESC
+" 2>/dev/null | column -t -s '|')
+\`\`\`
+
+## Hourly Volume
+\`\`\`
+$(sqlite3 "$DB" "
+SELECT 
+  strftime('%H:00', created_at) as Hour,
+  COUNT(*) as Requests,
+  SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as Success
+FROM requests 
+WHERE created_at > datetime('now', '-1 day')
+GROUP BY Hour
+ORDER BY Hour
+" 2>/dev/null | column -t -s '|')
+\`\`\`
+
+## Key Status (from gateway)
+\`\`\`
+$(sqlite3 "$DB" "SELECT platform, status FROM api_keys ORDER BY status, platform;" 2>/dev/null | column -t -s '|')
+\`\`\`
+
+## Detailed Cost Breakdown
+\`\`\`
+$COST_REPORT
+\`\`\`
+
+---
+*Generated: $(date)*
+EOF
+
+echo "✅ Daily report generated: $REPORT_FILE"
+cat "$REPORT_FILE"

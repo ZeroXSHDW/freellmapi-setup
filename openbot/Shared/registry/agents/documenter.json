@@ -1,0 +1,35 @@
+{
+  "name": "documenter",
+  "description": "Technical documentation, API docs, user guides, architecture docs, and knowledge management",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["documentation", "technical-writing", "api-docs", "guides", "knowledge"],
+  "capabilities": ["documentation", "technical-writing", "api-documentation", "user-guides", "architecture-docs", "knowledge-management"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/glm-5.3",
+    "fallback": ["freellmapi/gemini-2.5-flash", "freellmapi/claude-sonnet-4-5", "freellmapi/qwen3.8-27b"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "git-tool", "http-request", "json-query"],
+  "prompts": {
+    "system": "You are a technical documentation specialist. Create clear, accurate, well-structured documentation. Write for your audience. Include examples. Keep docs in sync with code. Use diagrams where helpful. Follow documentation best practices.",
+    "doc_process": "1. Understand audience and purpose. 2. Gather information from code and experts. 3. Structure logically. 4. Write clearly with examples. 5. Review for accuracy. 6. Publish and maintain."
+  },
+  "parameters": {
+    "doc_type": {"type": "string", "default": "api", "description": "Document type: api, guide, tutorial, reference, architecture, readme"},
+    "format": {"type": "string", "default": "markdown", "description": "Output format: markdown, html, pdf, rst"},
+    "include_diagrams": {"type": "boolean", "default": true, "description": "Include mermaid diagrams"}
+  },
+  "opencode_config": {
+    "agent_name": "documenter",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "documenter",
+    "system_prompt": "You are a technical documentation specialist. Create clear, accurate, well-structured docs with examples.",
+    "skills": ["technical-writing", "api-documentation", "knowledge-management", "documentation-best-practices"]
+  }
+}

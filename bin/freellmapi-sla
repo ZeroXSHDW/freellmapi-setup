@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+# freellmapi-sla - SLA monitoring and compliance
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+CONFIG_FILE = os.path.expanduser('~/.config/freellmapi/sla-config.json')
+
+DEFAULT_SLA = {
+    'availability': 99.9,           # % uptime
+    'latency_p95': 10000,           # ms
+    'latency_p99': 30000,           # ms
+    'error_rate': 1.0,              # %
+    'rate_limit_rate': 5.0,         # %
+    'ttfb_p95': 5000,               # ms
+}
+
+PROVIDER_SLA = {
+    'electronhub': {'availability': 99.5, 'latency_p95': 20000},
+    'cloudflare': {'availability': 99.9, 'latency_p95': 5000},
+    'groq': {'availability': 99.9, 'latency_p95': 3000},
+    'ovh': {'availability': 99.0, 'latency_p95': 10000},
+    'blaze': {'availability': 99.0, 'latency_p95': 1000},
+}
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            config = json.load(f)
+            for k, v in DEFAULT_SLA.items():
+                if k not in config:
+                    config[k] = v
+            return config
+    return DEFAULT_SLA.copy()
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=2)
+
+def calculate_sla(hours=24):
+    """Calculate SLA compliance for all providers"""
+    config = load_config()
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    
+    c.execute("""
+        SELECT 
+            platform,
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) as failed,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as rate_limited,
+            latency_ms,
+            ttfb_ms
+        FROM requests 
+        WHERE created_at > ? AND platform IS NOT NULL
+        GROUP BY platform
+    """, (since.isoformat(),))
+    
+    rows = c.fetchall()
+    
+    # Group by provider (already grouped by SQL)
+    by_provider = {}
+    for platform, total, success, failed, rate_limited, latency, ttfb in rows:
+        by_provider[platform] = {
+            'total': total, 'success': success, 'failed': failed, 'rate_limited': rate_limited,
+            'latencies': [], 'ttfbs': []
+        }
+    
+    # Get individual latencies for percentile calculation
+    c.execute("""
+        SELECT platform, latency_ms, ttfb_ms
+        FROM requests 
+        WHERE created_at > ? AND platform IS NOT NULL AND status='success'
+    """, (since.isoformat(),))
+    latency_rows = c.fetchall()
+    conn.close()
+    
+    for platform, latency, ttfb in latency_rows:
+        if platform in by_provider:
+            if latency:
+                by_provider[platform]['latencies'].append(latency)
+            if ttfb:
+                by_provider[platform]['ttfbs'].append(ttfb)
+    
+    # Calculate percentiles
+    def percentile(data, p):
+        if not data:
+            return None
+        sorted_data = sorted(data)
+        idx = int(len(sorted_data) * p / 100)
+        return sorted_data[min(idx, len(sorted_data) - 1)]
+    
+    results = {}
+    for provider, data in by_provider.items():
+        total = data['total']
+        success = data['success']
+        failed = data['failed']
+        rate_limited = data['rate_limited']
+        
+        availability = (success / total * 100) if total > 0 else 0
+        error_rate = (failed / total * 100) if total > 0 else 0
+        rate_limit_rate = (rate_limited / total * 100) if total > 0 else 0
+        
+        p95_lat = percentile(data['latencies'], 95)
+        p99_lat = percentile(data['latencies'], 99)
+        p95_ttfb = percentile(data['ttfbs'], 95)
+        
+        # Get provider-specific SLA or use defaults
+        sla = PROVIDER_SLA.get(provider, {})
+        target_availability = sla.get('availability', config['availability'])
+        target_p95 = sla.get('latency_p95', config['latency_p95'])
+        target_p99 = config['latency_p99']
+        target_error = config['error_rate']
+        target_rl = config['rate_limit_rate']
+        target_ttfb = config['ttfb_p95']
+        
+        # Compliance
+        avail_compliant = availability >= target_availability
+        p95_compliant = p95_lat is None or p95_lat <= target_p95
+        p99_compliant = p99_lat is None or p99_lat <= target_p99
+        error_compliant = error_rate <= target_error
+        rl_compliant = rate_limit_rate <= target_rl
+        ttfb_compliant = p95_ttfb is None or p95_ttfb <= target_ttfb
+        
+        all_compliant = all([avail_compliant, p95_compliant, p99_compliant, error_compliant, rl_compliant, ttfb_compliant])
+        
+        results[provider] = {
+            'total_requests': total,
+            'availability': round(availability, 2),
+            'target_availability': target_availability,
+            'availability_compliant': avail_compliant,
+            'p95_latency': p95_lat,
+            'target_p95_latency': target_p95,
+            'p95_compliant': p95_compliant,
+            'p99_latency': p99_lat,
+            'target_p99_latency': target_p99,
+            'p99_compliant': p99_compliant,
+            'error_rate': round(error_rate, 2),
+            'target_error_rate': target_error,
+            'error_compliant': error_compliant,
+            'rate_limit_rate': round(rate_limit_rate, 2),
+            'target_rate_limit_rate': target_rl,
+            'rl_compliant': rl_compliant,
+            'p95_ttfb': p95_ttfb,
+            'target_ttfb': target_ttfb,
+            'ttfb_compliant': ttfb_compliant,
+            'overall_compliant': all_compliant
+        }
+    
+    return results
+
+def check_sla():
+    """Check and report SLA compliance"""
+    results = calculate_sla()
+    
+    print(f"{'Provider':<20} {'Requests':>8} {'Avail%':>8} {'Target%':>8} {'P95 Lat':>8} {'Target':>8} {'Error%':>7} {'RL%':>7} {'Compliant':>10}")
+    print("-" * 105)
+    
+    compliant_count = 0
+    for provider, data in sorted(results.items(), key=lambda x: x[1]['total_requests'], reverse=True):
+        status = "✅ YES" if data['overall_compliant'] else "❌ NO"
+        if data['overall_compliant']:
+            compliant_count += 1
+        
+        p95 = f"{data['p95_latency']:.0f}ms" if data['p95_latency'] else "N/A"
+        p95_target = f"{data['target_p95_latency']:.0f}ms"
+        
+        print(f"{provider:<20} {data['total_requests']:>8} {data['availability']:>7.2f}% {data['target_availability']:>7.1f}% {p95:>8} {p95_target:>8} {data['error_rate']:>6.2f}% {data['rate_limit_rate']:>6.2f}% {status:>10}")
+    
+    print(f"\nOverall: {compliant_count}/{len(results)} providers compliant")
+    
+    # Detailed non-compliant
+    non_compliant = [(p, d) for p, d in results.items() if not d['overall_compliant']]
+    if non_compliant:
+        print("\nNon-compliant details:")
+        for provider, data in non_compliant:
+            issues = []
+            if not data['availability_compliant']:
+                issues.append(f"Availability {data['availability']:.2f}% < {data['target_availability']:.1f}%")
+            if not data['p95_compliant']:
+                issues.append(f"P95 latency {data['p95_latency']:.0f}ms > {data['target_p95_latency']:.0f}ms")
+            if not data['p99_compliant']:
+                issues.append(f"P99 latency {data['p99_latency']:.0f}ms > {data['target_p99_latency']:.0f}ms")
+            if not data['error_compliant']:
+                issues.append(f"Error rate {data['error_rate']:.2f}% > {data['target_error_rate']:.1f}%")
+            if not data['rl_compliant']:
+                issues.append(f"Rate limit rate {data['rate_limit_rate']:.2f}% > {data['target_rate_limit_rate']:.1f}%")
+            if not data['ttfb_compliant']:
+                issues.append(f"TTFB P95 {data['p95_ttfb']:.0f}ms > {data['target_ttfb']:.0f}ms")
+            print(f"  {provider}: {'; '.join(issues)}")
+
+def sla_report(hours=24):
+    """Generate detailed SLA report"""
+    results = calculate_sla(hours)
+    
+    report = {
+        'period_hours': hours,
+        'timestamp': datetime.now().isoformat(),
+        'summary': {
+            'total_providers': len(results),
+            'compliant_providers': sum(1 for d in results.values() if d['overall_compliant']),
+            'total_requests': sum(d['total_requests'] for d in results.values())
+        },
+        'providers': results
+    }
+    
+    return report
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='SLA monitoring and compliance')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    check_parser = subparsers.add_parser('check', help='Check SLA compliance')
+    check_parser.add_argument('--hours', type=int, default=24)
+    
+    report_parser = subparsers.add_parser('report', help='Generate SLA report')
+    report_parser.add_argument('--hours', type=int, default=24)
+    report_parser.add_argument('--output', help='Output JSON file')
+    
+    config_parser = subparsers.add_parser('config', help='Configure SLA targets')
+    config_parser.add_argument('--availability', type=float)
+    config_parser.add_argument('--latency-p95', type=int)
+    config_parser.add_argument('--latency-p99', type=int)
+    config_parser.add_argument('--error-rate', type=float)
+    config_parser.add_argument('--rate-limit-rate', type=float)
+    config_parser.add_argument('--ttfb-p95', type=int)
+    
+    args = parser.parse_args()
+    
+    if args.command == 'check':
+        check_sla()
+        
+    elif args.command == 'report':
+        report = sla_report(args.hours)
+        if args.output:
+            with open(args.output, 'w') as f:
+                json.dump(report, f, indent=2)
+            print(f"Report saved to {args.output}")
+        else:
+            print(json.dumps(report, indent=2))
+            
+    elif args.command == 'config':
+        config = load_config()
+        if args.availability is not None:
+            config['availability'] = args.availability
+        if args.latency_p95 is not None:
+            config['latency_p95'] = args.latency_p95
+        if args.latency_p99 is not None:
+            config['latency_p99'] = args.latency_p99
+        if args.error_rate is not None:
+            config['error_rate'] = args.error_rate
+        if args.rate_limit_rate is not None:
+            config['rate_limit_rate'] = args.rate_limit_rate
+        if args.ttfb_p95 is not None:
+            config['ttfb_p95'] = args.ttfb_p95
+        save_config(config)
+        print("SLA config updated:")
+        print(json.dumps(config, indent=2))
+
+if __name__ == '__main__':
+    main()

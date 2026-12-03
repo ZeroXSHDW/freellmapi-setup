@@ -1,0 +1,172 @@
+name: security-audit
+description: Comprehensive security audit with OWASP, compliance, and remediation
+version: "1.0"
+timeout: 7200
+
+params:
+  - name: target
+    required: true
+    description: Target to audit (repo, image, running service)
+  - name: scope
+    required: false
+    default: "full"
+    description: Audit scope (full, owasp-top10, compliance, dependencies)
+  - name: standards
+    required: false
+    default: "owasp,cwe,sans"
+    description: Standards to check against
+  - name: remediate
+    required: false
+    default: "false"
+    description: Auto-generate remediation
+
+steps:
+  # Phase 1: Reconnaissance
+  - id: recon
+    agent: analyst
+    prompt: |
+      Perform reconnaissance on target: {{target}}
+      
+      Identify: technology stack, entry points, data flows, trust boundaries, third-party dependencies, infrastructure.
+      Output: attack surface map, component inventory, data classification.
+    output: recon_results
+    checkpoint: true
+
+  # Phase 2: Automated Scans (parallel)
+  - id: static_analysis
+    agent: critic
+    prompt: |
+      Perform static analysis (SAST) on: {{target}}
+      
+      Scope: {{scope}}
+      Standards: {{standards}}
+      
+      Check: injection, broken auth, sensitive data exposure, XXE, broken access control, security misconfig, XSS, insecure deserialization, vulnerable components, insufficient logging.
+      Output: findings with file, line, severity, CWE, fix guidance.
+    output: sast_findings
+
+  - id: dependency_scan
+    agent: critic
+    prompt: |
+      Scan dependencies for vulnerabilities:
+      Target: {{target}}
+      
+      Check: known CVEs, license issues, outdated packages, malicious packages, supply chain risks.
+      Output: vulnerability list with CVE, severity, affected version, fixed version, exploitability.
+    output: dep_findings
+
+  - id: secrets_scan
+    agent: critic
+    prompt: |
+      Scan for secrets and sensitive data:
+      Target: {{target}}
+      
+      Check: API keys, passwords, tokens, certificates, PII, encryption keys, database credentials.
+      Output: findings with type, location, severity, rotation guidance.
+    output: secrets_findings
+
+  - id: config_audit
+    agent: architect
+    prompt: |
+      Audit configuration security:
+      Target: {{target}}
+      
+      Check: default credentials, open ports, excessive permissions, encryption at rest/in transit, logging, backup encryption, network segmentation.
+      Output: misconfigurations with severity, remediation.
+    output: config_findings
+
+  # Phase 3: Dynamic Analysis (if applicable)
+  - id: dynamic_analysis
+    agent: tester
+    prompt: |
+      Perform dynamic analysis (DAST) on running target:
+      Target: {{target}}
+      
+      Check: runtime injection, auth bypass, session management, CSRF, CORS, rate limiting, error handling.
+      Output: runtime findings with reproduction steps.
+    output: dast_findings
+    when: "{{scope}} == 'full'"
+    continue_on_error: true
+
+  # Phase 4: Compliance Check
+  - id: compliance_check
+    agent: analyst
+    prompt: |
+      Check compliance against standards: {{standards}}
+      Findings: SAST={{sast_findings}}, Dependencies={{dep_findings}}, Secrets={{secrets_findings}}, Config={{config_findings}}, DAST={{dast_findings}}
+      
+      Map findings to: OWASP Top 10, CWE Top 25, SANS Top 25, PCI-DSS, GDPR, HIPAA, SOC2, ISO27001.
+      Output: compliance matrix, gaps, required actions.
+    output: compliance_report
+    checkpoint: true
+
+  # Phase 5: Risk Assessment
+  - id: risk_assessment
+    agent: reasoner
+    prompt: |
+      Perform risk assessment:
+      All Findings: {{sast_findings}}, {{dep_findings}}, {{secrets_findings}}, {{config_findings}}, {{dast_findings}}
+      Compliance: {{compliance_report}}
+      
+      Calculate: risk score (CVSS), business impact, exploit likelihood, blast radius.
+      Prioritize: critical > high > medium > low with remediation timeline.
+      Output: risk register with prioritized remediation plan.
+    output: risk_register
+    checkpoint: true
+
+  # Phase 6: Remediation (conditional)
+  - id: generate_remediation
+    agent: coder
+    foreach: "{{risk_register}}"
+    as: "risk"
+    prompt: |
+      Generate remediation for: {{risk.title}} ({{risk.severity}})
+      
+      Finding: {{risk.finding}}
+      Root Cause: {{risk.root_cause}}
+      Affected: {{risk.affected_components}}
+      
+      Provide: code fix, config change, test case, deployment steps, verification.
+    output: remediation_plan
+    when: "{{remediate}} == 'true'"
+
+  # Phase 7: Reporting
+  - id: executive_summary
+    agent: synthesizer
+    prompt: |
+      Create executive summary:
+      Target: {{target}}
+      Scope: {{scope}}
+      Risk Register: {{risk_register}}
+      Compliance: {{compliance_report}}
+      Remediation: {{remediation_plan}}
+      
+      Include: overall risk score, critical findings count, compliance status, recommended investment, timeline.
+    output: executive_summary
+
+  - id: technical_report
+    agent: documenter
+    prompt: |
+      Create detailed technical report:
+      All findings with: evidence, reproduction, impact, fix, verification.
+      Appendices: tool outputs, scan configs, environment details.
+    output: technical_report
+
+  - id: remediation_tracker
+    agent: planner
+    prompt: |
+      Create remediation tracking plan:
+      Risk Register: {{risk_register}}
+      Remediation: {{remediation_plan}}
+      
+      Include: owner, timeline, dependencies, testing, verification, rollback.
+      Format: Jira/GitHub issues ready.
+    output: remediation_tracker
+    checkpoint: true
+
+outputs:
+  - executive_summary
+  - technical_report
+  - risk_register
+  - compliance_report
+  - remediation_tracker

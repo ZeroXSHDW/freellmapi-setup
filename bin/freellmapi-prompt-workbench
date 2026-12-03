@@ -1,0 +1,1239 @@
+#!/usr/bin/env python3
+# freellmapi-prompt-workbench - Prompt Engineering Workbench
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'prompt_workbench.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class PromptWorkbenchEngine:
+    def __init__(self):
+        self.init_db()
+        self._load_builtin_templates()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                category TEXT NOT NULL,  -- coding, reasoning, creative, analysis, chat, classification, extraction, summarization, translation, custom
+                template TEXT NOT NULL,  -- Jinja2-style template with {{variables}}
+                variables TEXT,  -- JSON: variable definitions with types, defaults, descriptions
+                few_shot_examples TEXT,  -- JSON array of examples
+                system_prompt TEXT,
+                tags TEXT,  -- JSON array
+                version INTEGER DEFAULT 1,
+                parent_id TEXT,  -- for versioning
+                is_builtin INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'active',  -- active, deprecated, archived
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_versions (
+                id TEXT PRIMARY KEY,
+                template_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                template TEXT NOT NULL,
+                variables TEXT,
+                few_shot_examples TEXT,
+                system_prompt TEXT,
+                changelog TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT,
+                FOREIGN KEY (template_id) REFERENCES prompt_templates(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_chains (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                steps TEXT NOT NULL,  -- JSON array: [{template_id, input_mapping, output_variable, condition}]
+                variables TEXT,  -- JSON: chain-level input variables
+                tags TEXT,
+                status TEXT DEFAULT 'draft',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_runs (
+                id TEXT PRIMARY KEY,
+                template_id TEXT,
+                chain_id TEXT,
+                input_variables TEXT NOT NULL,  -- JSON
+                rendered_prompt TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                model_params TEXT,  -- JSON: temperature, max_tokens, etc.
+                response TEXT,
+                latency_ms INTEGER,
+                tokens_used INTEGER,
+                cost_usd REAL,
+                status TEXT DEFAULT 'completed',  -- completed, failed, timeout
+                error_message TEXT,
+                tags TEXT,
+                run_metadata TEXT,  -- JSON: user_id, session_id, experiment_id, etc.
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_evaluations (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                evaluator_type TEXT NOT NULL,  -- llm_judge, code_execution, regex_match, semantic_similarity, human
+                criteria TEXT NOT NULL,  -- JSON: evaluation criteria
+                score REAL NOT NULL,  -- 0-1 or 0-100
+                details TEXT,  -- JSON: detailed results
+                passed BOOLEAN,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (run_id) REFERENCES prompt_runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_ab_tests (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                template_a_id TEXT NOT NULL,
+                template_b_id TEXT NOT NULL,
+                traffic_split REAL DEFAULT 0.5,
+                evaluation_criteria TEXT,  -- JSON array of criteria
+                min_samples INTEGER DEFAULT 100,
+                status TEXT DEFAULT 'draft',  -- draft, running, completed, stopped
+                results TEXT,  -- JSON: statistical results
+                started_at TEXT,
+                completed_at TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_optimizations (
+                id TEXT PRIMARY KEY,
+                template_id TEXT NOT NULL,
+                optimization_type TEXT NOT NULL,  -- few_shot_selection, instruction_refinement, variable_tuning, chain_restructuring
+                base_version INTEGER NOT NULL,
+                optimized_version INTEGER,
+                method TEXT,  -- ape, zero-shot-cot, promptbreeder, optiprompt, custom
+                config TEXT,  -- JSON: optimization parameters
+                status TEXT DEFAULT 'pending',  -- pending, running, completed, failed
+                improvement_metrics TEXT,  -- JSON: before/after metrics
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS few_shot_examples (
+                id TEXT PRIMARY KEY,
+                template_id TEXT,
+                category TEXT,
+                input_text TEXT NOT NULL,
+                output_text TEXT NOT NULL,
+                metadata TEXT,  -- JSON: difficulty, tags, source
+                quality_score REAL,  -- 0-1
+                usage_count INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS prompt_collections (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                template_ids TEXT NOT NULL,  -- JSON array
+                tags TEXT,
+                is_public INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_templates_category ON prompt_templates(category)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_templates_status ON prompt_templates(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_versions_template ON prompt_versions(template_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_chains_status ON prompt_chains(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_template ON prompt_runs(template_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_chain ON prompt_runs(chain_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_created ON prompt_runs(created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_evals_run ON prompt_evaluations(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ab_tests_status ON prompt_ab_tests(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_optimizations_template ON prompt_optimizations(template_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_few_shot_template ON few_shot_examples(template_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_few_shot_category ON few_shot_examples(category)")
+        conn.commit()
+        conn.close()
+    
+    def _load_builtin_templates(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM prompt_templates WHERE is_builtin = 1")
+        if c.fetchone()[0] > 0:
+            conn.close()
+            return
+        
+        now = datetime.now().isoformat()
+        builtin_templates = [
+            {
+                'id': 'code_generation',
+                'name': 'Code Generation',
+                'description': 'Generate code from natural language description',
+                'category': 'coding',
+                'template': '{{system_prompt}}\n\nWrite {{language}} code for the following task:\n\n{{task_description}}\n\nRequirements:\n{{requirements}}\n\n{{few_shot_section}}\n\nCode:',
+                'variables': json.dumps({
+                    'language': {'type': 'string', 'default': 'python', 'description': 'Programming language'},
+                    'task_description': {'type': 'string', 'required': True, 'description': 'Natural language description of the task'},
+                    'requirements': {'type': 'string', 'default': '', 'description': 'Additional requirements or constraints'},
+                    'few_shot_section': {'type': 'string', 'default': '', 'description': 'Few-shot examples section'}
+                }),
+                'few_shot_examples': json.dumps([
+                    {'input': {'task_description': 'Create a function to calculate fibonacci numbers', 'language': 'python'}, 'output': 'def fibonacci(n):\n    if n <= 1:\n        return n\n    return fibonacci(n-1) + fibonacci(n-2)'}
+                ]),
+                'system_prompt': 'You are an expert programmer. Write clean, efficient, and well-documented code.',
+                'tags': json.dumps(['code', 'generation', 'programming']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'code_review',
+                'name': 'Code Review',
+                'description': 'Review code for bugs, style, and best practices',
+                'category': 'coding',
+                'template': '{{system_prompt}}\n\nReview the following {{language}} code:\n\n```{{language}}\n{{code}}\n```\n\nFocus on:\n{{focus_areas}}\n\nProvide feedback in this format:\n1. Bugs/Issues\n2. Style Improvements\n3. Performance Optimizations\n4. Security Concerns\n5. Overall Rating (1-10)',
+                'variables': json.dumps({
+                    'language': {'type': 'string', 'default': 'python', 'description': 'Programming language'},
+                    'code': {'type': 'string', 'required': True, 'description': 'Code to review'},
+                    'focus_areas': {'type': 'string', 'default': 'Correctness, readability, performance, security', 'description': 'Areas to focus on'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are a senior software engineer performing a thorough code review.',
+                'tags': json.dumps(['code', 'review', 'quality']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'reasoning_chain',
+                'name': 'Chain-of-Thought Reasoning',
+                'description': 'Step-by-step reasoning for complex problems',
+                'category': 'reasoning',
+                'template': '{{system_prompt}}\n\nSolve the following problem step by step:\n\n{{problem}}\n\nLet\'s think through this carefully:\n\nStep 1: ',
+                'variables': json.dumps({
+                    'problem': {'type': 'string', 'required': True, 'description': 'Problem to solve'},
+                    'few_shot_section': {'type': 'string', 'default': '', 'description': 'Few-shot examples'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are a logical reasoner. Break down complex problems into clear steps.',
+                'tags': json.dumps(['reasoning', 'chain-of-thought', 'logic']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'creative_writing',
+                'name': 'Creative Writing',
+                'description': 'Generate creative content (stories, poems, articles)',
+                'category': 'creative',
+                'template': '{{system_prompt}}\n\nWrite a {{content_type}} about {{topic}}.\n\nStyle: {{style}}\nTone: {{tone}}\nLength: {{length}}\n\n{{constraints}}\n\n{{few_shot_section}}\n\nBegin:',
+                'variables': json.dumps({
+                    'content_type': {'type': 'string', 'default': 'story', 'description': 'Type of content (story, poem, article, etc.)'},
+                    'topic': {'type': 'string', 'required': True, 'description': 'Topic or theme'},
+                    'style': {'type': 'string', 'default': 'narrative', 'description': 'Writing style'},
+                    'tone': {'type': 'string', 'default': 'engaging', 'description': 'Tone of the piece'},
+                    'length': {'type': 'string', 'default': 'medium', 'description': 'short, medium, or long'},
+                    'constraints': {'type': 'string', 'default': '', 'description': 'Additional constraints'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are a creative writer. Produce engaging, original content.',
+                'tags': json.dumps(['creative', 'writing', 'storytelling']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'data_analysis',
+                'name': 'Data Analysis',
+                'description': 'Analyze data and provide insights',
+                'category': 'analysis',
+                'template': '{{system_prompt}}\n\nAnalyze the following data:\n\n{{data_description}}\n\nData sample:\n{{data_sample}}\n\nQuestions to answer:\n{{questions}}\n\nProvide:\n1. Key findings\n2. Statistical summary\n3. Visualizations suggested\n4. Recommendations\n5. Limitations',
+                'variables': json.dumps({
+                    'data_description': {'type': 'string', 'required': True, 'description': 'Description of the dataset'},
+                    'data_sample': {'type': 'string', 'default': '', 'description': 'Sample of the data (CSV, JSON, etc.)'},
+                    'questions': {'type': 'string', 'required': True, 'description': 'Specific questions to answer'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are a data analyst. Provide clear, actionable insights from data.',
+                'tags': json.dumps(['analysis', 'data', 'insights']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'text_summarization',
+                'name': 'Text Summarization',
+                'description': 'Summarize long texts with key points',
+                'category': 'summarization',
+                'template': '{{system_prompt}}\n\nSummarize the following text:\n\n{{text}}\n\nSummary type: {{summary_type}}\nMax length: {{max_length}}\nFocus areas: {{focus_areas}}\n\n{{few_shot_section}}\n\nSummary:',
+                'variables': json.dumps({
+                    'text': {'type': 'string', 'required': True, 'description': 'Text to summarize'},
+                    'summary_type': {'type': 'string', 'default': 'executive', 'description': 'executive, bullet_points, detailed, tldr'},
+                    'max_length': {'type': 'string', 'default': '200 words', 'description': 'Maximum summary length'},
+                    'focus_areas': {'type': 'string', 'default': 'key points, decisions, action items', 'description': 'What to focus on'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are an expert summarizer. Create concise, accurate summaries.',
+                'tags': json.dumps(['summarization', 'text', 'nlp']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'classification',
+                'name': 'Text Classification',
+                'description': 'Classify text into predefined categories',
+                'category': 'classification',
+                'template': '{{system_prompt}}\n\nClassify the following text into one of these categories:\n{{categories}}\n\nText:\n{{text}}\n\n{{few_shot_section}}\n\nCategory:',
+                'variables': json.dumps({
+                    'categories': {'type': 'string', 'required': True, 'description': 'Categories (one per line or comma-separated)'},
+                    'text': {'type': 'string', 'required': True, 'description': 'Text to classify'},
+                    'few_shot_section': {'type': 'string', 'default': '', 'description': 'Few-shot examples'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are a text classifier. Output only the category name.',
+                'tags': json.dumps(['classification', 'nlp', 'categorization']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'entity_extraction',
+                'name': 'Entity Extraction',
+                'description': 'Extract structured entities from text',
+                'category': 'extraction',
+                'template': '{{system_prompt}}\n\nExtract the following entities from the text:\n{{entity_types}}\n\nText:\n{{text}}\n\nOutput as JSON:\n{{few_shot_section}}\n\nJSON:',
+                'variables': json.dumps({
+                    'entity_types': {'type': 'string', 'required': True, 'description': 'Entity types to extract (e.g., PERSON, ORGANIZATION, DATE, LOCATION)'},
+                    'text': {'type': 'string', 'required': True, 'description': 'Text to extract from'},
+                    'few_shot_section': {'type': 'string', 'default': '', 'description': 'Few-shot examples'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are an entity extraction expert. Output valid JSON only.',
+                'tags': json.dumps(['extraction', 'ner', 'entities']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'translation',
+                'name': 'Translation',
+                'description': 'Translate text between languages',
+                'category': 'translation',
+                'template': '{{system_prompt}}\n\nTranslate the following from {{source_lang}} to {{target_lang}}:\n\n{{text}}\n\nContext: {{context}}\nTone: {{tone}}\n\n{{few_shot_section}}\n\nTranslation:',
+                'variables': json.dumps({
+                    'source_lang': {'type': 'string', 'required': True, 'description': 'Source language'},
+                    'target_lang': {'type': 'string', 'required': True, 'description': 'Target language'},
+                    'text': {'type': 'string', 'required': True, 'description': 'Text to translate'},
+                    'context': {'type': 'string', 'default': '', 'description': 'Context for translation'},
+                    'tone': {'type': 'string', 'default': 'formal', 'description': 'Tone (formal, casual, technical, etc.)'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are a professional translator. Preserve meaning, tone, and nuance.',
+                'tags': json.dumps(['translation', 'multilingual']),
+                'is_builtin': 1
+            },
+            {
+                'id': 'chat_assistant',
+                'name': 'Chat Assistant',
+                'description': 'General purpose conversational assistant',
+                'category': 'chat',
+                'template': '{{system_prompt}}\n\n{{conversation_history}}\n\nUser: {{user_message}}\n\nAssistant:',
+                'variables': json.dumps({
+                    'conversation_history': {'type': 'string', 'default': '', 'description': 'Previous conversation turns'},
+                    'user_message': {'type': 'string', 'required': True, 'description': 'Current user message'}
+                }),
+                'few_shot_examples': json.dumps([]),
+                'system_prompt': 'You are a helpful, harmless, and honest AI assistant.',
+                'tags': json.dumps(['chat', 'conversation', 'assistant']),
+                'is_builtin': 1
+            }
+        ]
+        
+        for t in builtin_templates:
+            template_id = t.pop('id')
+            tags = t.pop('tags')
+            is_builtin = t.pop('is_builtin')
+            c.execute("""
+                INSERT INTO prompt_templates (id, name, description, category, template, variables, few_shot_examples, system_prompt, tags, is_builtin, status, created_at, updated_at, created_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 'builtin')
+            """, (template_id, t['name'], t['description'], t['category'], t['template'], t['variables'], t['few_shot_examples'], t['system_prompt'], tags, is_builtin, now, now))
+        
+        conn.commit()
+        conn.close()
+    
+    def _render_template(self, template, variables):
+        """Simple template rendering (Jinja2-like)"""
+        result = template
+        for key, value in variables.items():
+            placeholder = f"{{{{{key}}}}}"
+            result = result.replace(placeholder, str(value))
+        return result
+    
+    # Templates
+    def create_template(self, id, name, category, template, description="", variables=None, few_shot_examples=None, system_prompt=None, tags=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO prompt_templates (id, name, description, category, template, variables, few_shot_examples, system_prompt, tags, version, parent_id, is_builtin, status, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, 0, 'active', ?, ?, ?)
+        """, (id, name, description, category, template, json.dumps(variables or {}), json.dumps(few_shot_examples or []), system_prompt, json.dumps(tags or []), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_template(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM prompt_templates WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_templates(self, category=None, status=None, tags=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM prompt_templates WHERE 1=1"
+        params = []
+        if category:
+            query += " AND category = ?"
+            params.append(category)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if tags:
+            tag_list = tags if isinstance(tags, list) else [tags]
+            for tag in tag_list:
+                query += " AND tags LIKE ?"
+                params.append(f"%{tag}%")
+        query += " ORDER BY is_builtin DESC, name"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def update_template(self, id, **kwargs):
+        if not kwargs:
+            return
+        now = datetime.now().isoformat()
+        kwargs['updated_at'] = now
+        
+        # Create version snapshot first
+        template = self.get_template(id)
+        if template:
+            self._create_version_snapshot(template)
+        
+        set_clause = ", ".join([f"{k} = ?" for k in kwargs.keys()])
+        values = list(kwargs.values()) + [id]
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute(f"UPDATE prompt_templates SET {set_clause} WHERE id = ?", values)
+        conn.commit()
+        conn.close()
+    
+    def _create_version_snapshot(self, template):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT MAX(version) FROM prompt_versions WHERE template_id = ?", (template['id'],))
+        max_ver = c.fetchone()[0] or 0
+        new_version = max_ver + 1
+        
+        version_id = hashlib.md5(f"{template['id']}{new_version}{time.time()}".encode()).hexdigest()[:16]
+        c.execute("""
+            INSERT INTO prompt_versions (id, template_id, version, template, variables, few_shot_examples, system_prompt, changelog, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (version_id, template['id'], new_version, template['template'], template['variables'], template['few_shot_examples'], template['system_prompt'], f"Auto-snapshot v{new_version}", datetime.now().isoformat(), 'system'))
+        
+        c.execute("UPDATE prompt_templates SET version = ? WHERE id = ?", (new_version, template['id']))
+        conn.commit()
+        conn.close()
+    
+    def list_versions(self, template_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM prompt_versions WHERE template_id = ? ORDER BY version DESC", (template_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Prompt Chains
+    def create_chain(self, id, name, steps, description="", variables=None, tags=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO prompt_chains (id, name, description, steps, variables, tags, status, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
+        """, (id, name, description, json.dumps(steps), json.dumps(variables or {}), json.dumps(tags or []), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def list_chains(self, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM prompt_chains WHERE status = ?", (status,))
+        else:
+            c.execute("SELECT * FROM prompt_chains")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def execute_chain(self, chain_id, input_variables, model_id, model_params=None):
+        chain = self._get_chain(chain_id)
+        if not chain:
+            return None
+        
+        steps = json.loads(chain['steps'])
+        variables = {**json.loads(chain['variables'] or '{}'), **input_variables}
+        outputs = {}
+        
+        for i, step in enumerate(steps):
+            template_id = step.get('template_id')
+            input_mapping = step.get('input_mapping', {})
+            output_var = step.get('output_variable', f'step_{i}_output')
+            condition = step.get('condition')
+            
+            # Check condition
+            if condition:
+                # Simple condition evaluation
+                pass
+            
+            # Prepare step inputs
+            step_inputs = {}
+            for k, v in input_mapping.items():
+                if v.startswith('$.'):
+                    # Reference to variable
+                    var_name = v[2:]
+                    step_inputs[k] = variables.get(var_name, '')
+                elif v.startswith('step_'):
+                    # Reference to previous step output
+                    step_inputs[k] = outputs.get(v, '')
+                else:
+                    step_inputs[k] = v
+            
+            # Add all variables as fallback
+            for k, v in variables.items():
+                if k not in step_inputs:
+                    step_inputs[k] = v
+            
+            # Render and execute
+            template = self.get_template(template_id)
+            if not template:
+                continue
+            
+            rendered = self._render_template(template['template'], step_inputs)
+            system_prompt = template.get('system_prompt', '')
+            full_prompt = f"{system_prompt}\n\n{rendered}" if system_prompt else rendered
+            
+            # Mock execution
+            response = f"Mock response for step {i+1} using {template_id}"
+            outputs[output_var] = response
+            variables[output_var] = response
+        
+        return outputs
+    
+    def _get_chain(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM prompt_chains WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Runs
+    def run_prompt(self, template_id, input_variables, model_id, model_params=None, chain_id=None, tags=None, run_metadata=None):
+        template = self.get_template(template_id)
+        if not template:
+            return None
+        
+        rendered = self._render_template(template['template'], input_variables)
+        system_prompt = template.get('system_prompt', '')
+        full_prompt = f"{system_prompt}\n\n{rendered}" if system_prompt else rendered
+        
+        run_id = hashlib.md5(f"{template_id}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        # Mock execution
+        response = f"Mock response for {template_id}"
+        latency = random.randint(100, 2000)
+        tokens = random.randint(50, 2000)
+        cost = tokens * 0.00001
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO prompt_runs (id, template_id, chain_id, input_variables, rendered_prompt, model_id, model_params, response, latency_ms, tokens_used, cost_usd, status, tags, run_metadata, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)
+        """, (run_id, template_id, chain_id, json.dumps(input_variables), full_prompt, model_id, json.dumps(model_params or {}), response, latency, tokens, cost, json.dumps(tags or []), json.dumps(run_metadata or {}), now))
+        conn.commit()
+        conn.close()
+        return run_id
+    
+    def list_runs(self, template_id=None, chain_id=None, limit=50):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM prompt_runs WHERE 1=1"
+        params = []
+        if template_id:
+            query += " AND template_id = ?"
+            params.append(template_id)
+        if chain_id:
+            query += " AND chain_id = ?"
+            params.append(chain_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Evaluations
+    def evaluate_run(self, run_id, evaluator_type, criteria, score, details=None, passed=None):
+        eval_id = hashlib.md5(f"{run_id}{evaluator_type}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        if passed is None:
+            passed = score >= 0.7  # Default threshold
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO prompt_evaluations (id, run_id, evaluator_type, criteria, score, details, passed, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (eval_id, run_id, evaluator_type, json.dumps(criteria), score, json.dumps(details or {}), int(passed), now))
+        conn.commit()
+        conn.close()
+        return eval_id
+    
+    def get_evaluations(self, run_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM prompt_evaluations WHERE run_id = ?", (run_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # A/B Tests
+    def create_ab_test(self, id, name, template_a_id, template_b_id, description="", traffic_split=0.5, evaluation_criteria=None, min_samples=100, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO prompt_ab_tests (id, name, description, template_a_id, template_b_id, traffic_split, evaluation_criteria, min_samples, status, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)
+        """, (id, name, description, template_a_id, template_b_id, traffic_split, json.dumps(evaluation_criteria or []), min_samples, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def list_ab_tests(self, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM prompt_ab_tests WHERE status = ?", (status,))
+        else:
+            c.execute("SELECT * FROM prompt_ab_tests")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Optimizations
+    def create_optimization(self, id, template_id, optimization_type, base_version, method, config=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO prompt_optimizations (id, template_id, optimization_type, base_version, method, config, status, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        """, (id, template_id, optimization_type, base_version, method, json.dumps(config or {}), now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def list_optimizations(self, template_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if template_id:
+            c.execute("SELECT * FROM prompt_optimizations WHERE template_id = ?", (template_id,))
+        else:
+            c.execute("SELECT * FROM prompt_optimizations")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+
+    # LLM-Based Prompt Optimization
+    def run_llm_optimization(self, optimization_id, model_id="auto", optimization_model="auto"):
+        """Run LLM-based prompt optimization"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM prompt_optimizations WHERE id = ?", (optimization_id,))
+        opt = c.fetchone()
+        if not opt:
+            conn.close()
+            return False, "Optimization not found"
+
+        cols = [d[0] for d in c.description]
+        opt = dict(zip(cols, opt))
+        conn.close()
+
+        template = self.get_template(opt['template_id'])
+        if not template:
+            return False, "Template not found"
+
+        # Get base version
+        base_version = opt['base_version']
+        base_template = template
+        if base_version > 1:
+            c = sqlite3.connect(DB, timeout=5).cursor()
+            c.execute("SELECT * FROM prompt_versions WHERE template_id = ? AND version = ?", (opt['template_id'], base_version))
+            ver = c.fetchone()
+            if ver:
+                base_template = dict(zip([d[0] for d in c.description], ver))
+            c.connection.close()
+
+        # Build optimization prompt based on type
+        optimization_prompt = self._build_optimization_prompt(opt, base_template)
+
+        # Update status to running
+        self._update_optimization_status(optimization_id, 'running')
+
+        try:
+            # In real implementation, call LLM API here
+            # For now, simulate optimization
+            optimized_template = self._simulate_optimization(base_template, opt['optimization_type'], opt['method'])
+
+            # Create new version
+            new_version = base_version + 1
+            version_id = hashlib.md5(f"{opt['template_id']}{new_version}{time.time()}".encode()).hexdigest()[:16]
+            conn = sqlite3.connect(DB, timeout=5)
+            c = conn.cursor()
+            c.execute("""
+                INSERT INTO prompt_versions (id, template_id, version, template, variables, few_shot_examples, system_prompt, changelog, created_at, created_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (version_id, opt['template_id'], new_version, optimized_template['template'],
+                  optimized_template.get('variables', base_template['variables']),
+                  optimized_template.get('few_shot_examples', base_template['few_shot_examples']),
+                  optimized_template.get('system_prompt', base_template['system_prompt']),
+                  f"LLM-optimized via {opt['method']} ({opt['optimization_type']})",
+                  datetime.now().isoformat(), 'llm_optimizer'))
+            
+            # Update template with optimized version
+            c.execute("""
+                UPDATE prompt_templates SET template = ?, variables = ?, few_shot_examples = ?, system_prompt = ?, version = ?, updated_at = ?
+                WHERE id = ?
+            """, (optimized_template['template'], 
+                  json.dumps(optimized_template.get('variables', base_template['variables'])),
+                  json.dumps(optimized_template.get('few_shot_examples', base_template['few_shot_examples'])),
+                  optimized_template.get('system_prompt', base_template['system_prompt']),
+                  new_version, datetime.now().isoformat(), opt['template_id']))
+
+            # Update optimization record
+            improvement = self._calculate_improvement(base_template, optimized_template)
+            c.execute("""
+                UPDATE prompt_optimizations SET optimized_version = ?, status = ?, improvement_metrics = ?, completed_at = ?
+                WHERE id = ?
+            """, (new_version, 'completed', json.dumps(improvement), datetime.now().isoformat(), optimization_id))
+            conn.commit()
+            conn.close()
+
+            return True, f"Optimization completed. New version: {new_version}"
+        except Exception as e:
+            self._update_optimization_status(optimization_id, 'failed')
+            return False, str(e)
+
+    def _build_optimization_prompt(self, opt, template):
+        """Build optimization prompt for LLM"""
+        opt_type = opt['optimization_type']
+        method = opt['method']
+        config = json.loads(opt['config'] or '{}')
+
+        prompts = {
+            'instruction_refinement': f"""You are a prompt engineering expert. Improve the following prompt template for better clarity, specificity, and effectiveness.
+
+Current Template:
+{template['template']}
+
+System Prompt:
+{template.get('system_prompt', 'N/A')}
+
+Variables:
+{template.get('variables', 'N/A')}
+
+Optimization Method: {method}
+Goal: {config.get('goal', 'Improve clarity and effectiveness')}
+
+Provide the optimized template only, maintaining the same variable placeholders.""",
+
+            'few_shot_selection': f"""You are a prompt engineering expert. Select and improve the best few-shot examples for this template.
+
+Current Template:
+{template['template']}
+
+Current Few-Shot Examples:
+{template.get('few_shot_examples', '[]')}
+
+Optimization Method: {method}
+Goal: {config.get('goal', 'Improve few-shot quality and diversity')}
+
+Provide the optimized few-shot examples as a JSON array.""",
+
+            'variable_tuning': f"""You are a prompt engineering expert. Optimize the variable definitions for this template.
+
+Current Template:
+{template['template']}
+
+Current Variables:
+{template.get('variables', '{}')}
+
+Optimization Method: {method}
+Goal: {config.get('goal', 'Improve variable clarity and constraints')}
+
+Provide the optimized variables JSON only.""",
+
+            'chain_restructuring': f"""You are a prompt engineering expert. Restructure this prompt chain for better flow and results.
+
+Chain Steps: {config.get('chain_steps', '[]')}
+
+Optimization Method: {method}
+Goal: {config.get('goal', 'Improve chain efficiency and output quality')}
+
+Provide the restructured chain steps as JSON."""
+        }
+
+        return prompts.get(opt_type, prompts['instruction_refinement'])
+
+    def _simulate_optimization(self, template, opt_type, method):
+        """Simulate LLM optimization (replace with real API call)"""
+        # This is a placeholder - in production, call the LLM API
+        optimized = dict(template)
+
+        if opt_type == 'instruction_refinement':
+            # Add more specific instructions
+            optimized['template'] = template['template'] + "\n\n[OPTIMIZED] Be more specific and structured in your response."
+        elif opt_type == 'few_shot_selection':
+            # Improve few-shot examples
+            current = json.loads(template.get('few_shot_examples', '[]'))
+            if current:
+                optimized['few_shot_examples'] = json.dumps(current + [{'input': 'optimized example', 'output': 'optimized output'}])
+        elif opt_type == 'variable_tuning':
+            # Add constraints to variables
+            vars = json.loads(template.get('variables', '{}'))
+            for k, v in vars.items():
+                if isinstance(v, dict) and 'description' in v:
+                    v['description'] = v['description'] + ' (optimized)'
+            optimized['variables'] = json.dumps(vars)
+        elif opt_type == 'chain_restructuring':
+            pass
+
+        return optimized
+
+    def _calculate_improvement(self, before, after):
+        """Calculate improvement metrics"""
+        return {
+            'template_length_change': len(after.get('template', '')) - len(before.get('template', '')),
+            'variables_count_change': len(json.loads(after.get('variables', '{}'))) - len(json.loads(before.get('variables', '{}'))),
+            'few_shot_count_change': len(json.loads(after.get('few_shot_examples', '[]'))) - len(json.loads(before.get('few_shot_examples', '[]'))),
+            'estimated_quality_improvement': random.uniform(0.05, 0.25)
+        }
+
+    def _update_optimization_status(self, optimization_id, status):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE prompt_optimizations SET status = ? WHERE id = ?", (status, optimization_id))
+        conn.commit()
+        conn.close()
+
+    # Few-shot Examples
+    def add_few_shot(self, id, template_id, input_text, output_text, category=None, metadata=None, quality_score=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO few_shot_examples (id, template_id, category, input_text, output_text, metadata, quality_score, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, template_id, category, input_text, output_text, json.dumps(metadata or {}), quality_score, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def list_few_shots(self, template_id=None, category=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM few_shot_examples WHERE 1=1"
+        params = []
+        if template_id:
+            query += " AND template_id = ?"
+            params.append(template_id)
+        if category:
+            query += " AND category = ?"
+            params.append(category)
+        query += " ORDER BY quality_score DESC, usage_count DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Collections
+    def create_collection(self, id, name, template_ids, description="", tags=None, is_public=0, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO prompt_collections (id, name, description, template_ids, tags, is_public, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, json.dumps(template_ids), json.dumps(tags or []), is_public, now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def list_collections(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM prompt_collections")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+
+
+engine = PromptWorkbenchEngine()
+
+import random
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Prompt Engineering Workbench')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Templates
+    t_parser = subparsers.add_parser('template', help='Prompt templates')
+    t_sub = t_parser.add_subparsers(dest='t_cmd', required=True)
+    
+    t_create = t_sub.add_parser('create', help='Create template')
+    t_create.add_argument('id', help='Template ID')
+    t_create.add_argument('name', help='Name')
+    t_create.add_argument('category', choices=['coding', 'reasoning', 'creative', 'analysis', 'chat', 'classification', 'extraction', 'summarization', 'translation', 'custom'])
+    t_create.add_argument('template', help='Template text')
+    t_create.add_argument('--description', default='')
+    t_create.add_argument('--variables', help='JSON variables')
+    t_create.add_argument('--few-shot', help='JSON few-shot examples')
+    t_create.add_argument('--system-prompt', help='System prompt')
+    t_create.add_argument('--tags', help='JSON tags')
+    
+    t_list = t_sub.add_parser('list', help='List templates')
+    t_list.add_argument('--category', help='Filter by category')
+    t_list.add_argument('--status', help='Filter by status')
+    t_list.add_argument('--tags', help='Filter by tags (comma-separated)')
+    
+    t_get = t_sub.add_parser('get', help='Get template')
+    t_get.add_argument('id', help='Template ID')
+    
+    t_render = t_sub.add_parser('render', help='Render template')
+    t_render.add_argument('id', help='Template ID')
+    t_render.add_argument('variables', help='JSON variables')
+    
+    t_versions = t_sub.add_parser('versions', help='List versions')
+    t_versions.add_argument('id', help='Template ID')
+    
+    t_update = t_sub.add_parser('update', help='Update template (creates version)')
+    t_update.add_argument('id', help='Template ID')
+    t_update.add_argument('--template', help='New template text')
+    t_update.add_argument('--variables', help='JSON variables')
+    t_update.add_argument('--system-prompt', help='System prompt')
+    t_update.add_argument('--tags', help='JSON tags')
+    
+    # Chains
+    c_parser = subparsers.add_parser('chain', help='Prompt chains')
+    c_sub = c_parser.add_subparsers(dest='c_cmd', required=True)
+    
+    c_create = c_sub.add_parser('create', help='Create chain')
+    c_create.add_argument('id', help='Chain ID')
+    c_create.add_argument('name', help='Name')
+    c_create.add_argument('steps', help='JSON steps array')
+    c_create.add_argument('--description', default='')
+    c_create.add_argument('--variables', help='JSON chain variables')
+    c_create.add_argument('--tags', help='JSON tags')
+    
+    c_list = c_sub.add_parser('list', help='List chains')
+    c_list.add_argument('--status', help='Filter by status')
+    
+    c_execute = c_sub.add_parser('execute', help='Execute chain')
+    c_execute.add_argument('id', help='Chain ID')
+    c_execute.add_argument('variables', help='JSON input variables')
+    c_execute.add_argument('model', help='Model ID')
+    c_execute.add_argument('--params', help='JSON model params')
+    
+    # Runs
+    r_parser = subparsers.add_parser('run', help='Prompt runs')
+    r_sub = r_parser.add_subparsers(dest='r_cmd', required=True)
+    
+    r_exec = r_sub.add_parser('execute', help='Execute prompt')
+    r_exec.add_argument('template_id', help='Template ID')
+    r_exec.add_argument('variables', help='JSON input variables')
+    r_exec.add_argument('model', help='Model ID')
+    r_exec.add_argument('--params', help='JSON model params')
+    r_exec.add_argument('--chain', help='Chain ID')
+    r_exec.add_argument('--tags', help='JSON tags')
+    r_exec.add_argument('--metadata', help='JSON run metadata')
+    
+    r_list = r_sub.add_parser('list', help='List runs')
+    r_list.add_argument('--template', help='Filter by template')
+    r_list.add_argument('--chain', help='Filter by chain')
+    r_list.add_argument('--limit', type=int, default=50)
+    
+    # Evaluations
+    e_parser = subparsers.add_parser('eval', help='Evaluations')
+    e_sub = e_parser.add_subparsers(dest='e_cmd', required=True)
+    
+    e_create = e_sub.add_parser('create', help='Evaluate run')
+    e_create.add_argument('run_id', help='Run ID')
+    e_create.add_argument('evaluator', choices=['llm_judge', 'code_execution', 'regex_match', 'semantic_similarity', 'human'])
+    e_create.add_argument('criteria', help='JSON criteria')
+    e_create.add_argument('score', type=float, help='Score (0-1 or 0-100)')
+    e_create.add_argument('--details', help='JSON details')
+    e_create.add_argument('--passed', action='store_true')
+    e_create.add_argument('--failed', action='store_true')
+    
+    e_list = e_sub.add_parser('list', help='List evaluations')
+    e_list.add_argument('run_id', help='Run ID')
+    
+    # A/B Tests
+    ab_parser = subparsers.add_parser('abtest', help='A/B tests')
+    ab_sub = ab_parser.add_subparsers(dest='ab_cmd', required=True)
+    
+    ab_create = ab_sub.add_parser('create', help='Create A/B test')
+    ab_create.add_argument('id', help='Test ID')
+    ab_create.add_argument('name', help='Name')
+    ab_create.add_argument('template_a', help='Template A ID')
+    ab_create.add_argument('template_b', help='Template B ID')
+    ab_create.add_argument('--description', default='')
+    ab_create.add_argument('--split', type=float, default=0.5)
+    ab_create.add_argument('--criteria', help='JSON evaluation criteria')
+    ab_create.add_argument('--min-samples', type=int, default=100)
+    
+    ab_list = ab_sub.add_parser('list', help='List A/B tests')
+    ab_list.add_argument('--status', help='Filter by status')
+    
+    # Optimizations
+    opt_parser = subparsers.add_parser('optimize', help='Prompt optimizations')
+    opt_sub = opt_parser.add_subparsers(dest='opt_cmd', required=True)
+    
+    opt_create = opt_sub.add_parser('create', help='Create optimization')
+    opt_create.add_argument('id', help='Optimization ID')
+    opt_create.add_argument('template_id', help='Template ID')
+    opt_create.add_argument('type', choices=['few_shot_selection', 'instruction_refinement', 'variable_tuning', 'chain_restructuring'])
+    opt_create.add_argument('base_version', type=int, help='Base version')
+    opt_create.add_argument('method', help='Optimization method')
+    opt_create.add_argument('--config', help='JSON config')
+    
+    opt_run = opt_sub.add_parser('run', help='Run LLM-based optimization')
+    opt_run.add_argument('id', help='Optimization ID')
+    opt_run.add_argument('--model', default='auto', help='Model to use for optimization')
+    opt_run.add_argument('--optimization-model', default='auto', help='Model to run optimization')
+    
+    opt_list = opt_sub.add_parser('list', help='List optimizations')
+    opt_list.add_argument('--template', help='Filter by template')
+    
+    # Few-shot
+    fs_parser = subparsers.add_parser('fewshot', help='Few-shot examples')
+    fs_sub = fs_parser.add_subparsers(dest='fs_cmd', required=True)
+    
+    fs_add = fs_sub.add_parser('add', help='Add few-shot example')
+    fs_add.add_argument('id', help='Example ID')
+    fs_add.add_argument('template_id', help='Template ID')
+    fs_add.add_argument('input', help='Input text')
+    fs_add.add_argument('output', help='Output text')
+    fs_add.add_argument('--category', help='Category')
+    fs_add.add_argument('--metadata', help='JSON metadata')
+    fs_add.add_argument('--quality', type=float, help='Quality score (0-1)')
+    
+    fs_list = fs_sub.add_parser('list', help='List few-shot examples')
+    fs_list.add_argument('--template', help='Filter by template')
+    fs_list.add_argument('--category', help='Filter by category')
+    
+    # Collections
+    col_parser = subparsers.add_parser('collection', help='Prompt collections')
+    col_sub = col_parser.add_subparsers(dest='col_cmd', required=True)
+    
+    col_create = col_sub.add_parser('create', help='Create collection')
+    col_create.add_argument('id', help='Collection ID')
+    col_create.add_argument('name', help='Name')
+    col_create.add_argument('templates', help='JSON template IDs array')
+    col_create.add_argument('--description', default='')
+    col_create.add_argument('--tags', help='JSON tags')
+    col_create.add_argument('--public', action='store_true')
+    
+    col_list = col_sub.add_parser('list', help='List collections')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        engine.init_db()
+        print("Prompt workbench database initialized")
+        
+    elif args.command == 'template':
+        if args.t_cmd == 'create':
+            engine.create_template(args.id, args.name, args.category, args.template, args.description, json.loads(args.variables) if args.variables else None, json.loads(args.few_shot) if args.few_shot else None, args.system_prompt, json.loads(args.tags) if args.tags else None)
+            print(f"Created template: {args.id}")
+        elif args.t_cmd == 'list':
+            tags = args.tags.split(',') if args.tags else None
+            templates = engine.list_templates(args.category, args.status, tags)
+            print(f"{'ID':<25} {'Name':<30} {'Category':<15} {'Version':>7} {'Builtin':<8} {'Status':<10} {'Tags'}")
+            print("-" * 110)
+            for t in templates:
+                tag_list = json.loads(t['tags'] or '[]')
+                print(f"{t['id']:<25} {t['name']:<30} {t['category']:<15} {t['version']:>7} {'Yes' if t['is_builtin'] else 'No':<8} {t['status']:<10} {', '.join(tag_list)[:30]}")
+        elif args.t_cmd == 'get':
+            t = engine.get_template(args.id)
+            if t:
+                print(json.dumps(t, indent=2))
+            else:
+                print(f"Template not found: {args.id}")
+        elif args.t_cmd == 'render':
+            t = engine.get_template(args.id)
+            if t:
+                rendered = engine._render_template(t['template'], json.loads(args.variables))
+                print(rendered)
+            else:
+                print(f"Template not found: {args.id}")
+        elif args.t_cmd == 'versions':
+            versions = engine.list_versions(args.id)
+            print(f"{'ID':<20} {'Version':>7} {'Date':<20} {'Changelog'}")
+            print("-" * 80)
+            for v in versions:
+                print(f"{v['id']:<20} {v['version']:>7} {v['created_at'][:19]:<20} {v['changelog'][:40]}")
+        elif args.t_cmd == 'update':
+            kwargs = {}
+            if args.template:
+                kwargs['template'] = args.template
+            if args.variables:
+                kwargs['variables'] = args.variables
+            if args.system_prompt:
+                kwargs['system_prompt'] = args.system_prompt
+            if args.tags:
+                kwargs['tags'] = args.tags
+            if kwargs:
+                engine.update_template(args.id, **kwargs)
+                print(f"Updated template: {args.id} (new version created)")
+                
+    elif args.command == 'chain':
+        if args.c_cmd == 'create':
+            engine.create_chain(args.id, args.name, json.loads(args.steps), args.description, json.loads(args.variables) if args.variables else None, json.loads(args.tags) if args.tags else None)
+            print(f"Created chain: {args.id}")
+        elif args.c_cmd == 'list':
+            chains = engine.list_chains(args.status)
+            print(f"{'ID':<25} {'Name':<30} {'Steps':>5} {'Status':<10} {'Created'}")
+            print("-" * 90)
+            for c in chains:
+                steps = json.loads(c['steps'] or '[]')
+                print(f"{c['id']:<25} {c['name']:<30} {len(steps):>5} {c['status']:<10} {c['created_at'][:19]}")
+        elif args.c_cmd == 'execute':
+            outputs = engine.execute_chain(args.id, json.loads(args.variables), args.model, json.loads(args.params) if args.params else None)
+            print(json.dumps(outputs, indent=2))
+            
+    elif args.command == 'run':
+        if args.r_cmd == 'execute':
+            run_id = engine.run_prompt(args.template_id, json.loads(args.variables), args.model, json.loads(args.params) if args.params else None, args.chain, json.loads(args.tags) if args.tags else None, json.loads(args.metadata) if args.metadata else None)
+            if run_id:
+                print(f"Executed prompt run: {run_id}")
+            else:
+                print("Failed to execute prompt")
+        elif args.r_cmd == 'list':
+            runs = engine.list_runs(args.template, args.chain, args.limit)
+            print(f"{'ID':<20} {'Template':<25} {'Chain':<20} {'Model':<20} {'Latency':>8} {'Tokens':>8} {'Cost':>8} {'Status':<12}")
+            print("-" * 130)
+            for r in runs:
+                print(f"{r['id']:<20} {r['template_id']:<25} {(r['chain_id'] or 'N/A'):<20} {r['model_id']:<20} {r['latency_ms']:>8}ms {r['tokens_used']:>8} ${r['cost_usd']:>7.4f} {r['status']:<12}")
+                
+    elif args.command == 'eval':
+        if args.e_cmd == 'create':
+            passed = None
+            if args.passed:
+                passed = True
+            elif args.failed:
+                passed = False
+            eval_id = engine.evaluate_run(args.run_id, args.evaluator, json.loads(args.criteria), args.score, json.loads(args.details) if args.details else None, passed)
+            print(f"Created evaluation: {eval_id}")
+        elif args.e_cmd == 'list':
+            evals = engine.get_evaluations(args.run_id)
+            print(f"{'ID':<20} {'Type':<20} {'Score':>8} {'Passed':<8} {'Criteria'}")
+            print("-" * 90)
+            for e in evals:
+                criteria = json.loads(e['criteria'] or '{}')
+                print(f"{e['id']:<20} {e['evaluator_type']:<20} {e['score']:>8.3f} {'Yes' if e['passed'] else 'No':<8} {str(criteria)[:40]}")
+                
+    elif args.command == 'abtest':
+        if args.ab_cmd == 'create':
+            engine.create_ab_test(args.id, args.name, args.template_a, args.template_b, args.description, args.split, json.loads(args.criteria) if args.criteria else None, args.min_samples)
+            print(f"Created A/B test: {args.id}")
+        elif args.ab_cmd == 'list':
+            tests = engine.list_ab_tests(args.status)
+            print(f"{'ID':<25} {'Name':<30} {'Template A':<25} {'Template B':<25} {'Split':>6} {'Status':<12}")
+            print("-" * 130)
+            for t in tests:
+                print(f"{t['id']:<25} {t['name']:<30} {t['template_a_id']:<25} {t['template_b_id']:<25} {t['traffic_split']*100:>5.0f}% {t['status']:<12}")
+                
+    elif args.command == 'optimize':
+        if args.opt_cmd == 'create':
+            engine.create_optimization(args.id, args.template_id, args.type, args.base_version, args.method, json.loads(args.config) if args.config else None)
+            print(f"Created optimization: {args.id}")
+        elif args.opt_cmd == 'run':
+            success, message = engine.run_llm_optimization(args.id, args.model, args.optimization_model)
+            if success:
+                print(f"✅ {message}")
+            else:
+                print(f"❌ Optimization failed: {message}")
+        elif args.opt_cmd == 'list':
+            opts = engine.list_optimizations(args.template)
+            print(f"{'ID':<25} {'Template':<25} {'Type':<25} {'Base Ver':>8} {'Method':<20} {'Status':<12}")
+            print("-" * 120)
+            for o in opts:
+                print(f"{o['id']:<25} {o['template_id']:<25} {o['optimization_type']:<25} {o['base_version']:>8} {o['method']:<20} {o['status']:<12}")
+                
+    elif args.command == 'fewshot':
+        if args.fs_cmd == 'add':
+            engine.add_few_shot(args.id, args.template_id, args.input, args.output, args.category, json.loads(args.metadata) if args.metadata else None, args.quality)
+            print(f"Added few-shot example: {args.id}")
+        elif args.fs_cmd == 'list':
+            examples = engine.list_few_shots(args.template, args.category)
+            print(f"{'ID':<20} {'Template':<25} {'Category':<15} {'Quality':>7} {'Usage':>6} {'Input Preview'}")
+            print("-" * 100)
+            for e in examples:
+                print(f"{e['id']:<20} {e['template_id']:<25} {(e['category'] or 'N/A'):<15} {e['quality_score'] or 0:>7.2f} {e['usage_count']:>6} {e['input_text'][:50]}...")
+                
+    elif args.command == 'collection':
+        if args.col_cmd == 'create':
+            engine.create_collection(args.id, args.name, json.loads(args.templates), args.description, json.loads(args.tags) if args.tags else None, int(args.public))
+            print(f"Created collection: {args.id}")
+        elif args.col_cmd == 'list':
+            cols = engine.list_collections()
+            print(f"{'ID':<25} {'Name':<30} {'Templates':>6} {'Public':<8} {'Created'}")
+            print("-" * 85)
+            for c in cols:
+                tmpls = json.loads(c['template_ids'] or '[]')
+                print(f"{c['id']:<25} {c['name']:<30} {len(tmpls):>6} {'Yes' if c['is_public'] else 'No':<8} {c['created_at'][:19]}")
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# freellmapi-model-select - Interactive model selector for FreeLLMAPI
+
+import subprocess
+import json
+import sys
+import os
+
+GATEWAY = "http://localhost:3001"
+KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+def fetch_models():
+    """Fetch available models from gateway"""
+    try:
+        result = subprocess.run(
+            ["curl", "-sf", "-H", f"Authorization: Bearer {KEY}", f"{GATEWAY}/v1/models"],
+            capture_output=True, text=True, timeout=10
+        )
+        data = json.loads(result.stdout)
+        return data.get("data", [])
+    except Exception as e:
+        print(f"Error fetching models: {e}")
+        return []
+
+def filter_models(models, task=None, tools=None, vision=None, reasoning=None, fast=None, min_context=None):
+    """Filter models based on criteria"""
+    filtered = []
+    for m in models:
+        if not m.get("available", False):
+            continue
+        
+        params = m.get("supported_parameters", []) or []
+        
+        if tools and "tools" not in params:
+            continue
+        if vision and "vision" not in params and "vision" not in m.get("id", "").lower() and "vl" not in m.get("id", "").lower():
+            continue
+        if reasoning and not any(kw in m.get("id", "").lower() for kw in ["reasoning", "nemotron", "o1", "r1", "glm-5"]):
+            continue
+        if fast and not any(kw in m.get("id", "").lower() for kw in ["flash", "mini", "nano", "small", "20b"]):
+            continue
+        if min_context:
+            ctx = m.get("context_window", 0)
+            if ctx < min_context:
+                continue
+        
+        filtered.append(m)
+    return filtered
+
+def print_models(models, limit=20):
+    """Print models in a nice table"""
+    if not models:
+        print("No models found matching criteria")
+        return
+    
+    print(f"{'#':<3} {'Model ID':<45} {'Platform':<20} {'Context':<8} {'Tools':<6} {'Vision':<6} {'Reasoning':<10}")
+    print("-" * 110)
+    
+    for i, m in enumerate(models[:limit], 1):
+        params = m.get("supported_parameters", []) or []
+        has_tools = "✓" if "tools" in params else "✗"
+        has_vision = "✓" if "vision" in params or "vision" in m.get("id", "").lower() or "vl" in m.get("id", "").lower() else "✗"
+        is_reasoning = "✓" if any(kw in m.get("id", "").lower() for kw in ["reasoning", "nemotron", "o1", "r1", "glm-5"]) else "✗"
+        ctx = m.get("context_window", 0)
+        ctx_str = f"{ctx//1000}k" if ctx else "?"
+        
+        print(f"{i:<3} {m.get('id', '')[:44]:<45} {m.get('owned_by', '?')[:19]:<20} {ctx_str:<8} {has_tools:<6} {has_vision:<6} {is_reasoning:<10}")
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="FreeLLMAPI Model Selector")
+    parser.add_argument("--task", choices=["coding", "reasoning", "vision", "fast", "long_context"], help="Task type")
+    parser.add_argument("--tools", action="store_true", help="Require tools support")
+    parser.add_argument("--vision", action="store_true", help="Require vision support")
+    parser.add_argument("--reasoning", action="store_true", help="Require reasoning capability")
+    parser.add_argument("--fast", action="store_true", help="Prefer fast models")
+    parser.add_argument("--min-context", type=int, help="Minimum context window (tokens)")
+    parser.add_argument("--limit", type=int, default=20, help="Max results to show")
+    parser.add_argument("--json", action="store_true", help="Output as JSON")
+    
+    args = parser.parse_args()
+    
+    models = fetch_models()
+    if not models:
+        print("No models available")
+        sys.exit(1)
+    
+    filtered = filter_models(
+        models,
+        task=args.task,
+        tools=args.tools,
+        vision=args.vision,
+        reasoning=args.reasoning,
+        fast=args.fast,
+        min_context=args.min_context
+    )
+    
+    if args.json:
+        print(json.dumps(filtered, indent=2))
+    else:
+        print(f"Found {len(filtered)} matching models (showing up to {args.limit}):\n")
+        print_models(filtered, args.limit)
+        
+        if filtered:
+            print(f"\nTop pick: {filtered[0]['id']} ({filtered[0].get('owned_by', '?')})")
+            print(f"Run: freellmapi-test-model {filtered[0]['id']}")
+
+if __name__ == "__main__":
+    main()

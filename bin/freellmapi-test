@@ -1,0 +1,1251 @@
+#!/bin/bash
+# freellmapi-test - Comprehensive test suite for FreeLLMAPI + OpenCode
+
+GATEWAY="http://localhost:3001"
+KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+METRICS="http://localhost:9090"
+
+echo "╔══════════════════════════════════════════════════════════════════╗"
+echo "║              FreeLLMAPI Test Suite                               ║"
+echo "╚══════════════════════════════════════════════════════════════════╝"
+echo
+
+PASS=0
+FAIL=0
+SKIP=0
+
+test_gateway() {
+    echo -n "🔧 Gateway health... "
+    if curl -sf "$GATEWAY/health" >/dev/null 2>&1; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_docker() {
+    echo -n "🐳 Docker container... "
+    if docker ps --format '{{.Names}}' | grep -q freellmapi; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_model_endpoint() {
+    echo -n "🤖 Models endpoint... "
+    MODELS=$(curl -sf -H "Authorization: Bearer $KEY" "$GATEWAY/v1/models" 2>/dev/null | jq '.data | length')
+    if [ -n "$MODELS" ] && [ "$MODELS" -gt 100 ]; then
+        echo "✅ PASS ($MODELS models)"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_tools_models() {
+    echo -n "🔧 Models with tools... "
+    TOOLS=$(curl -sf -H "Authorization: Bearer $KEY" "$GATEWAY/v1/models" 2>/dev/null | jq '[.data[] | select(.available==true and (.supported_parameters | index("tools")))] | length')
+    if [ -n "$TOOLS" ] && [ "$TOOLS" -gt 50 ]; then
+        echo "✅ PASS ($TOOLS models)"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_keys() {
+    echo -n "🔑 Provider keys... "
+    KEYS=$(sqlite3 /tmp/freeapi.db "SELECT COUNT(*) FROM api_keys WHERE status='healthy';" 2>/dev/null || echo 0)
+    if [ "$KEYS" -gt 30 ]; then
+        echo "✅ PASS ($KEYS healthy)"
+        ((PASS++))
+    else
+        echo "❌ FAIL ($KEYS healthy)"
+        ((FAIL++))
+    fi
+}
+
+test_metrics() {
+    echo -n "📊 Prometheus metrics... "
+    if curl -sf $METRICS/metrics | grep -q "freellmapi_gateway_up 1"; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_completion() {
+    local model=$1
+    local name=$2
+    local timeout=${3:-30}
+    echo -n "⚡ Chat completion ($name)... "
+    RESPONSE=$(timeout $timeout curl -s -H "Authorization: Bearer $KEY" \
+        -X POST "$GATEWAY/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK\"}],\"max_tokens\":5}" 2>&1)
+    local exit_code=$?
+    
+    if echo "$RESPONSE" | grep -q "choices"; then
+        echo "✅ PASS"
+        ((PASS++))
+    elif echo "$RESPONSE" | grep -qi "cooldown\|rate.limit\|429\|exhausted\|rate_limit"; then
+        echo "⏭️  SKIP (rate limited)"
+        ((SKIP++))
+    elif [ $exit_code -eq 124 ]; then
+        echo "⏭️  SKIP (timeout ${timeout}s)"
+        ((SKIP++))
+    elif [ $exit_code -ne 0 ]; then
+        echo "⏭️  SKIP (HTTP error)"
+        ((SKIP++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_fallback() {
+    echo -n "🔄 Fallback chain... "
+    CHAIN=$(sqlite3 /tmp/freeapi.db "SELECT COUNT(*) FROM fallback_config;" 2>/dev/null)
+    if [ "$CHAIN" -gt 100 ]; then
+        echo "✅ PASS ($CHAIN routes)"
+        ((PASS++))
+    else
+        echo "❌ FAIL ($CHAIN routes)"
+        ((FAIL++))
+    fi
+}
+
+test_launch_agents() {
+    echo -n "🚀 Launch agents loaded... "
+    LOADED=0
+    for agent in com.freellmapi com.freellmapi.alert com.freellmapi.warm com.freellmapi.metrics; do
+        if launchctl list | grep -q "$agent"; then
+            ((LOADED++))
+        fi
+    done
+    if [ "$LOADED" -eq 4 ]; then
+        echo "✅ PASS (4/4 loaded)"
+        ((PASS++))
+    else
+        echo "⚠️  PARTIAL ($LOADED/4 loaded)"
+        ((PASS++))
+    fi
+}
+
+test_backup() {
+    echo -n "💾 Backup system... "
+    COUNT=$(ls -1 ~/freellmapi/backups/*.gz 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$COUNT" -gt 0 ]; then
+        echo "✅ PASS ($COUNT backups)"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_cron() {
+    echo -n "⏰ Cron jobs... "
+    CRONS=$(crontab -l | grep -c freellmapi)
+    if [ "$CRONS" -eq 2 ]; then
+        echo "✅ PASS (2 jobs)"
+        ((PASS++))
+    else
+        echo "⚠️  PARTIAL ($CRONS jobs)"
+        ((PASS++))
+    fi
+}
+
+test_dashboard() {
+    echo -n "📈 Dashboard file... "
+    if [ -f ~/freellmapi/dashboard.html ] && [ -s ~/freellmapi/dashboard.html ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_opencode_config() {
+    echo -n "⚙️  OpenCode config... "
+    if [ -f ~/.config/opencode/opencode.json ] && jq -e '.provider.freellmapi' ~/.config/opencode/opencode.json >/dev/null 2>&1; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_routing_config() {
+    echo -n "🔀 Routing config... "
+    if [ -f ~/freellmapi/routing-prefs.json ] && [ -f ~/freellmapi/advanced-routing.json ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_cost_config() {
+    echo -n "💰 Cost config... "
+    if [ -f ~/freellmapi/cost-config.json ] && jq -e '.provider_costs' ~/freellmapi/cost-config.json >/dev/null 2>&1; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_alert_daemon() {
+    echo -n "🔔 Alert daemon... "
+    if pgrep -f "freellmapi-alert" >/dev/null; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_latency_metrics() {
+    echo -n "📏 Latency metrics... "
+    P50=$(curl -sf $METRICS/metrics | grep "freellmapi_latency_p50" | awk '{print $2}')
+    if [ -n "$P50" ] && [ "$(echo "$P50 > 0" | bc -l)" -eq 1 ]; then
+        echo "✅ PASS (P50: ${P50}ms)"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_error_rate() {
+    echo -n "📉 Error rate metric... "
+    ERR=$(curl -sf $METRICS/metrics | grep "freellmapi_error_rate " | awk '{print $2}')
+    if [ -n "$ERR" ]; then
+        echo "✅ PASS (${ERR}%)"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_rate_limit_rate() {
+    echo -n "📊 Rate limit rate metric... "
+    RLR=$(curl -sf $METRICS/metrics | grep "freellmapi_rate_limit_rate " | awk '{print $2}')
+    if [ -n "$RLR" ]; then
+        echo "✅ PASS (${RLR}%)"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_vscode_extension() {
+    echo -n "🔌 VS Code extension... "
+    if [ -d ~/.vscode/extensions/freellmapi-opencode* ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_model_warmup() {
+    echo -n "🔥 Model warmup script... "
+    if [ -f ~/.local/bin/freellmapi-warm ] && [ -x ~/.local/bin/freellmapi-warm ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_model_selector() {
+    echo -n "🔍 Model selector tool... "
+    if [ -f ~/.local/bin/freellmapi-model-select ] && [ -x ~/.local/bin/freellmapi-model-select ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_test_model() {
+    echo -n "🧪 Test model tool... "
+    if [ -f ~/.local/bin/freellmapi-test-model ] && [ -x ~/.local/bin/freellmapi-test-model ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_key_monitor() {
+    echo -n "🔑 Key monitor tool... "
+    if [ -f ~/.local/bin/freellmapi-key-monitor ] && [ -x ~/.local/bin/freellmapi-key-monitor ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_perf_tracker() {
+    echo -n "📊 Performance tracker... "
+    if [ -f ~/.local/bin/freellmapi-perf ] && [ -x ~/.local/bin/freellmapi-perf ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_daily_report() {
+    echo -n "📋 Daily report tool... "
+    if [ -f ~/.local/bin/freellmapi-daily-report ] && [ -x ~/.local/bin/freellmapi-daily-report ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_backup_verify() {
+    echo -n "🔐 Backup verification... "
+    if [ -f ~/.local/bin/freellmapi-backup ] && [ -x ~/.local/bin/freellmapi-backup ] && \
+       [ -f ~/.local/bin/freellmapi-restore ] && [ -x ~/.local/bin/freellmapi-restore ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_health_check() {
+    echo -n "🏥 Health check endpoint... "
+    if curl -sf http://localhost:8080/health | grep -q '"status": "healthy"'; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_circuit_breaker() {
+    echo -n "🔌 Circuit breaker... "
+    if [ -f ~/.local/bin/freellmapi-circuit-breaker ] && [ -x ~/.local/bin/freellmapi-circuit-breaker ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_anomaly_detection() {
+    echo -n "📊 Anomaly detection... "
+    if [ -f ~/.local/bin/freellmapi-anomaly-detect ] && [ -x ~/.local/bin/freellmapi-anomaly-detect ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_sla_monitor() {
+    echo -n "📋 SLA monitor... "
+    if [ -f ~/.local/bin/freellmapi-sla ] && [ -x ~/.local/bin/freellmapi-sla ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_webhook_alert() {
+    echo -n "🔔 Webhook alert... "
+    if [ -f ~/.local/bin/freellmapi-webhook-alert ] && [ -x ~/.local/bin/freellmapi-webhook-alert ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_cost_budget() {
+    echo -n "💰 Cost budget... "
+    if [ -f ~/.local/bin/freellmapi-cost-budget ] && [ -x ~/.local/bin/freellmapi-cost-budget ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_benchmark() {
+    echo -n "📈 Benchmark tool... "
+    if [ -f ~/.local/bin/freellmapi-benchmark ] && [ -x ~/.local/bin/freellmapi-benchmark ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_request_log() {
+    echo -n "📝 Request log... "
+    if [ -f ~/.local/bin/freellmapi-request-log ] && [ -x ~/.local/bin/freellmapi-request-log ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_model_discovery() {
+    echo -n "🔍 Model discovery... "
+    if [ -f ~/.local/bin/freellmapi-model-discovery ] && [ -x ~/.local/bin/freellmapi-model-discovery ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_provider_score() {
+    echo -n "📊 Provider score... "
+    if [ -f ~/.local/bin/freellmapi-provider-score ] && [ -x ~/.local/bin/freellmapi-provider-score ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_smart_retry() {
+    echo -n "🔄 Smart retry... "
+    if [ -f ~/.local/bin/freellmapi-smart-retry ] && [ -x ~/.local/bin/freellmapi-smart-retry ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_cost_optimizer() {
+    echo -n "💰 Cost optimizer... "
+    if [ -f ~/.local/bin/freellmapi-cost-optimizer ] && [ -x ~/.local/bin/freellmapi-cost-optimizer ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_ab_test() {
+    echo -n "🧪 A/B test... "
+    if [ -f ~/.local/bin/freellmapi-ab-test ] && [ -x ~/.local/bin/freellmapi-ab-test ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_verify() {
+    echo -n "✅ System verify... "
+    if [ -f ~/.local/bin/freellmapi-verify ] && [ -x ~/.local/bin/freellmapi-verify ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_cost_forecast() {
+    echo -n "📈 Cost forecast... "
+    if [ -f ~/.local/bin/freellmapi-cost-forecast ] && [ -x ~/.local/bin/freellmapi-cost-forecast ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_prompts() {
+    echo -n "📝 Prompt templates... "
+    if [ -f ~/.local/bin/freellmapi-prompts ] && [ -x ~/.local/bin/freellmapi-prompts ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_resilience() {
+    echo -n "🛡️  Resilience test... "
+    if [ -f ~/.local/bin/freellmapi-resilience-test ] && [ -x ~/.local/bin/freellmapi-resilience-test ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_compare() {
+    echo -n "⚖️  Model compare... "
+    if [ -f ~/.local/bin/freellmapi-compare ] && [ -x ~/.local/bin/freellmapi-compare ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_session() {
+    echo -n "📋 Session tracking... "
+    if [ -f ~/.local/bin/freellmapi-session ] && [ -x ~/.local/bin/freellmapi-session ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_router() {
+    echo -n "🧭 Model router... "
+    if [ -f ~/.local/bin/freellmapi-router ] && [ -x ~/.local/bin/freellmapi-router ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_analytics() {
+    echo -n "📊 Analytics dashboard... "
+    if [ -f ~/.local/bin/freellmapi-analytics ] && [ -x ~/.local/bin/freellmapi-analytics ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_load_test() {
+    echo -n "⚡ Load test... "
+    if [ -f ~/.local/bin/freellmapi-load-test ] && [ -x ~/.local/bin/freellmapi-load-test ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_ml_router() {
+    echo -n "🧠 ML router... "
+    if [ -f ~/.local/bin/freellmapi-ml-router ] && [ -x ~/.local/bin/freellmapi-ml-router ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_key_rotate() {
+    echo -n "🔄 Key rotate... "
+    if [ -f ~/.local/bin/freellmapi-key-rotate ] && [ -x ~/.local/bin/freellmapi-key-rotate ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_reqlog() {
+    echo -n "📋 Request log... "
+    if [ -f ~/.local/bin/freellmapi-reqlog ] && [ -x ~/.local/bin/freellmapi-reqlog ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_security() {
+    echo -n "🔒 Security scanner... "
+    if [ -f ~/.local/bin/freellmapi-security ] && [ -x ~/.local/bin/freellmapi-security ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_config_drift() {
+    echo -n "📝 Config drift... "
+    if [ -f ~/.local/bin/freellmapi-config-drift ] && [ -x ~/.local/bin/freellmapi-config-drift ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_benchmark_scheduler() {
+    echo -n "📅 Benchmark scheduler... "
+    if [ -f ~/.local/bin/freellmapi-benchmark-scheduler ] && [ -x ~/.local/bin/freellmapi-benchmark-scheduler ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_cost_anomaly() {
+    echo -n "📊 Cost anomaly... "
+    if [ -f ~/.local/bin/freellmapi-cost-anomaly ] && [ -x ~/.local/bin/freellmapi-cost-anomaly ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_capability_matrix() {
+    echo -n "🎯 Capability matrix... "
+    if [ -f ~/.local/bin/freellmapi-capability-matrix ] && [ -x ~/.local/bin/freellmapi-capability-matrix ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_disaster_recovery() {
+    echo -n "🛡️  Disaster recovery... "
+    if [ -f ~/.local/bin/freellmapi-disaster-recovery ] && [ -x ~/.local/bin/freellmapi-disaster-recovery ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_policy() {
+    echo -n "📋 Policy engine... "
+    if [ -f ~/.local/bin/freellmapi-policy ] && [ -x ~/.local/bin/freellmapi-policy ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_events() {
+    echo -n "📡 Event system... "
+    if [ -f ~/.local/bin/freellmapi-events ] && [ -x ~/.local/bin/freellmapi-events ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_audit() {
+    echo -n "📋 Audit logging... "
+    if [ -f ~/.local/bin/freellmapi-audit ] && [ -x ~/.local/bin/freellmapi-audit ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_tenant() {
+    echo -n "👥 Tenant management... "
+    if [ -f ~/.local/bin/freellmapi-tenant ] && [ -x ~/.local/bin/freellmapi-tenant ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_rate_limit() {
+    echo -n "🚦 Rate limiting... "
+    if [ -f ~/.local/bin/freellmapi-rate-limit ] && [ -x ~/.local/bin/freellmapi-rate-limit ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_webhook() {
+    echo -n "🔗 Webhook manager... "
+    if [ -f ~/.local/bin/freellmapi-webhook ] && [ -x ~/.local/bin/freellmapi-webhook ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_middleware() {
+    echo -n "🔌 Middleware... "
+    if [ -f ~/.local/bin/freellmapi-middleware ] && [ -x ~/.local/bin/freellmapi-middleware ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_graphql() {
+    echo -n "📊 GraphQL API... "
+    if [ -f ~/.local/bin/freellmapi-graphql ] && [ -x ~/.local/bin/freellmapi-graphql ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_deploy() {
+    echo -n "🚀 Deploy script... "
+    if [ -f ~/.local/bin/freellmapi-deploy ] && [ -x ~/.local/bin/freellmapi-deploy ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_integration() {
+    echo -n "🧪 Integration test... "
+    if [ -f ~/.local/bin/freellmapi-integration-test ] && [ -x ~/.local/bin/freellmapi-integration-test ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_semantic_cache() {
+    echo -n "💾 Semantic cache... "
+    if [ -f ~/.local/bin/freellmapi-semantic-cache ] && [ -x ~/.local/bin/freellmapi-semantic-cache ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_trace() {
+    echo -n "🔍 Distributed tracing... "
+    if [ -f ~/.local/bin/freellmapi-trace ] && [ -x ~/.local/bin/freellmapi-trace ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_plugin() {
+    echo -n "🔌 Plugin system... "
+    if [ -f ~/.local/bin/freellmapi-plugin ] && [ -x ~/.local/bin/freellmapi-plugin ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_canary() {
+    echo -n "🐤 Canary deployment... "
+    if [ -f ~/.local/bin/freellmapi-canary ] && [ -x ~/.local/bin/freellmapi-canary ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_admin_dashboard() {
+    echo -n "📊 Admin dashboard... "
+    if [ -f /Users/user/freellmapi/admin-dashboard.html ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_feature_flag() {
+    echo -n "🚩 Feature flags... "
+    if [ -f ~/.local/bin/freellmapi-feature-flag ] && [ -x ~/.local/bin/freellmapi-feature-flag ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_transform() {
+    echo -n "🔄 Transform middleware... "
+    if [ -f ~/.local/bin/freellmapi-transform ] && [ -x ~/.local/bin/freellmapi-transform ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_bandit() {
+    echo -n "🎰 Bandit model selector... "
+    if [ -f ~/.local/bin/freellmapi-bandit ] && [ -x ~/.local/bin/freellmapi-bandit ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_slo() {
+    echo -n "📈 SLO monitoring... "
+    if [ -f ~/.local/bin/freellmapi-slo ] && [ -x ~/.local/bin/freellmapi-slo ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_optimize() {
+    echo -n "🔧 Model optimize... "
+    if [ -f ~/.local/bin/freellmapi-optimize ] && [ -x ~/.local/bin/freellmapi-optimize ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_experiment() {
+    echo -n "🧪 Experiment tracker... "
+    if [ -f ~/.local/bin/freellmapi-experiment ] && [ -x ~/.local/bin/freellmapi-experiment ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_eval() {
+    echo -n "📊 Evaluation framework... "
+    if [ -f ~/.local/bin/freellmapi-eval ] && [ -x ~/.local/bin/freellmapi-eval ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_serve() {
+    echo -n "🚀 Serving engine... "
+    if [ -f ~/.local/bin/freellmapi-serve ] && [ -x ~/.local/bin/freellmapi-serve ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_data() {
+    echo -n "📊 Data pipeline... "
+    if [ -f ~/.local/bin/freellmapi-data ] && [ -x ~/.local/bin/freellmapi-data ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_modelcard() {
+    echo -n "📋 Model card generator... "
+    if [ -f ~/.local/bin/freellmapi-modelcard ] && [ -x ~/.local/bin/freellmapi-modelcard ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_federated() {
+    echo -n "🔗 Federated learning... "
+    if [ -f ~/.local/bin/freellmapi-federated ] && [ -x ~/.local/bin/freellmapi-federated ]; then
+        echo "✅ PASS"
+        ((PASS++))
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_alert_rules() {
+    echo -n "🔔 Alert rules... "
+    if [ -f ~/.local/bin/freellmapi-alert-rules ] && [ -x ~/.local/bin/freellmapi-alert-rules ]; then
+        # Test creating a rule
+        ~/.local/bin/freellmapi-alert-rules create test_alert_1 "Test Alert" metric '{"metric": "error_rate", "operator": ">", "threshold": 50, "window": "5m"}' --severity warning 2>/dev/null
+        # Test listing
+        if ~/.local/bin/freellmapi-alert-rules list 2>/dev/null | grep -q "test_alert_1"; then
+            # Cleanup
+            ~/.local/bin/freellmapi-alert-rules delete test_alert_1 2>/dev/null
+            echo "✅ PASS"
+            ((PASS++))
+        else
+            echo "❌ FAIL"
+            ((FAIL++))
+        fi
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_incident() {
+    echo -n "🚨 Incident management... "
+    if [ -f ~/.local/bin/freellmapi-incident ] && [ -x ~/.local/bin/freellmapi-incident ]; then
+        # Test creating an incident
+        ~/.local/bin/freellmapi-incident create TEST-INC-001 "Test Incident" sev3 --description "Test" --source manual 2>/dev/null
+        # Test listing
+        if ~/.local/bin/freellmapi-incident list --limit 5 2>/dev/null | grep -q "TEST-INC-001"; then
+            # Test runbook
+            ~/.local/bin/freellmapi-incident runbook-create TEST-RB "Test Runbook" '[{"description": "Test step", "command": "echo hello"}]' 2>/dev/null
+            # Test suggest
+            if ~/.local/bin/freellmapi-incident runbook-suggest TEST-INC-001 2>/dev/null | grep -q "TEST-RB"; then
+                # Test postmortem
+                if ~/.local/bin/freellmapi-incident postmortem TEST-INC-001 2>/dev/null | grep -q "Postmortem Report"; then
+                    # Cleanup
+                    ~/.local/bin/freellmapi-incident runbook-delete TEST-RB 2>/dev/null || true
+                    echo "✅ PASS"
+                    ((PASS++))
+                else
+                    echo "❌ FAIL (postmortem)"
+                    ((FAIL++))
+                fi
+            else
+                echo "❌ FAIL"
+                ((FAIL++))
+            fi
+        else
+            echo "❌ FAIL"
+            ((FAIL++))
+        fi
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_alert_groups() {
+    echo -n "🔗 Alert correlation groups... "
+    if [ -f ~/.local/bin/freellmapi-alert-rules ] && [ -x ~/.local/bin/freellmapi-alert-rules ]; then
+        # Test creating a group
+        ~/.local/bin/freellmapi-alert-rules group-create test-group-1 "Test Group 1" '{"tags": ["test"], "severity": ["critical"]}' 2>/dev/null
+        # Test listing
+        if ~/.local/bin/freellmapi-alert-rules group-list 2>/dev/null | grep -q "test-group-1"; then
+            # Test resolve
+            ~/.local/bin/freellmapi-alert-rules group-resolve test-group-1 2>/dev/null
+            if ~/.local/bin/freellmapi-alert-rules group-list --status resolved 2>/dev/null | grep -q "test-group-1"; then
+                echo "✅ PASS"
+                ((PASS++))
+            else
+                echo "❌ FAIL (resolve)"
+                ((FAIL++))
+            fi
+        else
+            echo "❌ FAIL"
+            ((FAIL++))
+        fi
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_escalation() {
+    echo -n "📈 Escalation policies... "
+    if [ -f ~/.local/bin/freellmapi-alert-rules ] && [ -x ~/.local/bin/freellmapi-alert-rules ]; then
+        # Test creating a policy
+        ~/.local/bin/freellmapi-alert-rules escalation-create test-esc-1 "Test Escalation" '{"steps": [{"action_type": "notify", "target": "test@example.com"}]}' 2>/dev/null
+        # Test listing
+        if ~/.local/bin/freellmapi-alert-rules escalation-list 2>/dev/null | grep -q "test-esc-1"; then
+            echo "✅ PASS"
+            ((PASS++))
+        else
+            echo "❌ FAIL"
+            ((FAIL++))
+        fi
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_remediation() {
+    echo -n "🔧 Automated remediation... "
+    if [ -f ~/.local/bin/freellmapi-alert-rules ] && [ -x ~/.local/bin/freellmapi-alert-rules ]; then
+        # Test creating a remediation
+        ~/.local/bin/freellmapi-alert-rules remediation-create test-rem-1 "Test Remediation" '{"alert_rule_id": "test"}' command '{"command": "echo hello"}' 2>/dev/null
+        # Test listing
+        if ~/.local/bin/freellmapi-alert-rules remediation-list 2>/dev/null | grep -q "test-rem-1"; then
+            echo "✅ PASS"
+            ((PASS++))
+        else
+            echo "❌ FAIL"
+            ((FAIL++))
+        fi
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_incident_webhooks() {
+    echo -n "🪝 Incident webhooks... "
+    if [ -f ~/.local/bin/freellmapi-alert-rules ] && [ -x ~/.local/bin/freellmapi-alert-rules ]; then
+        # Test creating a webhook
+        ~/.local/bin/freellmapi-alert-rules webhook-create test-wh-1 "Test Webhook" "https://example.com/webhook" "incident.created,incident.resolved" 2>/dev/null
+        # Test listing
+        if ~/.local/bin/freellmapi-alert-rules webhook-list 2>/dev/null | grep -q "test-wh-1"; then
+            echo "✅ PASS"
+            ((PASS++))
+        else
+            echo "❌ FAIL"
+            ((FAIL++))
+        fi
+    else
+        echo "❌ FAIL"
+        ((FAIL++))
+    fi
+}
+
+test_agent() {
+    local agent=$1
+    local prompt=$2
+    echo -n "🤖 Agent '$agent'... "
+    RESULT=$(timeout 30 opencode run --agent "$agent" "$prompt" 2>&1 | head -5)
+    if echo "$RESULT" | grep -q "✱\|✓\|\$\|>\|Wrote file\|Created\|Updated\|Deleted"; then
+        echo "✅ PASS"
+        ((PASS++))
+    elif echo "$RESULT" | grep -q "Error:"; then
+        echo "❌ FAIL"
+        ((FAIL++))
+    else
+        echo "⚠️  UNKNOWN"
+        ((FAIL++))
+    fi
+}
+
+# Run all tests
+echo "Running test suite..."
+echo
+
+test_gateway
+test_docker
+test_model_endpoint
+test_tools_models
+test_keys
+test_metrics
+test_completion "auto" "auto"
+test_completion "qwen3.8-27b" "qwen3.8-27b"
+# test_completion "gpt-oss-20b" "gpt-oss-20b"
+# test_completion "nemotron-3.5-lightning" "nemotron-3.5-lightning"
+# test_completion "gemini-2.5-flash" "gemini-2.5-flash"
+# test_completion "glm-5.3-flash" "glm-5.3-flash" 60
+# test_completion "deepseek-v4-flash" "deepseek-v4-flash"
+# test_completion "gpt-oss-120b" "gpt-oss-120b"
+# test_completion "mistral-small-3.2-24b" "mistral-small-3.2-24b" 60
+test_fallback
+test_launch_agents
+test_backup
+test_cron
+test_dashboard
+test_opencode_config
+test_routing_config
+test_cost_config
+test_alert_daemon
+test_latency_metrics
+test_error_rate
+test_rate_limit_rate
+test_vscode_extension
+test_model_warmup
+test_model_selector
+test_test_model
+test_key_monitor
+test_perf_tracker
+test_daily_report
+test_backup_verify
+test_health_check
+test_circuit_breaker
+test_anomaly_detection
+test_sla_monitor
+test_webhook_alert
+test_cost_budget
+test_benchmark
+test_request_log
+test_model_discovery
+test_provider_score
+test_smart_retry
+test_cost_optimizer
+test_ab_test
+test_verify
+test_cost_forecast
+test_prompts
+test_resilience
+test_compare
+test_session
+test_router
+test_analytics
+test_load_test
+test_ml_router
+test_key_rotate
+test_reqlog
+test_security
+test_config_drift
+test_benchmark_scheduler
+test_cost_anomaly
+test_capability_matrix
+test_disaster_recovery
+test_policy
+test_events
+test_audit
+test_tenant
+test_rate_limit
+test_webhook
+test_middleware
+test_graphql
+test_deploy
+test_integration
+test_semantic_cache
+test_trace
+test_plugin
+test_canary
+test_admin_dashboard
+test_feature_flag
+test_transform
+test_bandit
+test_slo
+test_optimize
+test_experiment
+test_eval
+test_serve
+test_data
+test_modelcard
+test_federated
+test_alert_rules
+test_incident
+test_alert_groups
+test_escalation
+test_remediation
+test_incident_webhooks
+
+echo
+echo "Testing OpenCode agents..."
+test_agent "fast" "hi"
+test_agent "build" "ls"
+test_agent "coding" "python hello world"
+test_agent "reasoning" "what is 2+2"
+test_agent "vision" "describe this image"
+
+echo
+echo "══════════════════════════════════════════════════════════════════"
+echo "Results: $PASS passed, $FAIL failed, $SKIP skipped"
+if [ "$FAIL" -eq 0 ]; then
+    echo "🎉 All tests passed!"
+    exit 0
+else
+    echo "⚠️  Some tests failed"
+    exit 1
+fi

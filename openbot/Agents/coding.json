@@ -1,0 +1,20 @@
+{
+  "name": "coding",
+  "model": "freellmapi/auto",
+  "system_prompt": "You are an expert software engineer. Write clean, maintainable, well-tested code. Follow best practices.",
+  "skills": [
+    "code-review",
+    "testing-strategy",
+    "architecture-decision",
+    "debugging"
+  ],
+  "description": "Code generation, analysis, refactoring, debugging, and software development tasks",
+  "capabilities": [
+    "coding",
+    "refactoring",
+    "debugging",
+    "code-review",
+    "architecture",
+    "testing"
+  ]
+}

@@ -1,0 +1,65 @@
+#!/bin/bash
+# freellmapi-key-monitor - Monitor provider key health and alert on changes
+
+KEY_DB="/tmp/freeapi.db"
+STATE_FILE="/tmp/freellmapi-key-state.json"
+ALERT_CMD="/Users/user/.local/bin/freellmapi-alert"
+
+# Get current key status
+get_key_status() {
+    sqlite3 "$KEY_DB" "SELECT platform, status FROM api_keys ORDER BY platform;" 2>/dev/null
+}
+
+# Load previous state
+load_state() {
+    if [ -f "$STATE_FILE" ]; then
+        cat "$STATE_FILE"
+    else
+        echo "{}"
+    fi
+}
+
+# Save current state
+save_state() {
+    get_key_status | jq -R 'split("|") | {key: .[0], value: .[1]}' | jq -s 'from_entries' > "$STATE_FILE"
+}
+
+# Check for changes and alert
+check_changes() {
+    local prev_state=$(load_state)
+    local current_status=$(get_key_status)
+    
+    echo "$current_status" | while IFS='|' read -r platform status; do
+        prev_status=$(echo "$prev_state" | jq -r --arg p "$platform" '.[$p] // "unknown"')
+        
+        if [ "$status" != "$prev_status" ]; then
+            if [ "$prev_status" = "healthy" ] && [ "$status" = "invalid" ]; then
+                $ALERT_CMD send "🔴 Key Invalidated: $platform" "Provider key for $platform became invalid. Check http://localhost:3001/keys"
+            elif [ "$prev_status" = "invalid" ] && [ "$status" = "healthy" ]; then
+                $ALERT_CMD send "🟢 Key Restored: $platform" "Provider key for $platform is now healthy again."
+            elif [ "$prev_status" = "unknown" ] && [ "$status" = "healthy" ]; then
+                $ALERT_CMD send "🟢 New Healthy Key: $platform" "Provider key for $platform is now healthy."
+            elif [ "$prev_status" = "unknown" ] && [ "$status" = "invalid" ]; then
+                $ALERT_CMD send "🔴 New Invalid Key: $platform" "Provider key for $platform is invalid. Check http://localhost:3001/keys"
+            fi
+        fi
+    done
+}
+
+case "${1:-check}" in
+    check)
+        check_changes
+        save_state
+        ;;
+    init)
+        save_state
+        echo "Initial state saved"
+        ;;
+    status)
+        get_key_status | column -t -s '|'
+        ;;
+    *)
+        echo "Usage: $0 {check|init|status}"
+        exit 1
+        ;;
+esac

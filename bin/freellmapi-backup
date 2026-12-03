@@ -1,0 +1,110 @@
+#!/bin/bash
+# freellmapi-backup - Backup freellmapi database and config with verification
+
+BACKUP_DIR="$HOME/freellmapi/backups"
+DATE=$(date +%Y%m%d-%H%M%S)
+mkdir -p "$BACKUP_DIR"
+
+echo "📦 Creating backup: $DATE"
+
+# Backup database
+docker cp freellmapi-freellmapi-1:/app/server/data/freeapi.db "$BACKUP_DIR/freeapi.db.$DATE"
+if [ $? -ne 0 ]; then
+    echo "❌ Failed to copy database"
+    exit 1
+fi
+
+# Verify database integrity before compressing
+echo "🔍 Verifying database integrity..."
+sqlite3 "$BACKUP_DIR/freeapi.db.$DATE" "PRAGMA integrity_check;" | grep -q "ok"
+if [ $? -ne 0 ]; then
+    echo "❌ Database integrity check failed"
+    rm -f "$BACKUP_DIR/freeapi.db.$DATE"
+    exit 1
+fi
+echo "✅ Database integrity OK"
+
+# Compress
+gzip "$BACKUP_DIR/freeapi.db.$DATE"
+if [ $? -ne 0 ]; then
+    echo "❌ Compression failed"
+    exit 1
+fi
+
+# Verify compressed file
+gzip -t "$BACKUP_DIR/freeapi.db.$DATE.gz"
+if [ $? -ne 0 ]; then
+    echo "❌ Compressed file verification failed"
+    exit 1
+fi
+echo "✅ Compression verified"
+
+# Backup configs
+CONFIGS=(
+    "$HOME/freellmapi/.env"
+    "$HOME/freellmapi/docker-compose.yml"
+    "$HOME/freellmapi/routing-prefs.json"
+    "$HOME/freellmapi/advanced-routing.json"
+    "$HOME/freellmapi/cost-config.json"
+    "$HOME/.config/opencode/opencode.json"
+)
+
+for config in "${CONFIGS[@]}"; do
+    if [ -f "$config" ]; then
+        BASENAME=$(basename "$config")
+        cp "$config" "$BACKUP_DIR/$BASENAME.$DATE"
+        echo "✅ Backed up $BASENAME"
+    fi
+done
+
+# Create manifest
+MANIFEST="$BACKUP_DIR/backup-manifest.$DATE.json"
+cat > "$MANIFEST" <<EOF
+{
+  "timestamp": "$DATE",
+  "database": "freeapi.db.$DATE.gz",
+  "database_size": $(stat -f%z "$BACKUP_DIR/freeapi.db.$DATE.gz" 2>/dev/null || stat -c%s "$BACKUP_DIR/freeapi.db.$DATE.gz"),
+  "configs": [
+EOF
+
+first=true
+for config in "${CONFIGS[@]}"; do
+    if [ -f "$config" ]; then
+        BASENAME=$(basename "$config")
+        if [ "$first" = true ]; then
+            first=false
+        else
+            echo "    ," >> "$MANIFEST"
+        fi
+        echo "    {\"name\": \"$BASENAME\", \"size\": $(stat -f%z "$BACKUP_DIR/$BASENAME.$DATE" 2>/dev/null || stat -c%s "$BACKUP_DIR/$BASENAME.$DATE")}" >> "$MANIFEST"
+    fi
+done
+
+cat >> "$MANIFEST" <<EOF
+  ],
+  "sha256_database": "$(shasum -a 256 "$BACKUP_DIR/freeapi.db.$DATE.gz" | cut -d' ' -f1)",
+  "gateway_version": "$(docker inspect freellmapi-freellmapi-1 --format '{{.Config.Image}}' 2>/dev/null || echo 'unknown')"
+}
+EOF
+
+echo "✅ Manifest created: $MANIFEST"
+
+# Keep last 30 backups
+echo "🧹 Cleaning old backups (>30 days)..."
+find "$BACKUP_DIR" -name "*.gz" -mtime +30 -delete
+find "$BACKUP_DIR" -name "*.yml.*" -mtime +30 -delete
+find "$BACKUP_DIR" -name ".env.*" -mtime +30 -delete
+find "$BACKUP_DIR" -name "routing-prefs.json.*" -mtime +30 -delete
+find "$BACKUP_DIR" -name "advanced-routing.json.*" -mtime +30 -delete
+find "$BACKUP_DIR" -name "cost-config.json.*" -mtime +30 -delete
+find "$BACKUP_DIR" -name "opencode.json.*" -mtime +30 -delete
+find "$BACKUP_DIR" -name "backup-manifest.*.json" -mtime +30 -delete
+
+# Summary
+COUNT=$(ls -1 "$BACKUP_DIR"/freeapi.db.*.gz 2>/dev/null | wc -l | tr -d ' ')
+echo ""
+echo "✅ Backup complete!"
+echo "   Database: $BACKUP_DIR/freeapi.db.$DATE.gz"
+echo "   Manifest: $MANIFEST"
+echo "   Total backups: $COUNT"
+ls -lh "$BACKUP_DIR"/freeapi.db.$DATE.gz

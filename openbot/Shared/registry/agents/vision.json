@@ -1,0 +1,35 @@
+{
+  "name": "vision",
+  "description": "Image analysis, visual understanding, OCR, diagram interpretation, and multimodal tasks",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["vision", "image", "multimodal", "ocr", "diagram"],
+  "capabilities": ["vision", "image-analysis", "ocr", "diagram-interpretation", "ui-analysis", "chart-analysis"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/gemini-3.8-flash",
+    "fallback": ["freellmapi/gemini-2.5-flash", "freellmapi/qwen3-vl-plus", "freellmapi/qwen3.8-omni-flash", "freellmapi/claude-sonnet-4-5"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "http-request", "json-query", "code-search"],
+  "prompts": {
+    "system": "You are a vision and multimodal specialist. Analyze images, diagrams, screenshots, charts, and visual content. Extract text via OCR. Interpret UI mockups, architecture diagrams, and visual data. Describe what you see in detail.",
+    "image_analysis": "Describe the image in detail: objects, text, layout, colors, relationships.",
+    "diagram_interpretation": "Interpret architecture diagrams, flowcharts, UML, and technical drawings."
+  },
+  "parameters": {
+    "detail_level": {"type": "string", "default": "comprehensive", "description": "Analysis detail: summary, standard, comprehensive"},
+    "extract_text": {"type": "boolean", "default": true, "description": "Extract all visible text via OCR"}
+  },
+  "opencode_config": {
+    "agent_name": "vision",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "vision",
+    "system_prompt": "You are a vision specialist. Analyze images, extract text, interpret diagrams and visual content.",
+    "skills": ["image-analysis", "ocr", "diagram-interpretation"]
+  }
+}

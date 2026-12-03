@@ -1,0 +1,127 @@
+name: ci-cd-pipeline
+description: CI/CD pipeline with build, test, security scan, deploy stages
+version: "1.0"
+timeout: 3600
+
+params:
+  - name: repo_url
+    required: true
+    description: Repository URL
+  - name: branch
+    required: false
+    default: "main"
+    description: Branch to build
+  - name: environment
+    required: false
+    default: "staging"
+    description: Target environment (staging, production)
+  - name: run_security
+    required: false
+    default: "true"
+    description: Run security scans
+
+steps:
+  - id: checkout
+    agent: executor
+    prompt: |
+      Clone repository: {{repo_url}} branch: {{branch}}
+      Report: commit hash, changed files, build configuration.
+    output: checkout_info
+    checkpoint: true
+
+  - id: build
+    agent: coder
+    prompt: |
+      Build the project based on:
+      {{checkout_info}}
+      
+      Detect build system (Maven, Gradle, npm, Cargo, Go, Python), run build, capture artifacts.
+    output: build_result
+    retry:
+      max_attempts: 2
+      delay: 30
+
+  - id: unit_tests
+    agent: tester
+    prompt: |
+      Run unit tests for:
+      {{build_result}}
+      
+      Execute test suite, capture coverage, identify failures.
+    output: unit_test_results
+    parallel:
+      - id: unit_tests
+        agent: tester
+        prompt: "Run unit tests: {{build_result}}"
+      - id: lint
+        agent: reviewer
+        prompt: "Run static analysis/linting on: {{checkout_info}}"
+    output: quality_results
+
+  - id: security_scan
+    agent: critic
+    prompt: |
+      Perform security scanning on:
+      Build: {{build_result}}
+      Source: {{checkout_info}}
+      
+      Run: SAST, dependency scanning, container scanning, secrets detection.
+      Report: vulnerabilities with CVE, severity, remediation.
+    output: security_results
+    when: "{{run_security}} == 'true'"
+    continue_on_error: true
+    timeout: 600
+
+  - id: integration_tests
+    agent: tester
+    prompt: |
+      Run integration tests:
+      Build: {{build_result}}
+      Environment: {{environment}}
+      
+      Deploy to test environment, run integration tests, cleanup.
+    output: integration_results
+    when: "{{environment}} != 'production'"
+
+  - id: deploy_staging
+    agent: executor
+    prompt: |
+      Deploy to staging:
+      Artifacts: {{build_result}}
+      Environment: staging
+      
+      Execute deployment, run smoke tests, verify health.
+    output: staging_deploy
+    when: "{{environment}} == 'staging'"
+    checkpoint: true
+
+  - id: deploy_production
+    agent: executor
+    prompt: |
+      Deploy to production (requires approval):
+      Artifacts: {{build_result}}
+      Environment: production
+      Staging verification: {{staging_deploy}}
+      
+      Execute blue-green deployment, monitor metrics, rollback on failure.
+    output: production_deploy
+    when: "{{environment}} == 'production'"
+    checkpoint: true
+
+  - id: post_deploy_monitoring
+    agent: analyst
+    prompt: |
+      Monitor post-deployment:
+      Deployment: {{staging_deploy}} or {{production_deploy}}
+      
+      Check: error rates, latency, throughput, business metrics.
+      Alert on anomalies.
+    output: monitoring_report
+    foreach: ["5m", "15m", "1h"]
+    as: "interval"
+
+outputs:
+  - build_result
+  - quality_results
+  - security_results
+  - monitoring_report

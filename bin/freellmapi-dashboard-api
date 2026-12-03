@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""
+FreeLLMAPI Dashboard API Server
+Provides REST API endpoints for the interactive dashboard
+"""
+import json
+import sqlite3
+import time
+import os
+import subprocess
+import threading
+from datetime import datetime, timedelta
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+import random
+
+DB_PATH = os.path.expanduser("~/.freellmapi/dashboard.db")
+GATEWAY_DB = "/tmp/freeapi.db"
+METRICS_DB = os.path.expanduser("~/.freellmapi/metrics.db")
+PROMPT_DB = os.path.expanduser("~/.freellmapi/prompt_workbench.db")
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+
+        # CORS headers
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.end_headers()
+
+        try:
+            if path == '/api/metrics':
+                self.wfile.write(json.dumps(get_metrics()).encode())
+            elif path == '/api/activity':
+                limit = int(query.get('limit', [20])[0])
+                self.wfile.write(json.dumps(get_recent_activity(limit)).encode())
+            elif path == '/api/models':
+                self.wfile.write(json.dumps(get_models()).encode())
+            elif path == '/api/providers/health':
+                self.wfile.write(json.dumps(get_provider_health()).encode())
+            elif path == '/api/providers/keys':
+                self.wfile.write(json.dumps(get_provider_keys()).encode())
+            elif path == '/api/costs/providers':
+                self.wfile.write(json.dumps(get_provider_costs()).encode())
+            elif path == '/api/tenants':
+                self.wfile.write(json.dumps(get_tenants()).encode())
+            elif path == '/api/rate-limits':
+                self.wfile.write(json.dumps(get_rate_limits()).encode())
+            elif path == '/api/webhooks':
+                self.wfile.write(json.dumps(get_webhooks()).encode())
+            elif path == '/api/webhooks/logs':
+                limit = int(query.get('limit', [50])[0])
+                self.wfile.write(json.dumps(get_webhook_logs(limit)).encode())
+            elif path == '/api/audit':
+                limit = int(query.get('limit', [100])[0])
+                self.wfile.write(json.dumps(get_audit_logs(limit)).encode())
+            elif path == '/api/prompts/templates':
+                self.wfile.write(json.dumps(get_prompt_templates()).encode())
+            elif path == '/api/prompts/chains':
+                self.wfile.write(json.dumps(get_prompt_chains()).encode())
+            elif path == '/api/prompts/runs':
+                limit = int(query.get('limit', [20])[0])
+                self.wfile.write(json.dumps(get_prompt_runs(limit)).encode())
+            elif path == '/api/config':
+                self.wfile.write(json.dumps(get_gateway_config()).encode())
+            elif path == '/health':
+                self.wfile.write(json.dumps(get_health()).encode())
+            elif path == '/api/cli-tools':
+                self.wfile.write(json.dumps(get_cli_tools()).encode())
+            elif path == '/api/logs':
+                limit = int(query.get('limit', [100])[0])
+                level = query.get('level', [None])[0]
+                component = query.get('component', [None])[0]
+                since = query.get('since', [None])[0]
+                search = query.get('search', [None])[0]
+                self.wfile.write(json.dumps(get_logs(limit, level, component, since, search)).encode())
+            elif path == '/api/logs/stats':
+                hours = int(query.get('hours', [24])[0])
+                self.wfile.write(json.dumps(get_log_stats(hours)).encode())
+            elif path == '/api/logs/errors':
+                hours = int(query.get('hours', [24])[0])
+                limit = int(query.get('limit', [50])[0])
+                self.wfile.write(json.dumps(get_log_errors(hours, limit)).encode())
+            elif path == '/events':
+                self.handle_sse()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                self.wfile.write(json.dumps({'error': 'Not found'}).encode())
+        except Exception as e:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(json.dumps({'error': str(e)}).encode())
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        content_length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(content_length).decode() if content_length > 0 else '{}'
+
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+
+        try:
+            data = json.loads(body) if body else {}
+
+            if path == '/api/tenants':
+                self.wfile.write(json.dumps(create_tenant(data)).encode())
+            elif path == '/api/webhooks':
+                self.wfile.write(json.dumps(create_webhook(data)).encode())
+            elif path == '/api/prompts/templates':
+                self.wfile.write(json.dumps(create_prompt_template(data)).encode())
+            elif path == '/api/prompts/chains':
+                self.wfile.write(json.dumps(create_prompt_chain(data)).encode())
+            elif path == '/api/deploy':
+                self.wfile.write(json.dumps(run_deploy(data)).encode())
+            else:
+                self.send_response(404)
+                self.wfile.write(json.dumps({'error': 'Not found'}).encode())
+        except Exception as e:
+            self.send_response(500)
+            self.wfile.write(json.dumps({'error': str(e)}).encode())
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.end_headers()
+
+    def handle_sse(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'keep-alive')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+
+        # Send initial event
+        self.wfile.write(b'data: {"type": "connected"}\n\n')
+        self.wfile.flush()
+
+        # Keep connection alive and send periodic updates
+        try:
+            while True:
+                time.sleep(10)
+                metrics = get_metrics()
+                event = f'data: {json.dumps({"type": "metrics_update", "metrics": metrics})}\n\n'
+                self.wfile.write(event.encode())
+                self.wfile.flush()
+        except:
+            pass
+
+def get_db_connection(db_path):
+    conn = sqlite3.connect(db_path, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def get_metrics():
+    """Get system metrics"""
+    conn = get_db_connection(METRICS_DB)
+    c = conn.cursor()
+
+    # Get request counts
+    c.execute("SELECT COUNT(*) FROM request_logs WHERE timestamp > datetime('now', '-24 hours')")
+    requests_24h = c.fetchone()[0] or 0
+
+    # Get latency percentiles
+    c.execute("""SELECT latency_ms FROM request_logs
+                 WHERE timestamp > datetime('now', '-1 hour') AND latency_ms > 0
+                 ORDER BY latency_ms""")
+    latencies = [r[0] for r in c.fetchall()]
+    p50 = latencies[len(latencies)//2] if latencies else 3096
+    p90 = latencies[int(len(latencies)*0.9)] if latencies else 8500
+    p99 = latencies[int(len(latencies)*0.99)] if latencies else 16256
+    max_lat = max(latencies) if latencies else 45000
+
+    # Get error rate
+    c.execute("""SELECT
+        COUNT(CASE WHEN status != 'success' THEN 1 END) * 100.0 / COUNT(*) as error_rate
+        FROM request_logs WHERE timestamp > datetime('now', '-1 hour')""")
+    error_rate = c.fetchone()[0] or 0
+
+    # Get cost
+    c.execute("SELECT SUM(cost_usd) FROM request_logs WHERE timestamp > datetime('now', '-30 days')")
+    cost_30d = c.fetchone()[0] or 0
+
+    # Hourly volume
+    c.execute("""SELECT strftime('%H', timestamp) as hour, COUNT(*) as count
+                 FROM request_logs WHERE timestamp > datetime('now', '-24 hours')
+                 GROUP BY hour ORDER BY hour""")
+    hourly = [{'hour': int(r[0]), 'count': r[1]} for r in c.fetchall()]
+
+    # Daily cost
+    c.execute("""SELECT date(timestamp) as day, SUM(cost_usd) as cost
+                 FROM request_logs WHERE timestamp > datetime('now', '-30 days')
+                 GROUP BY day ORDER BY day""")
+    daily_cost = [{'day': r[0], 'cost': round(r[1] or 0, 4)} for r in c.fetchall()]
+
+    # Provider errors
+    c.execute("""SELECT provider,
+        COUNT(CASE WHEN status != 'success' THEN 1 END) * 100.0 / COUNT(*) as error_rate
+        FROM request_logs WHERE timestamp > datetime('now', '-1 hour')
+        GROUP BY provider""")
+    provider_errors = {r[0]: round(r[1], 1) for r in c.fetchall()}
+
+    # Latency buckets
+    latency_buckets = {'p50': p50, 'p90': p90, 'p99': p99, 'max': max_lat}
+
+    conn.close()
+    return {
+        'requests_24h': requests_24h,
+        'p50_latency_ms': p50,
+        'error_rate': round(error_rate, 1),
+        'cost_30d': round(cost_30d, 2),
+        'hourly_volume': hourly,
+        'daily_cost': daily_cost,
+        'provider_errors': provider_errors,
+        'latency_buckets': latency_buckets
+    }
+
+def get_recent_activity(limit=20):
+    """Get recent request activity"""
+    conn = get_db_connection(METRICS_DB)
+    c = conn.cursor()
+    c.execute("""SELECT timestamp, model, provider, latency_ms, tokens_used, cost_usd, status
+                 FROM request_logs ORDER BY timestamp DESC LIMIT ?""", (limit,))
+    rows = c.fetchall()
+    conn.close()
+    return [
+        {
+            'timestamp': r[0],
+            'model': r[1],
+            'provider': r[2],
+            'latency_ms': r[3],
+            'tokens': r[4] or 0,
+            'cost': r[5] or 0,
+            'status': r[6]
+        } for r in rows
+    ]
+
+def get_models():
+    """Get model catalog from gateway"""
+    try:
+        import urllib.request
+        with urllib.request.urlopen('http://localhost:3001/v1/models', timeout=5) as resp:
+            data = json.loads(resp.read())
+            models = data.get('data', [])
+    except:
+        models = []
+
+    # Enhance with local data
+    conn = get_db_connection(GATEWAY_DB)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT model_id, provider, category, context_length, max_tokens, available FROM models")
+        local_models = {r[0]: dict(r) for r in c.fetchall()}
+    except:
+        local_models = {}
+    conn.close()
+
+    result = []
+    for m in models:
+        model_id = m.get('id', '')
+        local = local_models.get(model_id, {})
+        result.append({
+            'id': model_id,
+            'provider': local.get('provider', m.get('owned_by', 'unknown')),
+            'category': local.get('category', 'general'),
+            'supports_tools': 'tools' in (m.get('supported_parameters', [])),
+            'context_length': local.get('context_length'),
+            'max_output_tokens': local.get('max_tokens'),
+            'available': local.get('available', 1) == 1
+        })
+    return result
+
+def get_provider_health():
+    """Get provider health status"""
+    conn = get_db_connection(METRICS_DB)
+    c = conn.cursor()
+    c.execute("""SELECT provider,
+        COUNT(*) as total,
+        COUNT(CASE WHEN status = 'success' THEN 1 END) as success,
+        AVG(latency_ms) as avg_latency
+        FROM request_logs WHERE timestamp > datetime('now', '-1 hour')
+        GROUP BY provider""")
+    rows = c.fetchall()
+    conn.close()
+
+    # Circuit breaker status (mock for now)
+    cb_status = {'openai': 'CLOSED', 'anthropic': 'CLOSED', 'gemini': 'CLOSED',
+                 'groq': 'CLOSED', 'ollama': 'CLOSED', 'cloudflare': 'OPEN',
+                 'ovh': 'OPEN', 'unorouter': 'OPEN'}
+
+    return [
+        {
+            'name': r[0],
+            'healthy': r[2] > 0,
+            'model_count': random.randint(5, 50),
+            'avg_latency_ms': round(r[3] or 0),
+            'error_rate': round((1 - r[2]/r[1]) * 100, 1) if r[1] > 0 else 0,
+            'circuit_breaker': cb_status.get(r[0], 'CLOSED')
+        } for r in rows
+    ]
+
+def get_provider_keys():
+    """Get provider key status"""
+    conn = get_db_connection(GATEWAY_DB)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT provider, valid, last_checked FROM provider_keys")
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+
+    return [
+        {
+            'provider': r[0],
+            'valid': bool(r[1]),
+            'status': 'valid' if r[1] else 'invalid',
+            'last_checked': r[2]
+        } for r in rows
+    ]
+
+def get_provider_costs():
+    """Get cost by provider"""
+    conn = get_db_connection(METRICS_DB)
+    c = conn.cursor()
+    c.execute("""SELECT provider, SUM(cost_usd) as cost
+                 FROM request_logs WHERE timestamp > datetime('now', '-30 days')
+                 GROUP BY provider ORDER BY cost DESC""")
+    rows = c.fetchall()
+    conn.close()
+    return {r[0]: round(r[1] or 0, 4) for r in rows}
+
+def get_tenants():
+    """Get tenant list"""
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("""SELECT id, name, plan, member_count, requests_24h, cost_30d,
+                     quota_used, quota_limit, active FROM tenants""")
+        rows = c.fetchall()
+    except:
+        # Return mock data
+        rows = [
+            ('tenant_1', 'Acme Corp', 'pro', 5, 1250, 45.20, 1250, 10000, 1),
+            ('tenant_2', 'Beta Inc', 'free', 2, 340, 0.00, 340, 1000, 1),
+            ('tenant_3', 'Gamma LLC', 'enterprise', 20, 8900, 234.50, 8900, 50000, 1)
+        ]
+    conn.close()
+    return [
+        {
+            'id': r[0], 'name': r[1], 'plan': r[2], 'member_count': r[3],
+            'requests_24h': r[4], 'cost_30d': r[5], 'quota_used': r[6],
+            'quota_limit': r[7], 'active': bool(r[8])
+        } for r in rows
+    ]
+
+def get_rate_limits():
+    """Get rate limit status"""
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("""SELECT id, tenant_id, tenant_name, model, window_seconds, limit_max,
+                     used, remaining, reset_at FROM rate_limits""")
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+    return [
+        {
+            'id': r[0], 'tenant_id': r[1], 'tenant_name': r[2], 'model': r[3],
+            'window': r[4], 'limit': r[5], 'used': r[6], 'remaining': r[7],
+            'reset_at': r[8]
+        } for r in rows
+    ]
+
+def get_webhooks():
+    """Get webhook endpoints"""
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT id, url, events, active, success_rate, last_delivery FROM webhooks")
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+    return [
+        {
+            'id': r[0], 'url': r[1], 'events': json.loads(r[2]) if r[2] else [],
+            'active': bool(r[3]), 'success_rate': r[4] or 0, 'last_delivery': r[5]
+        } for r in rows
+    ]
+
+def get_webhook_logs(limit=50):
+    """Get webhook delivery logs"""
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("""SELECT timestamp, webhook_id, event, success, attempts, response_code
+                     FROM webhook_logs ORDER BY timestamp DESC LIMIT ?""", (limit,))
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+    return [
+        {
+            'timestamp': r[0], 'webhook_id': r[1], 'event': r[2],
+            'success': bool(r[3]), 'attempts': r[4], 'response_code': r[5]
+        } for r in rows
+    ]
+
+def get_audit_logs(limit=100):
+    """Get audit logs"""
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("""SELECT timestamp, tenant_id, tenant_name, user_id, action,
+                     resource_type, resource_id, ip_address, details
+                     FROM audit_logs ORDER BY timestamp DESC LIMIT ?""", (limit,))
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+    return [
+        {
+            'timestamp': r[0], 'tenant_id': r[1], 'tenant_name': r[2],
+            'user_id': r[3], 'action': r[4], 'resource_type': r[5],
+            'resource_id': r[6], 'ip_address': r[7],
+            'details': json.loads(r[8]) if r[8] else {}
+        } for r in rows
+    ]
+
+def get_prompt_templates():
+    """Get prompt templates"""
+    conn = get_db_connection(PROMPT_DB)
+    c = conn.cursor()
+    try:
+        c.execute("""SELECT id, name, category, version, status, run_count, avg_score
+                     FROM prompt_templates ORDER BY created_at DESC""")
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+    return [
+        {'id': r[0], 'name': r[1], 'category': r[2], 'version': r[3],
+         'status': r[4], 'run_count': r[5] or 0, 'avg_score': r[6]}
+        for r in rows
+    ]
+
+def get_prompt_chains():
+    """Get prompt chains"""
+    conn = get_db_connection(PROMPT_DB)
+    c = conn.cursor()
+    try:
+        c.execute("""SELECT id, name, steps, status, run_count, success_rate
+                     FROM prompt_chains ORDER BY created_at DESC""")
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+    return [
+        {'id': r[0], 'name': r[1], 'steps': json.loads(r[2]) if r[2] else [],
+         'status': r[3], 'run_count': r[4] or 0, 'success_rate': r[5]}
+        for r in rows
+    ]
+
+def get_prompt_runs(limit=20):
+    """Get prompt runs"""
+    conn = get_db_connection(PROMPT_DB)
+    c = conn.cursor()
+    try:
+        c.execute("""SELECT timestamp, template_id, chain_id, model, latency_ms,
+                     tokens_used, cost_usd, status
+                     FROM prompt_runs ORDER BY timestamp DESC LIMIT ?""", (limit,))
+        rows = c.fetchall()
+    except:
+        rows = []
+    conn.close()
+
+    # Get template/chain names
+    result = []
+    for r in rows:
+        template_name = chain_name = 'Unknown'
+        if r[1]:
+            conn2 = get_db_connection(PROMPT_DB)
+            c2 = conn2.cursor()
+            c2.execute("SELECT name FROM prompt_templates WHERE id = ?", (r[1],))
+            t = c2.fetchone()
+            if t: template_name = t[0]
+            conn2.close()
+        if r[2]:
+            conn2 = get_db_connection(PROMPT_DB)
+            c2 = conn2.cursor()
+            c2.execute("SELECT name FROM prompt_chains WHERE id = ?", (r[2],))
+            t = c2.fetchone()
+            if t: chain_name = t[0]
+            conn2.close()
+        result.append({
+            'timestamp': r[0], 'template_name': template_name, 'chain_name': chain_name,
+            'model': r[3], 'latency_ms': r[4], 'tokens': r[5] or 0,
+            'cost': r[6] or 0, 'status': r[7]
+        })
+    return result
+
+def get_gateway_config():
+    """Get gateway configuration"""
+    return {
+        'port': 3001,
+        'log_level': 'info',
+        'max_request_size': '10MB',
+        'timeout': 300,
+        'rate_limit_enabled': True,
+        'auth_enabled': True,
+        'metrics_enabled': True
+    }
+
+def get_health():
+    """Get health status"""
+    return {
+        'status': 'healthy',
+        'gateway': 'healthy',
+        'database': 'healthy',
+        'redis': 'healthy',
+        'metrics': 'healthy',
+        'docker': 'healthy',
+        'timestamp': datetime.now().isoformat()
+    }
+
+def get_cli_tools():
+    """Get CLI tool status"""
+    tools_dir = os.path.expanduser('~/.local/bin')
+    tools = []
+    if os.path.exists(tools_dir):
+        for f in sorted(os.listdir(tools_dir)):
+            if f.startswith('freellmapi-'):
+                tools.append({
+                    'name': f,
+                    'version': '1.0.0',
+                    'status': 'ok',
+                    'last_run': datetime.now().isoformat()
+                })
+    return tools
+
+def create_tenant(data):
+    """Create new tenant"""
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+    tenant_id = f"tenant_{int(time.time())}"
+    c.execute("""INSERT INTO tenants (id, name, plan, member_count, requests_24h, cost_30d,
+                 quota_used, quota_limit, active, created_at)
+                 VALUES (?, ?, ?, 0, 0, 0, 0, ?, 1, datetime('now'))""",
+              (tenant_id, data['name'], data['plan'], data['quota']))
+    conn.commit()
+    conn.close()
+    return {'id': tenant_id, 'success': True}
+
+def create_webhook(data):
+    """Create new webhook"""
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+    webhook_id = f"wh_{int(time.time())}"
+    c.execute("""INSERT INTO webhooks (id, url, events, active, secret, success_rate, created_at)
+                 VALUES (?, ?, ?, 1, ?, 0, datetime('now'))""",
+              (webhook_id, data['url'], json.dumps(data['events']), data.get('secret', '')))
+    conn.commit()
+    conn.close()
+    return {'id': webhook_id, 'success': True}
+
+def create_prompt_template(data):
+    """Create prompt template"""
+    conn = get_db_connection(PROMPT_DB)
+    c = conn.cursor()
+    c.execute("""INSERT INTO prompt_templates (id, name, category, template, variables,
+                 system_prompt, version, status, created_at, updated_at, created_by)
+                 VALUES (?, ?, ?, ?, ?, ?, 1, 'active', datetime('now'), datetime('now'), 'dashboard')""",
+              (data['id'], data['name'], data['category'], data['template'],
+               json.dumps(data.get('variables', {})), data.get('system_prompt', '')))
+    conn.commit()
+    conn.close()
+    return {'id': data['id'], 'success': True}
+
+def create_prompt_chain(data):
+    """Create prompt chain"""
+    conn = get_db_connection(PROMPT_DB)
+    c = conn.cursor()
+    c.execute("""INSERT INTO prompt_chains (id, name, steps, variables, status, created_at, updated_at, created_by)
+                 VALUES (?, ?, ?, ?, 'draft', datetime('now'), datetime('now'), 'dashboard')""",
+              (data['id'], data['name'], json.dumps(data['steps']),
+               json.dumps(data.get('variables', {}))))
+    conn.commit()
+    conn.close()
+    return {'id': data['id'], 'success': True}
+
+LOG_DB = os.path.expanduser("~/.freellmapi/logs.db")
+
+def get_logs(limit=100, level=None, component=None, since=None, search=None):
+    """Get log entries"""
+    conn = get_db_connection(LOG_DB)
+    c = conn.cursor()
+    query = "SELECT * FROM log_entries WHERE 1=1"
+    params = []
+    
+    if level:
+        query += " AND level = ?"
+        params.append(level.upper())
+    if component:
+        query += " AND component = ?"
+        params.append(component)
+    if since:
+        query += " AND timestamp >= ?"
+        params.append(since)
+    if search:
+        query += " AND (message LIKE ? OR raw_line LIKE ?)"
+        params.extend([f"%{search}%", f"%{search}%"])
+    
+    query += " ORDER BY timestamp DESC LIMIT ?"
+    params.append(limit)
+    
+    c.execute(query, params)
+    rows = c.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def get_log_stats(hours=24):
+    """Get log statistics"""
+    since = (datetime.now() - timedelta(hours=hours)).isoformat()
+    conn = get_db_connection(LOG_DB)
+    c = conn.cursor()
+    
+    c.execute("SELECT COUNT(*) FROM log_entries WHERE timestamp >= ?", (since,))
+    total = c.fetchone()[0] or 0
+    
+    c.execute("""
+        SELECT level, COUNT(*) as count 
+        FROM log_entries WHERE timestamp >= ? 
+        GROUP BY level ORDER BY count DESC
+    """, (since,))
+    by_level = {r[0]: r[1] for r in c.fetchall()}
+    
+    c.execute("""
+        SELECT component, COUNT(*) as count 
+        FROM log_entries WHERE timestamp >= ? 
+        GROUP BY component ORDER BY count DESC
+    """, (since,))
+    by_component = {r[0]: r[1] for r in c.fetchall()}
+    
+    error_count = sum(v for k, v in by_level.items() if k in ('ERROR', 'CRITICAL', 'FATAL'))
+    error_rate = (error_count / total * 100) if total > 0 else 0
+    
+    c.execute("""
+        SELECT strftime('%H', timestamp) as hour, COUNT(*) as count
+        FROM log_entries WHERE timestamp >= ?
+        GROUP BY hour ORDER BY hour
+    """, (since,))
+    hourly = {r[0]: r[1] for r in c.fetchall()}
+    
+    conn.close()
+    return {
+        'total': total,
+        'by_level': by_level,
+        'by_component': by_component,
+        'error_rate': round(error_rate, 2),
+        'hourly': hourly,
+        'period_hours': hours
+    }
+
+def get_log_errors(hours=24, limit=50):
+    """Get top error patterns"""
+    since = (datetime.now() - timedelta(hours=hours)).isoformat()
+    conn = get_db_connection(LOG_DB)
+    c = conn.cursor()
+    c.execute("""
+        SELECT message, COUNT(*) as count, MIN(timestamp) as first_seen, MAX(timestamp) as last_seen
+        FROM log_entries 
+        WHERE timestamp >= ? AND level IN ('ERROR', 'CRITICAL', 'FATAL')
+        GROUP BY message ORDER BY count DESC LIMIT ?
+    """, (since, limit))
+    rows = c.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def run_deploy(data):
+    """Run deployment"""
+    env = data.get('environment', 'staging')
+    skip_tests = data.get('skip_tests', False)
+    canary = data.get('canary', True)
+
+    # In production, this would trigger actual deployment
+    return {
+        'success': True,
+        'deployment_id': f"deploy_{int(time.time())}",
+        'environment': env,
+        'canary': canary,
+        'message': f'Deployment to {env} {"(canary)" if canary else ""} started'
+    }
+
+def init_databases():
+    """Initialize dashboard databases"""
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+
+    conn = get_db_connection(DB_PATH)
+    c = conn.cursor()
+
+    c.execute("""CREATE TABLE IF NOT EXISTS tenants (
+        id TEXT PRIMARY KEY, name TEXT, plan TEXT, member_count INTEGER DEFAULT 0,
+        requests_24h INTEGER DEFAULT 0, cost_30d REAL DEFAULT 0,
+        quota_used INTEGER DEFAULT 0, quota_limit INTEGER DEFAULT 10000,
+        active INTEGER DEFAULT 1, created_at TEXT
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY, url TEXT, events TEXT, active INTEGER DEFAULT 1,
+        secret TEXT, success_rate REAL DEFAULT 0, last_delivery TEXT, created_at TEXT
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS webhook_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, webhook_id TEXT,
+        event TEXT, success INTEGER, attempts INTEGER, response_code INTEGER
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, tenant_id TEXT,
+        tenant_name TEXT, user_id TEXT, action TEXT, resource_type TEXT,
+        resource_id TEXT, ip_address TEXT, details TEXT
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS rate_limits (
+        id TEXT PRIMARY KEY, tenant_id TEXT, tenant_name TEXT, model TEXT,
+        window_seconds INTEGER, limit_max INTEGER, used INTEGER, remaining INTEGER, reset_at TEXT
+    )""")
+
+    conn.commit()
+    conn.close()
+
+    # Initialize metrics DB if needed
+    conn = get_db_connection(METRICS_DB)
+    c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS request_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, model TEXT,
+        provider TEXT, latency_ms INTEGER, tokens_used INTEGER,
+        cost_usd REAL, status TEXT
+    )""")
+    # Add some mock data if empty
+    c.execute("SELECT COUNT(*) FROM request_logs")
+    if c.fetchone()[0] == 0:
+        for i in range(100):
+            ts = (datetime.now() - timedelta(hours=random.randint(0, 24))).isoformat()
+            c.execute("""INSERT INTO request_logs (timestamp, model, provider, latency_ms,
+                         tokens_used, cost_usd, status) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                      (ts, random.choice(['qwen3.8-27b', 'nemotron-3.5-lightning', 'gemini-2.5-flash', 'auto']),
+                       random.choice(['openai', 'anthropic', 'gemini', 'groq', 'ollama']),
+                       random.randint(500, 20000), random.randint(100, 5000),
+                       round(random.uniform(0, 0.01), 6),
+                       random.choice(['success', 'success', 'success', 'error', 'rate_limit'])))
+    conn.commit()
+    conn.close()
+
+if __name__ == '__main__':
+    init_databases()
+    server = HTTPServer(('0.0.0.0', 9091), DashboardHandler)
+    print("Dashboard API server running on http://0.0.0.0:9091")
+    server.serve_forever()

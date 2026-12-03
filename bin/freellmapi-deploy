@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# freellmapi-deploy - Production deployment script
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+def run(cmd, check=True, capture=True):
+    """Run command and return result"""
+    print(f"$ {cmd}")
+    result = subprocess.run(cmd, shell=True, capture_output=capture, text=True)
+    if capture and result.stdout:
+        print(result.stdout.strip())
+    if capture and result.stderr:
+        print(result.stderr.strip(), file=sys.stderr)
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, cmd)
+    return result
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Deploy freellmapi to production')
+    parser.add_argument('--env', choices=['dev', 'staging', 'prod'], default='prod')
+    parser.add_argument('--skip-docker', action='store_true', help='Skip Docker build')
+    parser.add_argument('--skip-tests', action='store_true', help='Skip integration tests')
+    parser.add_argument('--rollback', action='store_true', help='Rollback to previous version')
+    args = parser.parse_args()
+    
+    PROJECT_DIR = Path.home() / 'freellmapi'
+    CONFIG_DIR = Path.home() / '.freellmapi'
+    BIN_DIR = Path.home() / '.local' / 'bin'
+    
+    print(f"=== freellmapi Deployment ({args.env}) ===\n")
+    
+    # 1. Verify prerequisites
+    print("1. Verifying prerequisites...")
+    for cmd in ['docker', 'docker-compose', 'python3', 'sqlite3']:
+        if not shutil.which(cmd):
+            print(f"  ✗ Missing: {cmd}")
+            sys.exit(1)
+        else:
+            print(f"  ✓ {cmd}")
+    
+    # 2. Check Docker daemon
+    print("\n2. Checking Docker daemon...")
+    try:
+        run('docker info >/dev/null 2>&1')
+        print("  ✓ Docker daemon running")
+    except:
+        print("  ✗ Docker daemon not running")
+        sys.exit(1)
+    
+    # 3. Build Docker images
+    if not args.skip_docker:
+        print("\n3. Building Docker images...")
+        os.chdir(PROJECT_DIR)
+        run('docker-compose build --pull')
+        print("  ✓ Images built")
+    
+    # 4. Run database migrations
+    print("\n4. Running database migrations...")
+    run('freellmapi-middleware init')
+    run('freellmapi-tenant init')
+    run('freellmapi-rate-limit init')
+    run('freellmapi-webhook init')
+    print("  ✓ Databases initialized")
+    
+    # 5. Start services
+    print("\n5. Starting services...")
+    os.chdir(PROJECT_DIR)
+    run('docker-compose up -d')
+    
+    # Wait for gateway to be healthy
+    print("  Waiting for gateway...")
+    for i in range(30):
+        try:
+            result = run('curl -sf http://localhost:3001/health >/dev/null', check=False, capture=False)
+            if result.returncode == 0:
+                print("  ✓ Gateway healthy")
+                break
+        except:
+            pass
+        time.sleep(2)
+    else:
+        print("  ✗ Gateway failed to start")
+        sys.exit(1)
+    
+    # 6. Start launch agents (macOS)
+    print("\n6. Starting launch agents...")
+    agents = [
+        'com.freellmapi.plist',
+        'com.freellmapi.alert.plist',
+        'com.freellmapi.warm.plist',
+        'com.freellmapi.metrics.plist',
+        'com.freellmapi.health.plist',
+    ]
+    for agent in agents:
+        plist_path = Path.home() / 'Library' / 'LaunchAgents' / agent
+        if plist_path.exists():
+            run(f'launchctl load {plist_path}', check=False)
+            print(f"  ✓ Loaded {agent}")
+    
+    # 7. Warm up models
+    print("\n7. Warming up models...")
+    run('freellmapi-warm --all', check=False)
+    print("  ✓ Warmup initiated")
+    
+    # 8. Run integration tests
+    if not args.skip_tests:
+        print("\n8. Running integration tests...")
+        result = run('freellmapi-integration-test', check=False)
+        if result.returncode != 0:
+            print("  ✗ Integration tests failed")
+            if args.env == 'prod':
+                print("  Rolling back...")
+                run('docker-compose down', check=False)
+                run('docker-compose up -d', check=False)
+                sys.exit(1)
+        else:
+            print("  ✓ All tests passed")
+    
+    # 9. Verify deployment
+    print("\n9. Verifying deployment...")
+    run('freellmapi-verify')
+    print("  ✓ Verification passed")
+    
+    # 10. Show status
+    print("\n10. Deployment status:")
+    run('freellmapi-status')
+    
+    print(f"\n=== Deployment Complete ({args.env}) ===")
+    print(f"Gateway: http://localhost:3001")
+    print(f"Metrics: http://localhost:9090")
+    print(f"Health:  http://localhost:8080")
+    print(f"GraphQL: http://localhost:4000/graphql")
+    print(f"Dashboard: http://localhost:9090/dashboard")
+    print(f"Admin UI:  file://{PROJECT_DIR}/admin-dashboard.html")
+
+if __name__ == '__main__':
+    main()

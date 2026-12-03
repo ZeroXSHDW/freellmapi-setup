@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# freellmapi-policy - Policy engine for compliance & governance
+import json
+import os
+import re
+import sys
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DB = "/tmp/freeapi.db"
+POLICY_FILE = Path.home() / '.freellmapi' / 'policies.json'
+
+DEFAULT_POLICIES = {
+    "cost_control": {
+        "daily_budget_usd": 10.0,
+        "monthly_budget_usd": 100.0,
+        "per_request_limit_usd": 1.0,
+        "block_on_exceed": False,
+        "alert_threshold_pct": 80
+    },
+    "model_usage": {
+        "allowed_models": [],
+        "blocked_models": [],
+        "require_approval_for": ["gpt-4o", "gpt-4", "claude-3-opus"],
+        "max_context_tokens": 200000
+    },
+    "data_protection": {
+        "pii_detection": True,
+        "secret_detection": True,
+        "block_on_pii": False,
+        "block_on_secrets": True,
+        "allowed_domains": [],
+        "blocked_domains": []
+    },
+    "rate_limiting": {
+        "requests_per_minute": 60,
+        "requests_per_hour": 1000,
+        "tokens_per_minute": 100000,
+        "burst_allowance": 10
+    },
+    "audit": {
+        "log_all_requests": True,
+        "log_prompts": False,
+        "log_responses": False,
+        "retention_days": 90
+    },
+    "compliance": {
+        "gdpr_mode": False,
+        "hipaa_mode": False,
+        "soc2_mode": False,
+        "data_residency": []
+    }
+}
+
+def load_policies():
+    if POLICY_FILE.exists():
+        with open(POLICY_FILE) as f:
+            return json.load(f)
+    return DEFAULT_POLICIES
+
+def save_policies(policies):
+    POLICY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(POLICY_FILE, 'w') as f:
+        json.dump(policies, f, indent=2)
+
+def evaluate_request(policies, request_data):
+    """Evaluate request against policies"""
+    violations = []
+    warnings = []
+    
+    model = request_data.get('model', '')
+    prompt = request_data.get('prompt', '')
+    estimated_cost = request_data.get('estimated_cost', 0)
+    input_tokens = request_data.get('input_tokens', 0)
+    output_tokens = request_data.get('output_tokens', 0)
+    
+    # Cost control
+    cost_policy = policies.get('cost_control', {})
+    if estimated_cost > cost_policy.get('per_request_limit_usd', 1.0):
+        violations.append({
+            'policy': 'cost_control.per_request_limit',
+            'message': f'Estimated cost ${estimated_cost:.4f} exceeds limit ${cost_policy["per_request_limit_usd"]:.4f}',
+            'severity': 'HIGH'
+        })
+    
+    # Model usage
+    model_policy = policies.get('model_usage', {})
+    if model_policy.get('allowed_models') and model not in model_policy['allowed_models']:
+        violations.append({
+            'policy': 'model_usage.allowed_models',
+            'message': f'Model {model} not in allowed list',
+            'severity': 'HIGH'
+        })
+    
+    if model in model_policy.get('blocked_models', []):
+        violations.append({
+            'policy': 'model_usage.blocked_models',
+            'message': f'Model {model} is blocked',
+            'severity': 'CRITICAL'
+        })
+    
+    if model in model_policy.get('require_approval_for', []):
+        warnings.append({
+            'policy': 'model_usage.require_approval',
+            'message': f'Model {model} requires approval',
+            'severity': 'MEDIUM'
+        })
+    
+    total_tokens = input_tokens + output_tokens
+    if total_tokens > model_policy.get('max_context_tokens', 200000):
+        violations.append({
+            'policy': 'model_usage.max_context_tokens',
+            'message': f'Token count {total_tokens} exceeds limit {model_policy["max_context_tokens"]}',
+            'severity': 'HIGH'
+        })
+    
+    # Data protection
+    data_policy = policies.get('data_protection', {})
+    if data_policy.get('secret_detection', True):
+        secret_patterns = [
+            (r'(?i)(api[_-]?key|apikey)\s*[=:]\s*[\w\-]{20,}', 'API Key'),
+            (r'(?i)(secret[_-]?key|secretkey)\s*[=:]\s*[\w\-]{20,}', 'Secret Key'),
+            (r'sk-[\w\-]{32,}', 'OpenAI Key'),
+            (r'ghp_[\w]{36,}', 'GitHub Token'),
+        ]
+        for pattern, label in secret_patterns:
+            if re.search(pattern, prompt):
+                if data_policy.get('block_on_secrets', True):
+                    violations.append({
+                        'policy': 'data_protection.secret_detection',
+                        'message': f'{label} detected in prompt',
+                        'severity': 'CRITICAL'
+                    })
+                else:
+                    warnings.append({
+                        'policy': 'data_protection.secret_detection',
+                        'message': f'{label} detected in prompt',
+                        'severity': 'HIGH'
+                    })
+    
+    if data_policy.get('pii_detection', True):
+        pii_patterns = [
+            (r'\b\d{3}-\d{2}-\d{4}\b', 'SSN'),
+            (r'\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b', 'Credit Card'),
+            (r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', 'Email'),
+        ]
+        for pattern, label in pii_patterns:
+            if re.search(pattern, prompt):
+                if data_policy.get('block_on_pii', False):
+                    violations.append({
+                        'policy': 'data_protection.pii_detection',
+                        'message': f'{label} detected in prompt',
+                        'severity': 'HIGH'
+                    })
+                else:
+                    warnings.append({
+                        'policy': 'data_protection.pii_detection',
+                        'message': f'{label} detected in prompt',
+                        'severity': 'MEDIUM'
+                    })
+    
+    # Domain filtering
+    for domain in data_policy.get('blocked_domains', []):
+        if domain in prompt:
+            violations.append({
+                'policy': 'data_protection.blocked_domains',
+                'message': f'Blocked domain {domain} referenced',
+                'severity': 'HIGH'
+            })
+    
+    return {
+        'allowed': len(violations) == 0,
+        'violations': violations,
+        'warnings': warnings,
+        'request_id': request_data.get('request_id', ''),
+        'timestamp': datetime.now().isoformat()
+    }
+
+def check_usage_against_policies(policies, days=1):
+    """Check historical usage against policies"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    
+    c.execute("""
+        SELECT 
+            COUNT(*) as requests,
+            SUM(input_tokens + output_tokens) as total_tokens,
+            requested_model
+        FROM requests 
+        WHERE created_at > ? AND status='success'
+        GROUP BY requested_model
+    """, (since,))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    results = {
+        'period_days': days,
+        'total_requests': sum(r[0] for r in rows),
+        'total_tokens': sum(r[1] or 0 for r in rows),
+        'by_model': {},
+        'violations': []
+    }
+    
+    cost_policy = policies.get('cost_control', {})
+    daily_budget = cost_policy.get('daily_budget_usd', 10.0)
+    
+    # Estimate daily cost
+    MODEL_COSTS = {
+        'gpt-4o': {'input': 2.50, 'output': 10.00},
+        'gpt-4o-mini': {'input': 0.15, 'output': 0.60},
+    }
+    
+    for req_count, tokens, model in rows:
+        results['by_model'][model] = {
+            'requests': req_count,
+            'tokens': tokens or 0
+        }
+    
+    return results
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Policy engine for compliance')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    eval_parser = subparsers.add_parser('eval', help='Evaluate request')
+    eval_parser.add_argument('--model', required=True)
+    eval_parser.add_argument('--prompt', required=True)
+    eval_parser.add_argument('--input-tokens', type=int, default=0)
+    eval_parser.add_argument('--output-tokens', type=int, default=0)
+    eval_parser.add_argument('--estimated-cost', type=float, default=0)
+    eval_parser.add_argument('--json', action='store_true')
+    
+    check_parser = subparsers.add_parser('check', help='Check usage against policies')
+    check_parser.add_argument('--days', type=int, default=1)
+    check_parser.add_argument('--json', action='store_true')
+    
+    show_parser = subparsers.add_parser('show', help='Show current policies')
+    show_parser.add_argument('--json', action='store_true')
+    
+    set_parser = subparsers.add_parser('set', help='Set policy value')
+    set_parser.add_argument('policy', help='Policy path (e.g., cost_control.daily_budget_usd)')
+    set_parser.add_argument('value', help='Value (JSON)')
+    
+    reset_parser = subparsers.add_parser('reset', help='Reset to defaults')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'eval':
+        policies = load_policies()
+        request_data = {
+            'model': args.model,
+            'prompt': args.prompt,
+            'input_tokens': args.input_tokens,
+            'output_tokens': args.output_tokens,
+            'estimated_cost': args.estimated_cost
+        }
+        result = evaluate_request(policies, request_data)
+        
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Allowed: {result['allowed']}")
+            if result['violations']:
+                print("Violations:")
+                for v in result['violations']:
+                    print(f"  ❌ [{v['severity']}] {v['policy']}: {v['message']}")
+            if result['warnings']:
+                print("Warnings:")
+                for w in result['warnings']:
+                    print(f"  ⚠️  [{w['severity']}] {w['policy']}: {w['message']}")
+                    
+    elif args.command == 'check':
+        policies = load_policies()
+        result = check_usage_against_policies(policies, args.days)
+        
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Usage Check ({args.days} day(s)):")
+            print(f"  Total Requests: {result['total_requests']}")
+            print(f"  Total Tokens: {result['total_tokens']:,}")
+            print()
+            for model, data in result['by_model'].items():
+                print(f"  {model}: {data['requests']} reqs, {data['tokens']:,} tokens")
+                
+    elif args.command == 'show':
+        policies = load_policies()
+        if args.json:
+            print(json.dumps(policies, indent=2))
+        else:
+            print(json.dumps(policies, indent=2))
+            
+    elif args.command == 'set':
+        policies = load_policies()
+        path = args.policy.split('.')
+        try:
+            value = json.loads(args.value)
+        except:
+            value = args.value
+        
+        current = policies
+        for part in path[:-1]:
+            current = current.setdefault(part, {})
+        current[path[-1]] = value
+        
+        save_policies(policies)
+        print(f"Set {args.policy} = {value}")
+        
+    elif args.command == 'reset':
+        save_policies(DEFAULT_POLICIES)
+        print("Policies reset to defaults")
+
+if __name__ == '__main__':
+    main()

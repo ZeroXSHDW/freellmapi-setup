@@ -1,0 +1,102 @@
+#!/bin/bash
+# freellmapi-usage - Usage analytics and cost tracking
+
+DB="/tmp/freeapi.db"
+GATEWAY="http://localhost:3001"
+KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+echo "╔═══════════════════════════════════════════════════════════╗"
+echo "║           FreeLLMAPI Usage Analytics                       ║"
+echo "╚═══════════════════════════════════════════════════════════╝"
+echo
+
+# Total requests (last 100)
+echo "📊 Last 100 requests:"
+sqlite3 "$DB" "
+SELECT 
+    COUNT(*) as total_requests,
+    SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as successful,
+    SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) as failed,
+    AVG(latency_ms) as avg_latency_ms
+FROM (
+    SELECT * FROM requests ORDER BY id DESC LIMIT 100
+);
+" 2>/dev/null | while IFS='|' read -r total success failed latency; do
+    echo "  $total requests | ✅ $success | ❌ $failed | ⏱️ ${latency:-0}ms avg"
+done
+
+# Requests by platform (last 100)
+echo
+echo "📈 Requests by Provider (last 100):"
+sqlite3 "$DB" "
+SELECT 
+    platform,
+    COUNT(*) as requests,
+    SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
+    AVG(latency_ms) as avg_ms
+FROM (
+    SELECT platform, status, latency_ms FROM requests ORDER BY id DESC LIMIT 100
+)
+GROUP BY platform
+ORDER BY requests DESC
+LIMIT 15;
+" 2>/dev/null | while IFS='|' read -r provider req succ latency; do
+    rate=0
+    if [ "$req" -gt 0 ]; then
+        rate=$(( succ * 100 / req ))
+    fi
+    printf "  %-20s %5d req  %3d%% ok  %5.0fms\n" "$provider" "$req" "$rate" "${latency:-0}"
+done
+
+# Token usage (last 100 successful)
+echo
+echo "🔤 Token Usage (last 100 successful):"
+sqlite3 "$DB" "
+SELECT 
+    SUM(input_tokens) as prompt_tok,
+    SUM(output_tokens) as comp_tok,
+    SUM(input_tokens + output_tokens) as total_tok
+FROM (
+    SELECT input_tokens, output_tokens FROM requests 
+    WHERE status = 'success' ORDER BY id DESC LIMIT 100
+);
+" 2>/dev/null | while IFS='|' read -r prompt comp total; do
+    echo "  Prompt: ${prompt:-0} | Completion: ${comp:-0} | Total: ${total:-0}"
+done
+
+# Models used (last 100 successful)
+echo
+echo "🤖 Top Models (last 100 successful):"
+sqlite3 "$DB" "
+SELECT 
+    served_model,
+    COUNT(*) as uses,
+    AVG(latency_ms) as avg_ms
+FROM (
+    SELECT served_model, latency_ms FROM requests 
+    WHERE status = 'success' ORDER BY id DESC LIMIT 100
+)
+GROUP BY served_model
+ORDER BY uses DESC
+LIMIT 10;
+" 2>/dev/null | while IFS='|' read -r model uses latency; do
+    printf "  %-40s %4d uses  %5.0fms\n" "${model:-unknown}" "$uses" "${latency:-0}"
+done
+
+# Error breakdown
+echo
+echo "🚨 Error Breakdown (last 100):"
+sqlite3 "$DB" "
+SELECT 
+    error,
+    COUNT(*) as count
+FROM (
+    SELECT error FROM requests 
+    WHERE status != 'success' ORDER BY id DESC LIMIT 100
+)
+GROUP BY error
+ORDER BY count DESC
+LIMIT 10;
+" 2>/dev/null | while IFS='|' read -r msg count; do
+    echo "  $count: ${msg:0:80}"
+done

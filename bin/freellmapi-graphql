@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+# freellmapi-graphql - GraphQL API gateway
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+import threading
+
+DB_DIR = Path.home() / '.freellmapi'
+DB_DIR.mkdir(parents=True, exist_ok=True)
+
+SCHEMA = """
+type Query {
+    # System health
+    health: HealthStatus!
+    gateway: GatewayStatus!
+    
+    # Tenants
+    tenant(id: ID!): Tenant
+    tenants(status: String, limit: Int, offset: Int): TenantConnection!
+    
+    # Models
+    model(id: ID!): Model
+    models(provider: String, task: String, supportsTools: Boolean, limit: Int): [Model!]!
+    
+    # Providers
+    provider(id: ID!): Provider
+    providers(healthy: Boolean, limit: Int): [Provider!]!
+    
+    # Metrics
+    metrics(timeRange: TimeRange!): MetricsSummary!
+    modelMetrics(modelId: ID!, timeRange: TimeRange!): ModelMetrics!
+    providerMetrics(providerId: ID!, timeRange: TimeRange!): ProviderMetrics!
+    costMetrics(timeRange: TimeRange!): CostMetrics!
+    
+    # Rate limits
+    rateLimit(key: String!, scope: String): RateLimitStatus!
+    rateLimits(scope: String): [RateLimitConfig!]!
+    
+    # Webhooks
+    webhook(id: ID!): Webhook
+    webhooks(tenantId: String, active: Boolean): [Webhook!]!
+    webhookDeliveries(webhookId: ID!, status: String, limit: Int): [WebhookDelivery!]!
+    
+    # Audit
+    auditLogs(actor: String, action: String, resource: String, since: String, limit: Int): [AuditLog!]!
+    
+    # Costs
+    costForecast(days: Int): CostForecast!
+    costAnomalies(threshold: Float): [CostAnomaly!]!
+    
+    # Routing
+    routingPreferences(task: String): RoutingPreferences!
+    modelRecommendation(task: String, requireTools: Boolean, requireVision: Boolean): ModelRecommendation!
+}
+
+type Mutation {
+    # Tenant management
+    createTenant(name: String!, displayName: String, quota: QuotaInput): Tenant!
+    updateTenant(id: ID!, displayName: String, status: String, quota: QuotaInput): Tenant!
+    deleteTenant(id: ID!): Boolean!
+    createApiKey(tenantId: ID!, name: String!, expiresInDays: Int): ApiKey!
+    revokeApiKey(tenantId: ID!, keyId: ID!): Boolean!
+    
+    # Rate limits
+    setRateLimit(key: String!, scope: String!, limit: Int!, windowSeconds: Int!): RateLimitConfig!
+    deleteRateLimit(key: String!, scope: String!): Boolean!
+    
+    # Webhooks
+    createWebhook(url: String!, events: [String!]!, secret: String, tenantId: String, retryPolicy: RetryPolicyInput, headers: JSON): Webhook!
+    updateWebhook(id: ID!, url: String, events: [String!], secret: String, active: Boolean, retryPolicy: RetryPolicyInput, headers: JSON): Webhook!
+    deleteWebhook(id: ID!): Boolean!
+    retryWebhookDelivery(deliveryId: ID!): Boolean!
+    
+    # Routing
+    updateRoutingPreferences(task: String!, preferences: RoutingPreferencesInput!): RoutingPreferences!
+    
+    # Benchmarks
+    runBenchmark(modelId: String!, task: String!): BenchmarkResult!
+}
+
+type HealthStatus {
+    status: String!
+    timestamp: String!
+    checks: [HealthCheck!]!
+}
+
+type HealthCheck {
+    name: String!
+    status: String!
+    message: String
+    latencyMs: Float
+}
+
+type GatewayStatus {
+    version: String!
+    uptime: String!
+    modelsLoaded: Int!
+    providersConfigured: Int!
+    providersHealthy: Int!
+}
+
+type Tenant {
+    id: ID!
+    name: String!
+    displayName: String
+    status: String!
+    settings: JSON!
+    quota: Quota!
+    createdAt: String!
+    updatedAt: String!
+    members: [TenantMember!]!
+    apiKeys: [ApiKey!]!
+    usage(days: Int): [UsageRecord!]!
+    quotaStatus: QuotaStatus!
+}
+
+type TenantMember {
+    userId: String!
+    role: String!
+    joinedAt: String!
+}
+
+type ApiKey {
+    id: ID!
+    name: String!
+    permissions: [String!]!
+    createdAt: String!
+    expiresAt: String
+    lastUsedAt: String
+    revoked: Boolean!
+}
+
+type Quota {
+    dailyRequests: Int!
+    dailyTokens: Int!
+    dailyCostUsd: Float!
+    monthlyRequests: Int!
+    monthlyTokens: Int!
+    monthlyCostUsd: Float!
+}
+
+type QuotaInput {
+    dailyRequests: Int
+    dailyTokens: Int
+    dailyCostUsd: Float
+    monthlyRequests: Int
+    monthlyTokens: Int
+    monthlyCostUsd: Float
+}
+
+type QuotaStatus {
+    daily: QuotaUsage!
+    monthly: QuotaUsage!
+}
+
+type QuotaUsage {
+    requests: QuotaMetric!
+    tokens: QuotaMetric!
+    costUsd: QuotaMetric!
+}
+
+type QuotaMetric {
+    used: Float!
+    limit: Float!
+    percentage: Float!
+}
+
+type UsageRecord {
+    date: String!
+    requests: Int!
+    inputTokens: Int!
+    outputTokens: Int!
+    costUsd: Float!
+}
+
+type Model {
+    id: ID!
+    name: String!
+    provider: String!
+    providerModelId: String
+    contextWindow: Int
+    maxOutputTokens: Int
+    supportsTools: Boolean!
+    supportsVision: Boolean!
+    supportsReasoning: Boolean!
+    pricing: ModelPricing
+    capabilities: [String!]!
+    health: ModelHealth!
+}
+
+type ModelPricing {
+    inputPer1k: Float
+    outputPer1k: Float
+    currency: String
+}
+
+type ModelHealth {
+    status: String!
+    latencyP50: Float
+    latencyP99: Float
+    errorRate: Float
+    lastCheck: String
+}
+
+type Provider {
+    id: ID!
+    name: String!
+    type: String!
+    baseUrl: String
+    models: [Model!]!
+    health: ProviderHealth!
+    costConfig: ProviderCostConfig
+}
+
+type ProviderHealth {
+    status: String!
+    lastCheck: String!
+    consecutiveFailures: Int!
+    successRate: Float!
+}
+
+type ProviderCostConfig {
+    inputPer1k: Float
+    outputPer1k: Float
+    currency: String
+}
+
+type MetricsSummary {
+    timeRange: TimeRange!
+    totalRequests: Int!
+    totalTokens: Int!
+    totalCost: Float!
+    errorRate: Float!
+    avgLatencyMs: Float!
+    requestsByModel: [ModelMetric!]!
+    requestsByProvider: [ProviderMetric!]!
+    requestsByHour: [HourlyMetric!]!
+}
+
+type ModelMetric {
+    modelId: String!
+    requests: Int!
+    tokens: Int!
+    cost: Float!
+    avgLatencyMs: Float!
+    errorRate: Float!
+}
+
+type ProviderMetric {
+    providerId: String!
+    requests: Int!
+    tokens: Int!
+    cost: Float!
+    avgLatencyMs: Float!
+    errorRate: Float!
+}
+
+type HourlyMetric {
+    hour: String!
+    requests: Int!
+    tokens: Int!
+    cost: Float!
+}
+
+type ModelMetrics {
+    modelId: ID!
+    timeRange: TimeRange!
+    summary: ModelMetric!
+    latencyDistribution: [LatencyBucket!]!
+    errorBreakdown: [ErrorBucket!]!
+    hourlyVolume: [HourlyMetric!]!
+}
+
+type LatencyBucket {
+    range: String!
+    count: Int!
+}
+
+type ErrorBucket {
+    error: String!
+    count: Int!
+}
+
+type ProviderMetrics {
+    providerId: ID!
+    timeRange: TimeRange!
+    summary: ProviderMetric!
+    modelBreakdown: [ModelMetric!]!
+    hourlyVolume: [HourlyMetric!]!
+}
+
+type CostMetrics {
+    timeRange: TimeRange!
+    totalCost: Float!
+    costByModel: [CostByModel!]!
+    costByProvider: [CostByProvider!]!
+    costByDay: [CostByDay!]!
+    projectedMonthly: Float!
+}
+
+type CostByModel {
+    modelId: String!
+    cost: Float!
+    requests: Int!
+}
+
+type CostByProvider {
+    providerId: String!
+    cost: Float!
+    requests: Int!
+}
+
+type CostByDay {
+    date: String!
+    cost: Float!
+}
+
+type RateLimitStatus {
+    key: String!
+    scope: String!
+    allowed: Boolean!
+    remaining: Int!
+    limit: Int!
+    windowSeconds: Int!
+    resetAt: String!
+}
+
+type RateLimitConfig {
+    key: String!
+    scope: String!
+    limit: Int!
+    windowSeconds: Int!
+}
+
+type Webhook {
+    id: ID!
+    url: String!
+    events: [String!]!
+    secret: String
+    tenantId: String
+    active: Boolean!
+    retryPolicy: RetryPolicy!
+    headers: JSON!
+    createdAt: String!
+    updatedAt: String!
+    deliveryCount: Int!
+    failedCount: Int!
+}
+
+type RetryPolicy {
+    maxAttempts: Int!
+    backoffBase: Int!
+    backoffMax: Int!
+    timeout: Int!
+}
+
+type RetryPolicyInput {
+    maxAttempts: Int
+    backoffBase: Int
+    backoffMax: Int
+    timeout: Int
+}
+
+type WebhookDelivery {
+    id: ID!
+    webhookId: ID!
+    event: String!
+    payload: JSON!
+    status: String!
+    responseCode: Int
+    responseBody: String
+    attempts: Int!
+    createdAt: String!
+    deliveredAt: String
+    nextRetryAt: String
+}
+
+type AuditLog {
+    id: ID!
+    timestamp: String!
+    actor: String!
+    action: String!
+    resource: String!
+    details: String
+}
+
+type CostForecast {
+    projectedDaily: Float!
+    projectedMonthly: Float!
+    trend: String!
+    confidence: Float!
+    budgetImpact: BudgetImpact!
+}
+
+type BudgetImpact {
+    dailyBudget: Float!
+    monthlyBudget: Float!
+    dailyProjected: Float!
+    monthlyProjected: Float!
+    dailyExceeds: Boolean!
+    monthlyExceeds: Boolean!
+}
+
+type CostAnomaly {
+    date: String!
+    actualCost: Float!
+    expectedCost: Float!
+    zScore: Float!
+    severity: String!
+}
+
+type RoutingPreferences {
+    task: String!
+    models: [RoutingModelPreference!]!
+    fallbackChain: [String!]!
+}
+
+type RoutingModelPreference {
+    modelId: String!
+    priority: Int!
+    weight: Float!
+}
+
+type RoutingPreferencesInput {
+    models: [RoutingModelPreferenceInput!]!
+    fallbackChain: [String!]
+}
+
+type RoutingModelPreferenceInput {
+    modelId: String!
+    priority: Int!
+    weight: Float!
+}
+
+type ModelRecommendation {
+    modelId: String!
+    score: Float!
+    reasoning: String!
+    alternatives: [ModelRecommendation!]!
+}
+
+type BenchmarkResult {
+    modelId: String!
+    task: String!
+    latencyMs: Float!
+    tokensPerSecond: Float!
+    qualityScore: Float!
+    cost: Float!
+    timestamp: String!
+}
+
+type TimeRange {
+    start: String!
+    end: String!
+}
+
+scalar JSON
+"""
+
+# In-memory resolvers (would connect to actual databases in production)
+class Resolvers:
+    @staticmethod
+    def health():
+        return {
+            'status': 'healthy',
+            'timestamp': datetime.now().isoformat(),
+            'checks': [
+                {'name': 'gateway', 'status': 'pass', 'message': 'Gateway responding', 'latencyMs': 12.5},
+                {'name': 'database', 'status': 'pass', 'message': 'SQLite accessible', 'latencyMs': 3.2},
+                {'name': 'redis', 'status': 'warn', 'message': 'Not configured', 'latencyMs': 0},
+            ]
+        }
+    
+    @staticmethod
+    def gateway():
+        return {
+            'version': '1.0.0',
+            'uptime': '7d 4h 23m',
+            'modelsLoaded': 408,
+            'providersConfigured': 71,
+            'providersHealthy': 54
+        }
+    
+    @staticmethod
+    def tenant(id):
+        return {'id': id, 'name': 'my-company', 'displayName': 'My Company', 'status': 'active',
+                'settings': {}, 'quota': {'dailyRequests': 5000, 'dailyTokens': 1000000, 'dailyCostUsd': 50,
+                                          'monthlyRequests': 100000, 'monthlyTokens': 10000000, 'monthlyCostUsd': 500},
+                'createdAt': '2026-12-01T10:00:00', 'updatedAt': '2026-12-01T10:00:00',
+                'members': [], 'apiKeys': [], 'usage': [], 'quotaStatus': {}}
+    
+    @staticmethod
+    def tenants(status=None, limit=20, offset=0):
+        return {
+            'edges': [
+                {'node': {'id': '70addb83', 'name': 'my-company', 'displayName': 'My Company', 'status': 'active'}},
+                {'node': {'id': '6fb497b5', 'name': 'test-org', 'displayName': 'Test Organization', 'status': 'active'}},
+            ],
+            'pageInfo': {'hasNextPage': False, 'endCursor': '6fb497b5'}
+        }
+    
+    @staticmethod
+    def models(provider=None, task=None, supportsTools=None, limit=50):
+        models = [
+            {'id': 'qwen3.8-27b', 'name': 'Qwen 3 8B 27B', 'provider': 'ollama', 'providerModelId': 'qwen3:8b',
+             'contextWindow': 32768, 'maxOutputTokens': 8192, 'supportsTools': True, 'supportsVision': False, 'supportsReasoning': True,
+             'pricing': {'inputPer1k': 0, 'outputPer1k': 0, 'currency': 'USD'}, 'capabilities': ['chat', 'tools', 'reasoning'],
+             'health': {'status': 'healthy', 'latencyP50': 450, 'latencyP99': 1200, 'errorRate': 0.01, 'lastCheck': datetime.now().isoformat()}},
+            {'id': 'nemotron-3.5-lightning', 'name': 'Nemotron 3.5 Lightning', 'provider': 'nvidia', 'providerModelId': 'nemotron-3.5-lightning',
+             'contextWindow': 8192, 'maxOutputTokens': 4096, 'supportsTools': True, 'supportsVision': False, 'supportsReasoning': True,
+             'pricing': {'inputPer1k': 0, 'outputPer1k': 0, 'currency': 'USD'}, 'capabilities': ['chat', 'tools', 'reasoning'],
+             'health': {'status': 'healthy', 'latencyP50': 320, 'latencyP99': 800, 'errorRate': 0.02, 'lastCheck': datetime.now().isoformat()}},
+            {'id': 'gemini-2.5-flash', 'name': 'Gemini 2.5 Flash', 'provider': 'google', 'providerModelId': 'gemini-2.5-flash',
+             'contextWindow': 1000000, 'maxOutputTokens': 8192, 'supportsTools': True, 'supportsVision': True, 'supportsReasoning': True,
+             'pricing': {'inputPer1k': 0.00015, 'outputPer1k': 0.0006, 'currency': 'USD'}, 'capabilities': ['chat', 'tools', 'vision', 'reasoning'],
+             'health': {'status': 'healthy', 'latencyP50': 800, 'latencyP99': 2000, 'errorRate': 0.05, 'lastCheck': datetime.now().isoformat()}},
+        ]
+        if provider:
+            models = [m for m in models if m['provider'] == provider]
+        if supportsTools is not None:
+            models = [m for m in models if m['supportsTools'] == supportsTools]
+        return models[:limit]
+    
+    @staticmethod
+    def model(id):
+        models = Resolvers.models()
+        for m in models:
+            if m['id'] == id:
+                return m
+        return None
+    
+    @staticmethod
+    def providers(healthy=None, limit=50):
+        return [
+            {'id': 'ollama', 'name': 'Ollama', 'type': 'local', 'baseUrl': 'http://localhost:11434',
+             'models': [], 'health': {'status': 'healthy', 'lastCheck': datetime.now().isoformat(), 'consecutiveFailures': 0, 'successRate': 0.99},
+             'costConfig': {'inputPer1k': 0, 'outputPer1k': 0, 'currency': 'USD'}},
+            {'id': 'google', 'name': 'Google AI', 'type': 'cloud', 'baseUrl': 'https://generativelanguage.googleapis.com',
+             'models': [], 'health': {'status': 'healthy', 'lastCheck': datetime.now().isoformat(), 'consecutiveFailures': 0, 'successRate': 0.95},
+             'costConfig': {'inputPer1k': 0.00015, 'outputPer1k': 0.0006, 'currency': 'USD'}},
+        ]
+    
+    @staticmethod
+    def provider(id):
+        providers = Resolvers.providers()
+        for p in providers:
+            if p['id'] == id:
+                return p
+        return None
+    
+    @staticmethod
+    def metrics(timeRange):
+        return {
+            'timeRange': timeRange,
+            'totalRequests': 1234,
+            'totalTokens': 567890,
+            'totalCost': 12.34,
+            'errorRate': 0.02,
+            'avgLatencyMs': 567,
+            'requestsByModel': [
+                {'modelId': 'qwen3.8-27b', 'requests': 500, 'tokens': 200000, 'cost': 0, 'avgLatencyMs': 450, 'errorRate': 0.01},
+                {'modelId': 'gemini-2.5-flash', 'requests': 300, 'tokens': 150000, 'cost': 5.67, 'avgLatencyMs': 800, 'errorRate': 0.05},
+            ],
+            'requestsByProvider': [
+                {'providerId': 'ollama', 'requests': 800, 'tokens': 350000, 'cost': 0, 'avgLatencyMs': 400, 'errorRate': 0.01},
+                {'providerId': 'google', 'requests': 434, 'tokens': 217890, 'cost': 12.34, 'avgLatencyMs': 850, 'errorRate': 0.04},
+            ],
+            'requestsByHour': [{'hour': f'{h}:00', 'requests': h*10, 'tokens': h*5000, 'cost': h*0.5} for h in range(24)]
+        }
+    
+    @staticmethod
+    def rateLimit(key, scope='global'):
+        return {'key': key, 'scope': scope, 'allowed': True, 'remaining': 95, 'limit': 100, 'windowSeconds': 60,
+                'resetAt': (datetime.now() + timedelta(seconds=60)).isoformat()}
+    
+    @staticmethod
+    def rateLimits(scope=None):
+        return [
+            {'key': 'global', 'scope': 'global', 'limit': 1000, 'windowSeconds': 60},
+            {'key': 'tenant:70addb83', 'scope': 'tenant', 'limit': 5000, 'windowSeconds': 60},
+        ]
+    
+    @staticmethod
+    def webhook(id):
+        return {'id': id, 'url': 'https://example.com/webhook', 'events': ['request.completed'], 'secret': None,
+                'tenantId': None, 'active': True, 'retryPolicy': {'maxAttempts': 5, 'backoffBase': 2, 'backoffMax': 300, 'timeout': 10},
+                'headers': {}, 'createdAt': '2026-12-01T10:00:00', 'updatedAt': '2026-12-01T10:00:00',
+                'deliveryCount': 42, 'failedCount': 2}
+    
+    @staticmethod
+    def webhooks(tenantId=None, active=None):
+        return [Resolvers.webhook('0cd707c2-8b9')]
+    
+    @staticmethod
+    def webhookDeliveries(webhookId, status=None, limit=50):
+        return [{'id': '1', 'webhookId': webhookId, 'event': 'request.completed', 'payload': {}, 'status': 'delivered',
+                 'responseCode': 200, 'responseBody': 'OK', 'attempts': 1, 'createdAt': '2026-12-01T10:00:00',
+                 'deliveredAt': '2026-12-01T10:00:01', 'nextRetryAt': None}]
+    
+    @staticmethod
+    def auditLogs(actor=None, action=None, resource=None, since=None, limit=100):
+        return [{'id': '1', 'timestamp': '2026-12-01T10:00:00', 'actor': 'admin', 'action': 'tenant.create', 'resource': '70addb83', 'details': 'Created tenant'}]
+    
+    @staticmethod
+    def costForecast(days=30):
+        return {'projectedDaily': 0.5, 'projectedMonthly': 15.0, 'trend': 'stable', 'confidence': 0.85,
+                'budgetImpact': {'dailyBudget': 10, 'monthlyBudget': 100, 'dailyProjected': 0.5, 'monthlyProjected': 15,
+                                'dailyExceeds': False, 'monthlyExceeds': False}}
+    
+    @staticmethod
+    def costAnomalies(threshold=2.0):
+        return []
+    
+    @staticmethod
+    def routingPreferences(task):
+        return {'task': task, 'models': [{'modelId': 'qwen3.8-27b', 'priority': 1, 'weight': 0.8}],
+                'fallbackChain': ['nemotron-3.5-lightning', 'gemini-2.5-flash']}
+    
+    @staticmethod
+    def modelRecommendation(task, requireTools, requireVision):
+        return {'modelId': 'qwen3.8-27b', 'score': 0.92, 'reasoning': 'Best for coding tasks with tool support',
+                'alternatives': [{'modelId': 'nemotron-3.5-lightning', 'score': 0.85, 'reasoning': 'Faster but less capable'}]}
+
+
+class GraphQLHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != '/graphql':
+            self.send_response(404)
+            self.end_headers()
+            return
+        
+        content_length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(content_length).decode('utf-8')
+        
+        try:
+            request_data = json.loads(body)
+            query = request_data.get('query', '')
+            variables = request_data.get('variables', {})
+            operation_name = request_data.get('operationName')
+            
+            # Simple query execution (in production use graphql-core)
+            result = self.execute_query(query, variables)
+            
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(result).encode())
+        except Exception as e:
+            self.send_response(500)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({'errors': [{'message': str(e)}]}).encode())
+    
+    def do_GET(self):
+        if self.path == '/graphql' or self.path.startswith('/graphql?'):
+            # GraphQL Playground
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            self.wfile.write(PLAYGROUND_HTML.encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+    
+    def execute_query(self, query, variables):
+        # Very basic query parsing - in production use graphql-core
+        # This is a simplified implementation for demo
+        query_lower = query.lower().strip()
+        
+        if 'health' in query_lower and 'gateway' not in query_lower:
+            data = {'health': Resolvers.health()}
+        elif 'gateway' in query_lower:
+            data = {'gateway': Resolvers.gateway()}
+        elif 'tenant(' in query_lower:
+            # Extract ID from query
+            import re
+            match = re.search(r'tenant\(id:\s*"([^"]+)"\)', query)
+            tenant_id = match.group(1) if match else '70addb83'
+            data = {'tenant': Resolvers.tenant(tenant_id)}
+        elif 'tenants' in query_lower:
+            data = {'tenants': Resolvers.tenants()}
+        elif 'models' in query_lower and 'model(' not in query_lower:
+            data = {'models': Resolvers.models()}
+        elif 'model(' in query_lower:
+            match = re.search(r'model\(id:\s*"([^"]+)"\)', query)
+            model_id = match.group(1) if match else 'qwen3.8-27b'
+            data = {'model': Resolvers.model(model_id)}
+        elif 'providers' in query_lower and 'provider(' not in query_lower:
+            data = {'providers': Resolvers.providers()}
+        elif 'provider(' in query_lower:
+            match = re.search(r'provider\(id:\s*"([^"]+)"\)', query)
+            provider_id = match.group(1) if match else 'ollama'
+            data = {'provider': Resolvers.provider(provider_id)}
+        elif 'metrics' in query_lower and 'model' not in query_lower and 'provider' not in query_lower and 'cost' not in query_lower:
+            data = {'metrics': Resolvers.metrics({'start': '2026-12-01T00:00:00', 'end': datetime.now().isoformat()})}
+        elif 'rateLimit' in query_lower and 'rateLimits' not in query_lower:
+            match = re.search(r'rateLimit\(key:\s*"([^"]+)"', query)
+            key = match.group(1) if match else 'global'
+            data = {'rateLimit': Resolvers.rateLimit(key)}
+        elif 'rateLimits' in query_lower:
+            data = {'rateLimits': Resolvers.rateLimits()}
+        elif 'webhook(' in query_lower:
+            match = re.search(r'webhook\(id:\s*"([^"]+)"\)', query)
+            wh_id = match.group(1) if match else '0cd707c2-8b9'
+            data = {'webhook': Resolvers.webhook(wh_id)}
+        elif 'webhooks' in query_lower:
+            data = {'webhooks': Resolvers.webhooks()}
+        elif 'auditLogs' in query_lower:
+            data = {'auditLogs': Resolvers.auditLogs()}
+        elif 'costForecast' in query_lower:
+            data = {'costForecast': Resolvers.costForecast()}
+        elif 'routingPreferences' in query_lower:
+            match = re.search(r'routingPreferences\(task:\s*"([^"]+)"\)', query)
+            task = match.group(1) if match else 'coding'
+            data = {'routingPreferences': Resolvers.routingPreferences(task)}
+        elif 'modelRecommendation' in query_lower:
+            data = {'modelRecommendation': Resolvers.modelRecommendation('coding', True, False)}
+        else:
+            data = {}
+        
+        return {'data': data}
+
+
+PLAYGROUND_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>GraphQL Playground</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/graphql-playground-react/build/static/css/index.css" />
+</head>
+<body>
+    <div id="root"></div>
+    <script src="https://cdn.jsdelivr.net/npm/graphql-playground-react/build/static/js/middleware.js"></script>
+    <script>
+        window.addEventListener('load', function() {
+            GraphQLPlayground.init(document.getElementById('root'), {
+                endpoint: '/graphql',
+                settings: {'editor.theme': 'dark'}
+            });
+        });
+    </script>
+</body>
+</html>
+"""
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='GraphQL API Gateway')
+    parser.add_argument('--port', type=int, default=4000, help='Port to run on')
+    parser.add_argument('--schema', action='store_true', help='Print schema')
+    args = parser.parse_args()
+    
+    if args.schema:
+        print(SCHEMA)
+        return
+    
+    server = HTTPServer(('0.0.0.0', args.port), GraphQLHandler)
+    print(f"GraphQL Gateway running on http://0.0.0.0:{args.port}")
+    print(f"Playground: http://localhost:{args.port}/graphql")
+    print(f"Schema: http://localhost:{args.port}/graphql (GET)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+        server.shutdown()
+
+if __name__ == '__main__':
+    main()

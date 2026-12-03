@@ -1,0 +1,167 @@
+name: deep-research
+description: Deep research with multi-perspective analysis, debate, and ensemble synthesis
+version: "1.0"
+timeout: 7200
+
+params:
+  - name: topic
+    required: true
+    description: Research topic
+  - name: perspectives
+    required: false
+    default: "technical,business,ethical,future"
+    description: Comma-separated perspectives
+  - name: depth
+    required: false
+    default: "comprehensive"
+    description: Research depth
+  - name: sources_min
+    required: false
+    default: "10"
+    description: Minimum sources per perspective
+
+steps:
+  # Phase 1: Perspective Research (parallel)
+  - id: perspective_research
+    parallel:
+      - id: technical_research
+        agent: researcher
+        prompt: |
+          Research "{{topic}}" from a TECHNICAL perspective.
+          
+          Depth: {{depth}}
+          Minimum sources: {{sources_min}}
+          
+          Focus: architecture, algorithms, performance, scalability, implementation details, tools, frameworks.
+          Provide: key findings, technical challenges, solutions, code examples, benchmarks.
+        output: technical_findings
+      
+      - id: business_research
+        agent: analyst
+        prompt: |
+          Research "{{topic}}" from a BUSINESS perspective.
+          
+          Depth: {{depth}}
+          Minimum sources: {{sources_min}}
+          
+          Focus: market size, competitors, business models, ROI, adoption trends, pricing, go-to-market.
+          Provide: market analysis, competitive landscape, business opportunities, risks.
+        output: business_findings
+      
+      - id: ethical_research
+        agent: critic
+        prompt: |
+          Research "{{topic}}" from an ETHICAL/SOCIETAL perspective.
+          
+          Depth: {{depth}}
+          Minimum sources: {{sources_min}}
+          
+          Focus: privacy, bias, fairness, regulation, societal impact, accessibility, misuse potential.
+          Provide: ethical concerns, regulatory landscape, mitigation strategies, guidelines.
+        output: ethical_findings
+      
+      - id: future_research
+        agent: visionary
+        prompt: |
+          Research "{{topic}}" from a FUTURE/TRENDS perspective.
+          
+          Depth: {{depth}}
+          Minimum sources: {{sources_min}}
+          
+          Focus: emerging trends, roadmap, breakthroughs, convergence with other tech, long-term impact.
+          Provide: predictions, timeline, key milestones, wild cards, investment areas.
+        output: future_findings
+
+  # Phase 2: Cross-Perspective Debate
+  - id: debate_technical_vs_business
+    agent: reasoner
+    prompt: |
+      Debate: TECHNICAL vs BUSINESS priorities for "{{topic}}"
+      
+      Technical: {{technical_findings}}
+      Business: {{business_findings}}
+      
+      Identify: conflicts, trade-offs, alignment opportunities, recommended balance.
+    output: tech_business_debate
+
+  - id: debate_innovation_vs_ethics
+    agent: critic
+    prompt: |
+      Debate: INNOVATION vs ETHICS for "{{topic}}"
+      
+      Future/Innovation: {{future_findings}}
+      Ethics: {{ethical_findings}}
+      
+      Identify: tension points, guardrails needed, responsible innovation path.
+    output: innovation_ethics_debate
+
+  # Phase 3: Ensemble Synthesis (multiple agents vote)
+  - id: ensemble_synthesis
+    parallel:
+      - id: synthesis_1
+        agent: synthesizer
+        prompt: |
+          Synthesize comprehensive report on "{{topic}}":
+          
+          Technical: {{technical_findings}}
+          Business: {{business_findings}}
+          Ethical: {{ethical_findings}}
+          Future: {{future_findings}}
+          Debates: {{tech_business_debate}}, {{innovation_ethics_debate}}
+          
+          Structure: Executive Summary, Technical Deep-Dive, Business Case, Ethical Framework, Future Outlook, Recommendations.
+        output: synthesis_1
+      
+      - id: synthesis_2
+        agent: architect
+        prompt: |
+          Create architectural perspective on "{{topic}}":
+          
+          Technical: {{technical_findings}}
+          Future: {{future_findings}}
+          Debates: {{tech_business_debate}}, {{innovation_ethics_debate}}
+          
+          Focus: system design, integration patterns, scalability, technology choices, evolution path.
+        output: synthesis_2
+      
+      - id: synthesis_3
+        agent: planner
+        prompt: |
+          Create actionable roadmap for "{{topic}}":
+          
+          All Findings: {{technical_findings}}, {{business_findings}}, {{ethical_findings}}, {{future_findings}}
+          Debates: {{tech_business_debate}}, {{innovation_ethics_debate}}
+          
+          Structure: Phases, Milestones, Resources, Risks, Success Metrics, Decision Points.
+        output: synthesis_3
+
+  # Phase 4: Final Consensus
+  - id: final_consensus
+    agent: synthesizer
+    prompt: |
+      Create FINAL CONSENSUS REPORT on "{{topic}}":
+      
+      Synthesis 1 (General): {{synthesis_1}}
+      Synthesis 2 (Architecture): {{synthesis_2}}
+      Synthesis 3 (Roadmap): {{synthesis_3}}
+      
+      Resolve any conflicts between syntheses. Provide single authoritative report with:
+      1. Executive Summary (1 page)
+      2. Technical Architecture
+      3. Business Strategy
+      4. Ethical Guidelines
+      5. Future Roadmap (30/60/90/365 days)
+      6. Key Decisions Needed
+      7. Risk Register
+      8. Success Metrics
+    output: final_report
+    checkpoint: true
+
+outputs:
+  - final_report
+  - technical_findings
+  - business_findings
+  - ethical_findings
+  - future_findings
+  - tech_business_debate
+  - innovation_ethics_debate

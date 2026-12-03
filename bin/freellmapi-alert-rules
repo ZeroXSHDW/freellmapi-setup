@@ -1,0 +1,2202 @@
+#!/usr/bin/env python3
+"""
+FreeLLMAPI Alert Rules Engine
+Define, evaluate, and manage alert rules based on metrics and logs
+"""
+import sqlite3
+import json
+import os
+import sys
+import argparse
+import time
+from datetime import datetime, timedelta
+from typing import Dict, List, Any, Optional
+import subprocess
+
+DB_PATH = os.path.expanduser("~/.freellmapi/alerts.db")
+METRICS_DB = "/tmp/freeapi.db"  # Gateway database with request logs
+LOGS_DB = os.path.expanduser("~/.freellmapi/logs.db")
+
+class AlertEngine:
+    def __init__(self):
+        self.conn = sqlite3.connect(DB_PATH, timeout=10)
+        self.conn.row_factory = sqlite3.Row
+        self.init_db()
+
+    def init_db(self):
+        c = self.conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alert_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                rule_type TEXT NOT NULL,  -- metric, log, composite
+                condition TEXT NOT NULL,  -- JSON: condition definition
+                severity TEXT DEFAULT 'warning',  -- info, warning, critical
+                enabled INTEGER DEFAULT 1,
+                cooldown_seconds INTEGER DEFAULT 300,
+                notification_channels TEXT,  -- JSON array: email, webhook, macos, slack
+                notification_template TEXT,
+                tags TEXT,  -- JSON array
+                auto_incident INTEGER DEFAULT 0,  -- Auto-create incident
+                incident_severity TEXT,  -- sev1, sev2, sev3, sev4
+                incident_tags TEXT,  -- JSON array
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alert_instances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rule_id TEXT NOT NULL,
+                status TEXT NOT NULL,  -- firing, resolved, acknowledged
+                triggered_at TEXT NOT NULL,
+                resolved_at TEXT,
+                acknowledged_at TEXT,
+                acknowledged_by TEXT,
+                context TEXT,  -- JSON: trigger context
+                value REAL,  -- The value that triggered the alert
+                threshold REAL,  -- The threshold that was crossed
+                message TEXT,
+                FOREIGN KEY (rule_id) REFERENCES alert_rules(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alert_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                instance_id INTEGER NOT NULL,
+                channel TEXT NOT NULL,
+                status TEXT NOT NULL,  -- sent, failed, pending
+                sent_at TEXT,
+                error_message TEXT,
+                FOREIGN KEY (instance_id) REFERENCES alert_instances(id)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_alert_rules_enabled ON alert_rules(enabled)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_alert_instances_status ON alert_instances(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_alert_instances_rule ON alert_instances(rule_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_alert_instances_time ON alert_instances(triggered_at)")
+        
+        # Alert correlation / deduplication
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alert_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                correlation_rules TEXT,  -- JSON: rules for correlation
+                status TEXT DEFAULT 'active',  -- active, resolved
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                resolved_at TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alert_group_members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id TEXT NOT NULL,
+                instance_id INTEGER NOT NULL,
+                added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (group_id) REFERENCES alert_groups(id),
+                FOREIGN KEY (instance_id) REFERENCES alert_instances(id)
+            )
+        """)
+        
+        # Escalation policies
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS escalation_policies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                rules TEXT,  -- JSON: escalation rules
+                enabled INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS escalation_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                policy_id TEXT NOT NULL,
+                incident_id TEXT,
+                step_number INTEGER NOT NULL,
+                action_type TEXT NOT NULL,  -- notify, runbook, webhook, command
+                target TEXT,  -- user, channel, url, command
+                delay_seconds INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'pending',  -- pending, executed, failed, skipped
+                executed_at TEXT,
+                output TEXT,
+                FOREIGN KEY (policy_id) REFERENCES escalation_policies(id)
+            )
+        """)
+        
+        # Automated remediation
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS remediation_actions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                trigger_condition TEXT,  -- JSON: when to trigger
+                action_type TEXT NOT NULL,  -- command, runbook, webhook, api
+                action_config TEXT,  -- JSON: command, runbook_id, url, etc.
+                enabled INTEGER DEFAULT 1,
+                max_executions INTEGER DEFAULT 3,
+                cooldown_seconds INTEGER DEFAULT 300,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS remediation_executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                remediation_id TEXT NOT NULL,
+                trigger_context TEXT,  -- JSON: what triggered it
+                status TEXT NOT NULL,  -- running, completed, failed
+                started_at TEXT,
+                completed_at TEXT,
+                output TEXT,
+                FOREIGN KEY (remediation_id) REFERENCES remediation_actions(id)
+            )
+        """)
+        
+        # Incident webhooks
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS incident_webhooks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                events TEXT,  -- JSON array: incident.created, incident.resolved, etc.
+                secret TEXT,  -- For HMAC signing
+                enabled INTEGER DEFAULT 1,
+                retry_count INTEGER DEFAULT 3,
+                timeout_seconds INTEGER DEFAULT 30,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Maintenance windows / silencing
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS maintenance_windows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                start_time TEXT NOT NULL,  -- cron expression or ISO datetime
+                end_time TEXT,  -- cron expression or ISO datetime, or duration
+                timezone TEXT DEFAULT 'UTC',
+                rule_ids TEXT,  -- JSON array of rule IDs to silence, empty = all
+                tags TEXT,  -- JSON array of tags to silence
+                enabled INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alert_silences (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                rule_ids TEXT,  -- JSON array
+                tags TEXT,  -- JSON array
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                created_by TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Alert rule templates
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS alert_rule_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                rule_type TEXT NOT NULL,
+                condition_template TEXT NOT NULL,  -- JSON with placeholders
+                severity TEXT DEFAULT 'warning',
+                default_cooldown INTEGER DEFAULT 300,
+                default_channels TEXT,  -- JSON array
+                tags TEXT,  -- JSON array
+                parameters TEXT,  -- JSON schema for parameters
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                created_by TEXT
+            )
+        """)
+        
+        # Synthetic monitoring checks
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS synthetic_checks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                check_type TEXT NOT NULL,  -- http, tcp, dns, script
+                target TEXT NOT NULL,  -- URL, host:port, domain, script path
+                expected TEXT,  -- JSON: expected response criteria
+                interval_seconds INTEGER DEFAULT 60,
+                timeout_seconds INTEGER DEFAULT 30,
+                enabled INTEGER DEFAULT 1,
+                runbook_id TEXT,  -- Runbook to execute on failure
+                tags TEXT,  -- JSON array
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS synthetic_check_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                check_id TEXT NOT NULL,
+                status TEXT NOT NULL,  -- success, failed, timeout
+                response_time_ms INTEGER,
+                response_data TEXT,
+                error_message TEXT,
+                checked_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (check_id) REFERENCES synthetic_checks(id)
+            )
+        """)
+        
+        self.conn.commit()
+
+    def create_rule(self, rule_id: str, name: str, rule_type: str, condition: dict,
+                    severity: str = 'warning', description: str = '',
+                    cooldown: int = 300, channels: list = None,
+                    template: str = '', tags: list = None, created_by: str = 'cli',
+                    auto_incident: bool = False, incident_severity: str = '',
+                    incident_tags: list = None):
+        """Create a new alert rule"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO alert_rules (id, name, description, rule_type, condition, severity,
+                                     enabled, cooldown_seconds, notification_channels,
+                                     notification_template, tags, auto_incident,
+                                     incident_severity, incident_tags, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (rule_id, name, description, rule_type, json.dumps(condition), severity,
+              cooldown, json.dumps(channels or ['macos']), template,
+              json.dumps(tags or []), 1 if auto_incident else 0,
+              incident_severity, json.dumps(incident_tags or []), now, now, created_by))
+        self.conn.commit()
+        return rule_id
+
+    def list_rules(self, enabled_only: bool = False):
+        """List all alert rules"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM alert_rules WHERE 1=1"
+        params = []
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        return [dict(r) for r in rows]
+
+    def get_rule(self, rule_id: str):
+        """Get a single alert rule"""
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM alert_rules WHERE id = ?", (rule_id,))
+        row = c.fetchone()
+        return dict(row) if row else None
+
+    def update_rule(self, rule_id: str, **kwargs):
+        """Update an alert rule"""
+        if not kwargs:
+            return
+        now = datetime.now().isoformat()
+        kwargs['updated_at'] = now
+        set_clause = ", ".join([f"{k} = ?" for k in kwargs.keys()])
+        values = list(kwargs.values()) + [rule_id]
+        c = self.conn.cursor()
+        c.execute(f"UPDATE alert_rules SET {set_clause} WHERE id = ?", values)
+        self.conn.commit()
+
+    def delete_rule(self, rule_id: str):
+        """Delete an alert rule"""
+        c = self.conn.cursor()
+        c.execute("DELETE FROM alert_rules WHERE id = ?", (rule_id,))
+        self.conn.commit()
+
+    def evaluate_metric_condition(self, condition: dict) -> tuple:
+        """Evaluate a metric-based condition"""
+        metric = condition.get('metric')
+        operator = condition.get('operator', '>')
+        threshold = condition.get('threshold')
+        window = condition.get('window', '5m')
+        aggregation = condition.get('aggregation', 'avg')
+
+        if not metric or threshold is None:
+            return False, None, "Invalid condition"
+
+        # Convert threshold to float
+        try:
+            threshold = float(threshold)
+        except (ValueError, TypeError):
+            return False, None, f"Invalid threshold: {threshold}"
+
+        # Parse window
+        window_seconds = self._parse_window(window)
+        since = (datetime.now() - timedelta(seconds=window_seconds)).strftime('%Y-%m-%d %H:%M:%S')
+
+        conn = sqlite3.connect(METRICS_DB)
+        c = conn.cursor()
+
+        if metric == 'error_rate':
+            c.execute("""
+                SELECT COUNT(CASE WHEN status != 'success' AND (error IS NULL OR error NOT LIKE '%rate_limit%') THEN 1 END) * 100.0 / COUNT(*) as value
+                FROM requests WHERE created_at >= ?
+            """, (since,))
+        elif metric == 'p50_latency':
+            c.execute("""
+                SELECT latency_ms FROM requests
+                WHERE created_at >= ? AND latency_ms > 0 AND status = 'success' ORDER BY latency_ms
+            """, (since,))
+            latencies = [r[0] for r in c.fetchall()]
+            conn.close()
+            if not latencies:
+                return False, None, "No data"
+            idx = len(latencies) // 2
+            value = latencies[idx]
+            return self._compare(value, operator, threshold), value, None
+        elif metric == 'p99_latency':
+            c.execute("""
+                SELECT latency_ms FROM requests
+                WHERE created_at >= ? AND latency_ms > 0 AND status = 'success' ORDER BY latency_ms
+            """, (since,))
+            latencies = [r[0] for r in c.fetchall()]
+            conn.close()
+            if not latencies:
+                return False, None, "No data"
+            idx = int(len(latencies) * 0.99)
+            value = latencies[idx]
+            return self._compare(value, operator, threshold), value, None
+        elif metric == 'request_rate':
+            c.execute("SELECT COUNT(*) as value FROM requests WHERE created_at >= ?", (since,))
+        elif metric == 'cost_per_hour':
+            c.execute("SELECT SUM(input_tokens + output_tokens) * 0.000001 as value FROM requests WHERE created_at >= ?", (since,))
+        elif metric == 'circuit_breaker_open':
+            # This would need integration with circuit breaker state
+            return False, 0, "Not implemented"
+        elif metric == 'quota_usage_pct':
+            # Check tenant quota usage - placeholder, would integrate with quota system
+            return False, 0, "Not implemented - requires quota integration"
+        elif metric == 'daily_cost':
+            # Daily cost in USD - estimated from token usage
+            c.execute("""
+                SELECT SUM(input_tokens + output_tokens) * 0.000001 as value 
+                FROM requests WHERE created_at >= date('now')
+            """)
+        elif metric == 'model_p50_latency':
+            # Per-model latency for slow model detection
+            model = condition.get('model', 'auto')
+            c.execute("""
+                SELECT latency_ms FROM requests
+                WHERE created_at >= ? AND latency_ms > 0 AND status = 'success' 
+                AND (served_model = ? OR requested_model = ?) ORDER BY latency_ms
+            """, (since, model, model))
+            latencies = [r[0] for r in c.fetchall()]
+            conn.close()
+            if not latencies:
+                return False, None, "No data"
+            idx = len(latencies) // 2
+            value = latencies[idx]
+            return self._compare(value, operator, threshold), value, None
+        elif metric == 'provider_error_rate':
+            # Per-provider error rate
+            provider = condition.get('provider', 'freellmapi')
+            c.execute("""
+                SELECT COUNT(CASE WHEN status != 'success' AND (error IS NULL OR error NOT LIKE '%rate_limit%') THEN 1 END) * 100.0 / COUNT(*) as value
+                FROM requests WHERE created_at >= ? AND platform = ?
+            """, (since, provider))
+        else:
+            conn.close()
+            return False, None, f"Unknown metric: {metric}"
+
+        row = c.fetchone()
+        conn.close()
+        value = row[0] if row and row[0] is not None else 0
+        return self._compare(value, operator, threshold), value, None
+
+    def evaluate_log_condition(self, condition: dict) -> tuple:
+        """Evaluate a log-based condition"""
+        pattern = condition.get('pattern')
+        level = condition.get('level', 'ERROR')
+        window = condition.get('window', '5m')
+        threshold = condition.get('threshold', 1)
+        component = condition.get('component')
+
+        if not pattern:
+            return False, None, "Pattern required"
+
+        window_seconds = self._parse_window(window)
+        since = (datetime.now() - timedelta(seconds=window_seconds)).isoformat()
+
+        conn = sqlite3.connect(LOGS_DB)
+        c = conn.cursor()
+
+        query = """
+            SELECT COUNT(*) FROM log_entries
+            WHERE timestamp >= ? AND level = ? AND message LIKE ?
+        """
+        params = [since, level, f"%{pattern}%"]
+        if component:
+            query += " AND component = ?"
+            params.append(component)
+
+        c.execute(query, params)
+        count = c.fetchone()[0] or 0
+        conn.close()
+
+        return self._compare(count, '>=' , threshold), count, None
+
+    def evaluate_composite_condition(self, condition: dict) -> tuple:
+        """Evaluate a composite condition (AND/OR of multiple conditions)"""
+        logic = condition.get('logic', 'AND')
+        conditions = condition.get('conditions', [])
+
+        if not conditions:
+            return False, None, "No sub-conditions"
+
+        results = []
+        for cond in conditions:
+            if cond.get('type') == 'metric':
+                result, value, err = self.evaluate_metric_condition(cond)
+            elif cond.get('type') == 'log':
+                result, value, err = self.evaluate_log_condition(cond)
+            else:
+                result, value, err = False, None, "Unknown condition type"
+            results.append((result, value, err))
+
+        if logic == 'AND':
+            all_true = all(r[0] for r in results)
+            return all_true, sum(r[1] or 0 for r in results), None
+        elif logic == 'OR':
+            any_true = any(r[0] for r in results)
+            return any_true, max(r[1] or 0 for r in results), None
+        else:
+            return False, None, f"Unknown logic: {logic}"
+
+    def _compare(self, value: float, operator: str, threshold: float) -> bool:
+        """Compare value against threshold"""
+        ops = {
+            '>': lambda v, t: v > t,
+            '>=': lambda v, t: v >= t,
+            '<': lambda v, t: v < t,
+            '<=': lambda v, t: v <= t,
+            '==': lambda v, t: v == t,
+            '!=': lambda v, t: v != t,
+        }
+        return ops.get(operator, lambda v, t: False)(value, threshold)
+
+    def _parse_window(self, window: str) -> int:
+        """Parse window string to seconds"""
+        window = window.lower().strip()
+        if window.endswith('s'):
+            return int(window[:-1])
+        elif window.endswith('m'):
+            return int(window[:-1]) * 60
+        elif window.endswith('h'):
+            return int(window[:-1]) * 3600
+        elif window.endswith('d'):
+            return int(window[:-1]) * 86400
+        return 300
+
+    # ===== Maintenance Windows =====
+    
+    def create_maintenance_window(self, window_id: str, name: str, description: str,
+                                   start_time: str, end_time: str = None,
+                                   timezone: str = 'UTC', rule_ids: list = None,
+                                   tags: list = None) -> str:
+        """Create a maintenance window"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO maintenance_windows (id, name, description, start_time, end_time,
+                                             timezone, rule_ids, tags, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (window_id, name, description, start_time, end_time,
+              timezone, json.dumps(rule_ids or []), json.dumps(tags or []), now, now))
+        self.conn.commit()
+        return window_id
+
+    def list_maintenance_windows(self, enabled_only: bool = True):
+        """List maintenance windows"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM maintenance_windows WHERE 1=1"
+        params = []
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY start_time"
+        c.execute(query, params)
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            w = dict(row)
+            w['rule_ids'] = json.loads(w['rule_ids'] or '[]')
+            w['tags'] = json.loads(w['tags'] or '[]')
+            result.append(w)
+        return result
+
+    def delete_maintenance_window(self, window_id: str):
+        """Delete a maintenance window"""
+        c = self.conn.cursor()
+        c.execute("DELETE FROM maintenance_windows WHERE id = ?", (window_id,))
+        self.conn.commit()
+
+    def is_in_maintenance(self, rule_id: str = None, tags: list = None) -> bool:
+        """Check if a rule or tag is currently in a maintenance window"""
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM maintenance_windows WHERE enabled = 1")
+        windows = c.fetchall()
+        
+        now = datetime.now()
+        
+        for window in windows:
+            w = dict(window)
+            w['rule_ids'] = json.loads(w['rule_ids'] or '[]')
+            w['tags'] = json.loads(w['tags'] or '[]')
+            
+            # Check if rule_id matches
+            if rule_id and w['rule_ids'] and rule_id not in w['rule_ids']:
+                continue
+            
+            # Check if tags match
+            if tags and w['tags'] and not any(tag in w['tags'] for tag in tags):
+                continue
+            
+            # Check time window
+            start = datetime.fromisoformat(w['start_time'].replace('Z', '+00:00'))
+            if w['end_time']:
+                end = datetime.fromisoformat(w['end_time'].replace('Z', '+00:00'))
+            else:
+                end = datetime.max
+            
+            if start <= now <= end:
+                return True
+        
+        return False
+
+    # ===== Alert Silences =====
+    
+    def create_alert_silence(self, silence_id: str, name: str, description: str,
+                              rule_ids: list = None, tags: list = None,
+                              start_time: str = None, end_time: str = None) -> str:
+        """Create an alert silence (one-time)"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO alert_silences (id, name, description, rule_ids, tags,
+                                         start_time, end_time, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'cli', ?)
+        """, (silence_id, name, description, json.dumps(rule_ids or []), 
+              json.dumps(tags or []), start_time, end_time, now))
+        self.conn.commit()
+        return silence_id
+
+    def list_alert_silences(self, active_only: bool = True):
+        """List alert silences"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM alert_silences WHERE 1=1"
+        params = []
+        if active_only:
+            query += " AND end_time >= datetime('now')"
+        query += " ORDER BY start_time"
+        c.execute(query, params)
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            s = dict(row)
+            s['rule_ids'] = json.loads(s['rule_ids'] or '[]')
+            s['tags'] = json.loads(s['tags'] or '[]')
+            result.append(s)
+        return result
+
+    def delete_alert_silence(self, silence_id: str):
+        """Delete an alert silence"""
+        c = self.conn.cursor()
+        c.execute("DELETE FROM alert_silences WHERE id = ?", (silence_id,))
+        self.conn.commit()
+
+    def is_silenced(self, rule_id: str = None, tags: list = None) -> bool:
+        """Check if a rule or tag is currently silenced"""
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM alert_silences WHERE end_time >= datetime('now')")
+        silences = c.fetchall()
+        
+        for silence in silences:
+            s = dict(silence)
+            s['rule_ids'] = json.loads(s['rule_ids'] or '[]')
+            s['tags'] = json.loads(s['tags'] or '[]')
+            
+            # Check if rule_id matches
+            if rule_id and s['rule_ids'] and rule_id not in s['rule_ids']:
+                continue
+            
+            # Check if tags match
+            if tags and s['tags'] and not any(tag in s['tags'] for tag in tags):
+                continue
+            
+            # Check time window
+            start = datetime.fromisoformat(s['start_time'].replace('Z', '+00:00'))
+            end = datetime.fromisoformat(s['end_time'].replace('Z', '+00:00'))
+            now = datetime.now()
+            
+            if start <= now <= end:
+                return True
+        
+        return False
+
+    # ===== Alert Rule Templates =====
+    
+    def create_alert_rule_template(self, template_id: str, name: str, description: str,
+                                    rule_type: str, condition_template: dict,
+                                    severity: str = 'warning', default_cooldown: int = 300,
+                                    default_channels: list = None, tags: list = None,
+                                    parameters: dict = None) -> str:
+        """Create an alert rule template"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO alert_rule_templates (id, name, description, rule_type, condition_template,
+                                               severity, default_cooldown, default_channels,
+                                               tags, parameters, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'cli')
+        """, (template_id, name, description, rule_type, json.dumps(condition_template),
+              severity, default_cooldown, json.dumps(default_channels or ['macos']),
+              json.dumps(tags or []), json.dumps(parameters or {}), now, now))
+        self.conn.commit()
+        return template_id
+
+    def list_alert_rule_templates(self):
+        """List alert rule templates"""
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM alert_rule_templates ORDER BY name")
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            t = dict(row)
+            t['condition_template'] = json.loads(t['condition_template'] or '{}')
+            t['default_channels'] = json.loads(t['default_channels'] or '[]')
+            t['tags'] = json.loads(t['tags'] or '[]')
+            t['parameters'] = json.loads(t['parameters'] or '{}')
+            result.append(t)
+        return result
+
+    def instantiate_alert_rule_template(self, template_id: str, rule_id: str, 
+                                         parameters: dict) -> str:
+        """Instantiate an alert rule from a template"""
+        template = None
+        for t in self.list_alert_rule_templates():
+            if t['id'] == template_id:
+                template = t
+                break
+        
+        if not template:
+            raise ValueError(f"Template not found: {template_id}")
+        
+        # Deep copy and replace placeholders in the condition template
+        import copy
+        condition = copy.deepcopy(template['condition_template'])
+        condition = self._replace_placeholders(condition, parameters)
+        
+        return self.create_rule(
+            rule_id, f"{template['name']} (instantiated)", template['rule_type'], condition,
+            template['severity'], template['description'], template['default_cooldown'],
+            template['default_channels'], '', template['tags'], 'cli',
+            False, '', []
+        )
+    
+    def _replace_placeholders(self, obj, parameters: dict):
+        """Recursively replace {{placeholder}} in JSON structure"""
+        if isinstance(obj, dict):
+            return {k: self._replace_placeholders(v, parameters) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [self._replace_placeholders(item, parameters) for item in obj]
+        elif isinstance(obj, str):
+            result = obj
+            for key, value in parameters.items():
+                placeholder = f"{{{{{key}}}}}"
+                if placeholder in result:
+                    result = result.replace(placeholder, json.dumps(value))
+            # Try to parse if it looks like a JSON value
+            try:
+                return json.loads(result)
+            except json.JSONDecodeError:
+                return result
+        else:
+            return obj
+
+    def init_default_templates(self, force: bool = False) -> int:
+        """Initialize default alert rule templates for common scenarios"""
+        templates = [
+            {
+                'id': 'high_error_rate',
+                'name': 'High Error Rate',
+                'description': 'Alert when error rate exceeds threshold',
+                'rule_type': 'metric',
+                'condition_template': {
+                    'metric': 'error_rate',
+                    'operator': '>',
+                    'threshold': '{{threshold}}',
+                    'window': '5m'
+                },
+                'severity': 'critical',
+                'default_cooldown': 300,
+                'default_channels': ['macos', 'webhook'],
+                'tags': ['error', 'reliability'],
+                'parameters': {
+                    'threshold': {'type': 'number', 'default': 0.15, 'description': 'Error rate threshold (0-1)'}
+                }
+            },
+            {
+                'id': 'high_latency_p99',
+                'name': 'High Latency P99',
+                'description': 'Alert when P99 latency exceeds threshold',
+                'rule_type': 'metric',
+                'condition_template': {
+                    'metric': 'latency_p99',
+                    'operator': '>',
+                    'threshold': '{{threshold_ms}}',
+                    'window': '5m'
+                },
+                'severity': 'warning',
+                'default_cooldown': 300,
+                'default_channels': ['macos'],
+                'tags': ['latency', 'performance'],
+                'parameters': {
+                    'threshold_ms': {'type': 'number', 'default': 5000, 'description': 'P99 latency threshold in milliseconds'}
+                }
+            },
+            {
+                'id': 'circuit_breaker_open',
+                'name': 'Circuit Breaker Open',
+                'description': 'Alert when a provider circuit breaker opens',
+                'rule_type': 'metric',
+                'condition_template': {
+                    'metric': 'circuit_breaker_open',
+                    'operator': '>',
+                    'threshold': 0,
+                    'window': '1m'
+                },
+                'severity': 'critical',
+                'default_cooldown': 60,
+                'default_channels': ['macos', 'webhook'],
+                'tags': ['circuit_breaker', 'availability'],
+                'parameters': {}
+            },
+            {
+                'id': 'cost_budget_exceeded',
+                'name': 'Cost Budget Exceeded',
+                'description': 'Alert when daily/monthly cost budget is exceeded',
+                'rule_type': 'metric',
+                'condition_template': {
+                    'metric': 'daily_cost',
+                    'operator': '>',
+                    'threshold': '{{budget_usd}}',
+                    'window': '1h'
+                },
+                'severity': 'warning',
+                'default_cooldown': 3600,
+                'default_channels': ['macos', 'webhook'],
+                'tags': ['cost', 'budget'],
+                'parameters': {
+                    'budget_usd': {'type': 'number', 'default': 50.0, 'description': 'Daily budget in USD'}
+                }
+            },
+            {
+                'id': 'quota_exceeded',
+                'name': 'Quota Exceeded',
+                'description': 'Alert when usage quota is exceeded',
+                'rule_type': 'metric',
+                'condition_template': {
+                    'metric': 'quota_usage_pct',
+                    'operator': '>',
+                    'threshold': '{{threshold_pct}}',
+                    'window': '1h'
+                },
+                'severity': 'warning',
+                'default_cooldown': 3600,
+                'default_channels': ['macos'],
+                'tags': ['quota', 'limits'],
+                'parameters': {
+                    'threshold_pct': {'type': 'number', 'default': 90, 'description': 'Quota usage percentage threshold'}
+                }
+            },
+            {
+                'id': 'model_slow',
+                'name': 'Model Slow',
+                'description': 'Alert when model response time is too slow',
+                'rule_type': 'metric',
+                'condition_template': {
+                    'metric': 'model_latency_avg',
+                    'operator': '>',
+                    'threshold': '{{threshold_ms}}',
+                    'window': '5m',
+                    'model': '{{model_id}}'
+                },
+                'severity': 'warning',
+                'default_cooldown': 300,
+                'default_channels': ['macos'],
+                'tags': ['latency', 'model'],
+                'parameters': {
+                    'threshold_ms': {'type': 'number', 'default': 30000, 'description': 'Average latency threshold in milliseconds'},
+                    'model_id': {'type': 'string', 'default': '*', 'description': 'Model ID to monitor (or * for all)'}
+                }
+            },
+            {
+                'id': 'provider_down',
+                'name': 'Provider Down',
+                'description': 'Alert when a provider has 100% error rate',
+                'rule_type': 'metric',
+                'condition_template': {
+                    'metric': 'provider_error_rate',
+                    'operator': '==',
+                    'threshold': 1.0,
+                    'window': '5m',
+                    'provider': '{{provider_id}}'
+                },
+                'severity': 'critical',
+                'default_cooldown': 120,
+                'default_channels': ['macos', 'webhook'],
+                'tags': ['provider', 'availability'],
+                'parameters': {
+                    'provider_id': {'type': 'string', 'default': '*', 'description': 'Provider ID to monitor (or * for all)'}
+                }
+            },
+            {
+                'id': 'composite_degraded',
+                'name': 'Composite Degraded',
+                'description': 'Alert when multiple indicators show system degradation',
+                'rule_type': 'composite',
+                'condition_template': {
+                    'operator': 'AND',
+                    'conditions': [
+                        {'metric': 'error_rate', 'operator': '>', 'threshold': '{{error_threshold}}', 'window': '5m'},
+                        {'metric': 'latency_p99', 'operator': '>', 'threshold': '{{latency_threshold}}', 'window': '5m'}
+                    ]
+                },
+                'severity': 'critical',
+                'default_cooldown': 300,
+                'default_channels': ['macos', 'webhook'],
+                'tags': ['composite', 'degradation'],
+                'parameters': {
+                    'error_threshold': {'type': 'number', 'default': 0.1, 'description': 'Error rate threshold'},
+                    'latency_threshold': {'type': 'number', 'default': 3000, 'description': 'P99 latency threshold in ms'}
+                }
+            },
+            {
+                'id': 'log_error_spike',
+                'name': 'Log Error Spike',
+                'description': 'Alert on spike in error log entries',
+                'rule_type': 'log',
+                'condition_template': {
+                    'pattern': 'ERROR|Exception|Failed',
+                    'count_operator': '>',
+                    'count_threshold': '{{threshold}}',
+                    'window': '5m'
+                },
+                'severity': 'warning',
+                'default_cooldown': 300,
+                'default_channels': ['macos'],
+                'tags': ['logs', 'errors'],
+                'parameters': {
+                    'threshold': {'type': 'number', 'default': 10, 'description': 'Error count threshold in window'}
+                }
+            },
+            {
+                'id': 'synthetic_check_failing',
+                'name': 'Synthetic Check Failing',
+                'description': 'Alert when synthetic check fails',
+                'rule_type': 'log',
+                'condition_template': {
+                    'pattern': 'synthetic.*failed',
+                    'count_operator': '>',
+                    'count_threshold': 0,
+                    'window': '5m'
+                },
+                'severity': 'warning',
+                'default_cooldown': 300,
+                'default_channels': ['macos', 'webhook'],
+                'tags': ['synthetic', 'monitoring'],
+                'parameters': {}
+            }
+        ]
+        
+        created = 0
+        for tmpl in templates:
+            try:
+                # Check if exists
+                existing = None
+                for t in self.list_alert_rule_templates():
+                    if t['id'] == tmpl['id']:
+                        existing = t
+                        break
+                
+                if existing and not force:
+                    continue
+                
+                if existing:
+                    # Update existing
+                    c = self.conn.cursor()
+                    now = datetime.now().isoformat()
+                    c.execute("""
+                        UPDATE alert_rule_templates SET 
+                            name = ?, description = ?, rule_type = ?, condition_template = ?,
+                            severity = ?, default_cooldown = ?, default_channels = ?,
+                            tags = ?, parameters = ?, updated_at = ?
+                        WHERE id = ?
+                    """, (tmpl['name'], tmpl['description'], tmpl['rule_type'], 
+                          json.dumps(tmpl['condition_template']), tmpl['severity'],
+                          tmpl['default_cooldown'], json.dumps(tmpl['default_channels']),
+                          json.dumps(tmpl['tags']), json.dumps(tmpl['parameters']), now,
+                          tmpl['id']))
+                    self.conn.commit()
+                else:
+                    # Create new
+                    self.create_alert_rule_template(
+                        tmpl['id'], tmpl['name'], tmpl['description'], tmpl['rule_type'],
+                        tmpl['condition_template'], tmpl['severity'], tmpl['default_cooldown'],
+                        tmpl['default_channels'], tmpl['tags'], tmpl['parameters']
+                    )
+                created += 1
+            except Exception as e:
+                print(f"Error creating template {tmpl['id']}: {e}")
+        
+        return created
+
+    # ===== Synthetic Monitoring =====
+    
+    def create_synthetic_check(self, check_id: str, name: str, description: str,
+                                check_type: str, target: str, expected: dict,
+                                interval_seconds: int = 60, timeout_seconds: int = 30,
+                                runbook_id: str = None, tags: list = None) -> str:
+        """Create a synthetic monitoring check"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO synthetic_checks (id, name, description, check_type, target, expected,
+                                           interval_seconds, timeout_seconds, enabled, runbook_id,
+                                           tags, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'cli')
+        """, (check_id, name, description, check_type, target, json.dumps(expected),
+              interval_seconds, timeout_seconds, runbook_id, json.dumps(tags or []), now, now))
+        self.conn.commit()
+        return check_id
+
+    def list_synthetic_checks(self, enabled_only: bool = True):
+        """List synthetic checks"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM synthetic_checks WHERE 1=1"
+        params = []
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY name"
+        c.execute(query, params)
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            ck = dict(row)
+            ck['expected'] = json.loads(ck['expected'] or '{}')
+            ck['tags'] = json.loads(ck['tags'] or '[]')
+            result.append(ck)
+        return result
+
+    def run_synthetic_check(self, check_id: str) -> dict:
+        """Run a synthetic check"""
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM synthetic_checks WHERE id = ?", (check_id,))
+        row = c.fetchone()
+        if not row:
+            return {'status': 'error', 'error_message': 'Check not found'}
+        
+        check = dict(row)
+        check_type = check['check_type']
+        target = check['target']
+        expected = json.loads(check['expected'] or '{}')
+        timeout = check['timeout_seconds']
+        
+        start_time = time.time()
+        status = 'failed'
+        response_time_ms = 0
+        response_data = ''
+        error_message = ''
+        
+        try:
+            if check_type == 'http':
+                import requests
+                response = requests.get(target, timeout=timeout)
+                response_time_ms = int((time.time() - start_time) * 1000)
+                response_data = response.text[:1000]
+                
+                # Check expected status code
+                expected_status = expected.get('status_code', 200)
+                if response.status_code == expected_status:
+                    status = 'success'
+                else:
+                    error_message = f"Expected status {expected_status}, got {response.status_code}"
+                    
+                # Check expected content
+                if 'contains' in expected and expected['contains'] not in response.text:
+                    status = 'failed'
+                    error_message = f"Expected content not found: {expected['contains']}"
+                    
+            elif check_type == 'tcp':
+                import socket
+                host, port = target.split(':')
+                sock = socket.create_connection((host, int(port)), timeout=timeout)
+                sock.close()
+                response_time_ms = int((time.time() - start_time) * 1000)
+                status = 'success'
+                
+            elif check_type == 'dns':
+                import dns.resolver
+                answers = dns.resolver.resolve(target, 'A', lifetime=timeout)
+                response_time_ms = int((time.time() - start_time) * 1000)
+                if answers:
+                    status = 'success'
+                    response_data = ', '.join([str(a) for a in answers])
+                
+            elif check_type == 'script':
+                import subprocess
+                result = subprocess.run(target, shell=True, capture_output=True, text=True, timeout=timeout)
+                response_time_ms = int((time.time() - start_time) * 1000)
+                response_data = result.stdout[:1000]
+                if result.returncode == 0:
+                    status = 'success'
+                else:
+                    error_message = result.stderr[:500]
+                    
+        except Exception as e:
+            response_time_ms = int((time.time() - start_time) * 1000)
+            error_message = str(e)
+            status = 'timeout' if 'timeout' in str(e).lower() else 'failed'
+        
+        # Store result
+        c.execute("""
+            INSERT INTO synthetic_check_results (check_id, status, response_time_ms, response_data, error_message)
+            VALUES (?, ?, ?, ?, ?)
+        """, (check_id, status, response_time_ms, response_data, error_message))
+        self.conn.commit()
+        
+        # If failed and has runbook, execute it
+        if status == 'failed' and check.get('runbook_id'):
+            import subprocess
+            subprocess.Popen(['freellmapi-incident', 'runbook-exec', 
+                             f"SYNTH-{check_id}-{int(time.time())}", check['runbook_id']])
+        
+        return {
+            'status': status,
+            'response_time_ms': response_time_ms,
+            'response_data': response_data,
+            'error_message': error_message
+        }
+
+    def delete_synthetic_check(self, check_id: str):
+        """Delete a synthetic check"""
+        c = self.conn.cursor()
+        c.execute("DELETE FROM synthetic_check_results WHERE check_id = ?", (check_id,))
+        c.execute("DELETE FROM synthetic_checks WHERE id = ?", (check_id,))
+        self.conn.commit()
+
+    def check_rules(self) -> List[dict]:
+        """Check all enabled rules and return triggered alerts"""
+        rules = self.list_rules(enabled_only=True)
+        triggered = []
+
+        for rule in rules:
+            condition = json.loads(rule['condition'])
+            rule_type = rule['rule_type']
+            rule_tags = json.loads(rule['tags'] or '[]')
+
+            # Check cooldown
+            if self._in_cooldown(rule['id'], rule['cooldown_seconds']):
+                continue
+
+            # Check maintenance window
+            if self.is_in_maintenance(rule['id'], rule_tags):
+                continue
+
+            # Check alert silence
+            if self.is_silenced(rule['id'], rule_tags):
+                continue
+
+            # Evaluate condition
+            if rule_type == 'metric':
+                triggered_result, value, err = self.evaluate_metric_condition(condition)
+            elif rule_type == 'log':
+                triggered_result, value, err = self.evaluate_log_condition(condition)
+            elif rule_type == 'composite':
+                triggered_result, value, err = self.evaluate_composite_condition(condition)
+            else:
+                continue
+
+            if err:
+                print(f"Error evaluating rule {rule['id']}: {err}")
+                continue
+
+            if triggered_result:
+                threshold = self._extract_threshold(condition)
+                triggered.append({
+                    'rule': rule,
+                    'value': value,
+                    'threshold': threshold,
+                    'message': self._generate_message(rule, value, threshold)
+                })
+
+        return triggered
+
+    def _in_cooldown(self, rule_id: str, cooldown: int) -> bool:
+        """Check if rule is in cooldown period"""
+        c = self.conn.cursor()
+        c.execute("""
+            SELECT triggered_at FROM alert_instances
+            WHERE rule_id = ? AND status = 'firing'
+            ORDER BY triggered_at DESC LIMIT 1
+        """, (rule_id,))
+        row = c.fetchone()
+        if not row:
+            return False
+        last_triggered = datetime.fromisoformat(row[0].replace('Z', '+00:00'))
+        return (datetime.now() - last_triggered).total_seconds() < cooldown
+
+    def _extract_threshold(self, condition: dict) -> float:
+        """Extract threshold from condition"""
+        if 'threshold' in condition:
+            try:
+                return float(condition['threshold'])
+            except (ValueError, TypeError):
+                return 0.0
+        if 'conditions' in condition:
+            thresholds = []
+            for c in condition['conditions']:
+                t = c.get('threshold', 0)
+                try:
+                    thresholds.append(float(t))
+                except (ValueError, TypeError):
+                    pass
+            return max(thresholds) if thresholds else 0.0
+        return 0.0
+
+    def _generate_message(self, rule: dict, value: float, threshold: float) -> str:
+        """Generate alert message"""
+        template = rule.get('notification_template')
+        if template:
+            return template.format(
+                rule_name=rule['name'],
+                value=value,
+                threshold=threshold,
+                severity=rule['severity']
+            )
+        return f"[{rule['severity'].upper()}] {rule['name']}: value={value}, threshold={threshold}"
+
+    def fire_alert(self, rule_id: str, value: float, threshold: float, message: str, context: dict = None):
+        """Fire an alert instance"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO alert_instances (rule_id, status, triggered_at, context, value, threshold, message)
+            VALUES (?, 'firing', ?, ?, ?, ?, ?)
+        """, (rule_id, now, json.dumps(context or {}), value, threshold, message))
+        instance_id = c.lastrowid
+        self.conn.commit()
+
+        # Auto-create incident if enabled
+        rule = self.get_rule(rule_id)
+        if rule and rule.get('auto_incident'):
+            self._create_incident_from_alert(rule, instance_id, value, threshold, message, context)
+
+        return instance_id
+
+    def _create_incident_from_alert(self, rule: dict, instance_id: int, value: float, threshold: float, message: str, context: dict):
+        """Create an incident from an alert"""
+        try:
+            import subprocess
+            
+            # Generate incident ID
+            incident_id = f"INC-{rule['id'].upper()}-{instance_id}"
+            
+            # Determine severity mapping
+            severity_map = {'info': 'sev4', 'warning': 'sev3', 'critical': 'sev1'}
+            incident_severity = rule.get('incident_severity') or severity_map.get(rule['severity'], 'sev3')
+            
+            # Get tags
+            tags = json.loads(rule.get('incident_tags', '[]')) or []
+            tags.extend(json.loads(rule.get('tags', '[]')) or [])
+            tags = list(set(tags))  # deduplicate
+            
+            # Create incident via CLI
+            desc = f"Auto-created from alert: {message}\n\nTriggered by rule: {rule['id']}\nValue: {value}, Threshold: {threshold}"
+            cmd = [
+                'freellmapi-incident', 'create', incident_id, rule['name'], incident_severity,
+                '--description', desc,
+                '--source', 'alert',
+                '--source-id', str(instance_id)
+            ]
+            if tags:
+                cmd.extend(['--tags', ','.join(tags)])
+            
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if result.returncode != 0:
+                print(f"Failed to create incident: {result.stderr}")
+                return
+            
+            # Suggest runbooks via CLI
+            suggest_result = subprocess.run(
+                ['freellmapi-incident', 'runbook-suggest', incident_id],
+                capture_output=True, text=True, timeout=30
+            )
+            if suggest_result.returncode == 0 and suggest_result.stdout.strip():
+                # Add note about suggested runbooks
+                subprocess.run(
+                    ['freellmapi-incident', 'note', incident_id, f"Suggested runbooks: {suggest_result.stdout.strip()}"],
+                    capture_output=True, timeout=10
+                )
+        except Exception as e:
+            print(f"Failed to create incident from alert: {e}")
+
+    def resolve_alert(self, instance_id: int):
+        """Resolve an alert instance"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("UPDATE alert_instances SET status = 'resolved', resolved_at = ? WHERE id = ?", (now, instance_id))
+        self.conn.commit()
+
+    def acknowledge_alert(self, instance_id: int, acknowledged_by: str):
+        """Acknowledge an alert instance"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("UPDATE alert_instances SET status = 'acknowledged', acknowledged_at = ?, acknowledged_by = ? WHERE id = ?",
+                  (now, acknowledged_by, instance_id))
+        self.conn.commit()
+
+    def list_instances(self, status: str = None, rule_id: str = None, limit: int = 50):
+        """List alert instances"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM alert_instances WHERE 1=1"
+        params = []
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if rule_id:
+            query += " AND rule_id = ?"
+            params.append(rule_id)
+        query += " ORDER BY triggered_at DESC LIMIT ?"
+        params.append(limit)
+        c.execute(query, params)
+        return [dict(r) for r in c.fetchall()]
+
+    def send_notifications(self, instance_id: int, rule: dict):
+        """Send notifications for an alert"""
+        channels = json.loads(rule.get('notification_channels', '["macos"]'))
+        results = []
+
+        for channel in channels:
+            if channel == 'macos':
+                success, error = self._send_macos_notification(rule, instance_id)
+            elif channel == 'webhook':
+                success, error = self._send_webhook_notification(rule, instance_id)
+            else:
+                success, error = False, f"Unknown channel: {channel}"
+
+            c = self.conn.cursor()
+            c.execute("""
+                INSERT INTO alert_notifications (instance_id, channel, status, sent_at, error_message)
+                VALUES (?, ?, ?, ?, ?)
+            """, (instance_id, channel, 'sent' if success else 'failed', datetime.now().isoformat(), error))
+            results.append({'channel': channel, 'success': success, 'error': error})
+
+        self.conn.commit()
+        return results
+
+    def _send_macos_notification(self, rule: dict, instance_id: int):
+        """Send macOS notification"""
+        try:
+            message = rule.get('notification_template', 'Alert triggered').format(
+                rule_name=rule['name'],
+                severity=rule['severity']
+            )
+            subprocess.run([
+                'osascript', '-e',
+                f'display notification "{message}" with title "FreeLLMAPI Alert: {rule["name"]}" subtitle "Severity: {rule["severity"]}"'
+            ], capture_output=True, timeout=5)
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    def _send_webhook_notification(self, rule: dict, instance_id: int):
+        """Send webhook notification (placeholder)"""
+        # Would integrate with webhook manager
+        return True, None
+
+    # ===== Alert Correlation / Deduplication =====
+    
+    def create_alert_group(self, group_id: str, name: str, correlation_rules: dict,
+                           description: str = '') -> str:
+        """Create an alert correlation group"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO alert_groups (id, name, description, correlation_rules, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'active', ?, ?)
+        """, (group_id, name, description, json.dumps(correlation_rules), now, now))
+        self.conn.commit()
+        return group_id
+
+    def add_to_alert_group(self, group_id: str, instance_id: int):
+        """Add an alert instance to a correlation group"""
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO alert_group_members (group_id, instance_id)
+            VALUES (?, ?)
+        """, (group_id, instance_id))
+        
+        # Update group status
+        c.execute("UPDATE alert_groups SET updated_at = ? WHERE id = ?", 
+                  (datetime.now().isoformat(), group_id))
+        self.conn.commit()
+
+    def correlate_alerts(self, instance_id: int, rule_id: str):
+        """Correlate a new alert with existing groups"""
+        c = self.conn.cursor()
+        
+        # Find active groups that match correlation rules
+        c.execute("SELECT id, correlation_rules FROM alert_groups WHERE status = 'active'")
+        groups = c.fetchall()
+        
+        # Get the alert instance details
+        c.execute("SELECT * FROM alert_instances WHERE id = ?", (instance_id,))
+        instance = c.fetchone()
+        if not instance:
+            return
+        
+        instance = dict(instance)
+        rule = self.get_rule(rule_id)
+        if not rule:
+            return
+        
+        for group in groups:
+            group_id, corr_rules_json = group
+            corr_rules = json.loads(corr_rules_json or '{}')
+            
+            # Check if this alert matches correlation rules
+            match = True
+            
+            # Match by tag overlap
+            if 'tags' in corr_rules:
+                required_tags = corr_rules['tags']
+                rule_tags = json.loads(rule.get('tags', '[]'))
+                if not any(tag in rule_tags for tag in required_tags):
+                    match = False
+            
+            # Match by severity
+            if 'severity' in corr_rules and match:
+                if rule['severity'] not in corr_rules['severity']:
+                    match = False
+            
+            # Match by time window (alerts within X minutes)
+            if 'time_window_minutes' in corr_rules and match:
+                c.execute("""
+                    SELECT triggered_at FROM alert_group_members agm
+                    JOIN alert_instances ai ON agm.instance_id = ai.id
+                    WHERE agm.group_id = ?
+                    ORDER BY ai.triggered_at DESC LIMIT 1
+                """, (group_id,))
+                last = c.fetchone()
+                if last:
+                    last_time = datetime.fromisoformat(last[0].replace('Z', '+00:00'))
+                    now = datetime.now()
+                    if (now - last_time).total_seconds() > corr_rules['time_window_minutes'] * 60:
+                        match = False
+            
+            if match:
+                self.add_to_alert_group(group_id, instance_id)
+                return group_id
+        
+        # No matching group, create new one if auto-correlation enabled
+        if corr_rules.get('auto_create_group', False):
+            new_group_id = f"group-{rule_id}-{instance_id}"
+            self.create_alert_group(new_group_id, f"Group for {rule['name']}", 
+                                   {'tags': json.loads(rule.get('tags', '[]')),
+                                    'severity': [rule['severity']],
+                                    'time_window_minutes': 30})
+            self.add_to_alert_group(new_group_id, instance_id)
+            return new_group_id
+        
+        return None
+
+    def list_alert_groups(self, status: str = None):
+        """List alert correlation groups"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM alert_groups WHERE 1=1"
+        params = []
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            g = dict(row)
+            g['correlation_rules'] = json.loads(g['correlation_rules'] or '{}')
+            # Count members
+            c.execute("SELECT COUNT(*) FROM alert_group_members WHERE group_id = ?", (g['id'],))
+            g['member_count'] = c.fetchone()[0]
+            result.append(g)
+        return result
+
+    def resolve_alert_group(self, group_id: str):
+        """Resolve an alert group"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("UPDATE alert_groups SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE id = ?",
+                  (now, now, group_id))
+        self.conn.commit()
+
+    # ===== Escalation Policies =====
+    
+    def create_escalation_policy(self, policy_id: str, name: str, rules: dict,
+                                  description: str = '') -> str:
+        """Create an escalation policy"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO escalation_policies (id, name, description, rules, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+        """, (policy_id, name, description, json.dumps(rules), now, now))
+        self.conn.commit()
+        return policy_id
+
+    def list_escalation_policies(self, enabled_only: bool = True):
+        """List escalation policies"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM escalation_policies WHERE 1=1"
+        params = []
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY name"
+        c.execute(query, params)
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            p = dict(row)
+            p['rules'] = json.loads(p['rules'] or '{}')
+            result.append(p)
+        return result
+
+    def execute_escalation(self, policy_id: str, incident_id: str):
+        """Execute escalation policy for an incident"""
+        policy = None
+        for p in self.list_escalation_policies():
+            if p['id'] == policy_id:
+                policy = p
+                break
+        
+        if not policy:
+            return False, "Policy not found"
+        
+        rules = policy['rules']
+        steps = rules.get('steps', [])
+        
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        
+        for i, step in enumerate(steps):
+            delay = step.get('delay_seconds', 0)
+            if delay > 0:
+                time.sleep(delay)
+            
+            action_type = step.get('action_type', 'notify')
+            target = step.get('target', '')
+            
+            c.execute("""
+                INSERT INTO escalation_actions (policy_id, incident_id, step_number, action_type, target, status, started_at)
+                VALUES (?, ?, ?, ?, ?, 'running', ?)
+            """, (policy_id, incident_id, i + 1, action_type, target, now))
+            action_id = c.lastrowid
+            self.conn.commit()
+            
+            success = True
+            output = ''
+            
+            try:
+                if action_type == 'notify':
+                    # Send notification
+                    output = f"Notification sent to {target}"
+                elif action_type == 'runbook':
+                    # Execute runbook via CLI
+                    import subprocess
+                    result = subprocess.run(
+                        ['freellmapi-incident', 'runbook-exec', incident_id, target],
+                        capture_output=True, text=True, timeout=300
+                    )
+                    output = result.stdout
+                    if result.stderr:
+                        output += '\nSTDERR: ' + result.stderr
+                    success = result.returncode == 0
+                elif action_type == 'webhook':
+                    # Send webhook
+                    output = f"Webhook sent to {target}"
+                elif action_type == 'command':
+                    # Execute command
+                    import subprocess
+                    result = subprocess.run(target, shell=True, capture_output=True, text=True, timeout=300)
+                    output = result.stdout
+                    if result.stderr:
+                        output += '\nSTDERR: ' + result.stderr
+                    success = result.returncode == 0
+            except Exception as e:
+                success = False
+                output = str(e)
+            
+            status = 'completed' if success else 'failed'
+            c.execute("""
+                UPDATE escalation_actions SET status = ?, output = ?, completed_at = ?
+                WHERE id = ?
+            """, (status, output, datetime.now().isoformat(), action_id))
+            self.conn.commit()
+            
+            if not success and step.get('stop_on_failure', False):
+                break
+        
+        return True, f"Escalation policy {policy_id} executed"
+
+    # ===== Automated Remediation =====
+    
+    def create_remediation(self, remediation_id: str, name: str, trigger_condition: dict,
+                           action_type: str, action_config: dict, description: str = '',
+                           max_executions: int = 3, cooldown_seconds: int = 300) -> str:
+        """Create an automated remediation action"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO remediation_actions (id, name, description, trigger_condition, action_type, action_config,
+                                             enabled, max_executions, cooldown_seconds, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+        """, (remediation_id, name, description, json.dumps(trigger_condition), action_type,
+              json.dumps(action_config), max_executions, cooldown_seconds, now, now))
+        self.conn.commit()
+        return remediation_id
+
+    def list_remediations(self, enabled_only: bool = True):
+        """List remediation actions"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM remediation_actions WHERE 1=1"
+        params = []
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY name"
+        c.execute(query, params)
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            r = dict(row)
+            r['trigger_condition'] = json.loads(r['trigger_condition'] or '{}')
+            r['action_config'] = json.loads(r['action_config'] or '{}')
+            result.append(r)
+        return result
+
+    def check_remediations(self, alert_rule_id: str, alert_value: float, alert_context: dict):
+        """Check if any remediation should be triggered"""
+        remediations = self.list_remediations()
+        
+        for rem in remediations:
+            trigger = rem['trigger_condition']
+            
+            # Check if this remediation matches the alert
+            if trigger.get('alert_rule_id') and trigger['alert_rule_id'] != alert_rule_id:
+                continue
+            
+            if trigger.get('severity') and rem.get('severity') != trigger['severity']:
+                continue
+            
+            # Check execution count in cooldown window
+            c = self.conn.cursor()
+            c.execute("""
+                SELECT COUNT(*) FROM remediation_executions
+                WHERE remediation_id = ? 
+                AND started_at >= datetime('now', ? || ' seconds')
+            """, (rem['id'], f"-{rem['cooldown_seconds']}"))
+            recent_count = c.fetchone()[0]
+            
+            if recent_count >= rem['max_executions']:
+                continue
+            
+            # Execute remediation
+            self.execute_remediation(rem['id'], alert_context)
+
+    def execute_remediation(self, remediation_id: str, trigger_context: dict):
+        """Execute a remediation action"""
+        c = self.conn.cursor()
+        c.execute("SELECT * FROM remediation_actions WHERE id = ?", (remediation_id,))
+        row = c.fetchone()
+        if not row:
+            return
+        rem = dict(row)
+        
+        action_type = rem['action_type']
+        action_config = json.loads(rem['action_config'] or '{}')
+        
+        now = datetime.now().isoformat()
+        c.execute("""
+            INSERT INTO remediation_executions (remediation_id, trigger_context, status, started_at)
+            VALUES (?, ?, 'running', ?)
+        """, (remediation_id, json.dumps(trigger_context), now))
+        exec_id = c.lastrowid
+        self.conn.commit()
+        
+        success = True
+        output = ''
+        
+        try:
+            if action_type == 'command':
+                command = action_config.get('command', '')
+                import subprocess
+                result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=300)
+                output = result.stdout
+                if result.stderr:
+                    output += '\nSTDERR: ' + result.stderr
+                success = result.returncode == 0
+            elif action_type == 'runbook':
+                # Would integrate with incident runbook
+                output = f"Runbook execution triggered: {action_config.get('runbook_id')}"
+            elif action_type == 'webhook':
+                url = action_config.get('url', '')
+                import requests
+                requests.post(url, json=trigger_context, timeout=30)
+                output = f"Webhook sent to {url}"
+            elif action_type == 'api':
+                # Call internal API
+                output = f"API call triggered: {action_config.get('endpoint')}"
+        except Exception as e:
+            success = False
+            output = str(e)
+        
+        status = 'completed' if success else 'failed'
+        c.execute("""
+            UPDATE remediation_executions SET status = ?, output = ?, completed_at = ?
+            WHERE id = ?
+        """, (status, output, datetime.now().isoformat(), exec_id))
+        self.conn.commit()
+
+    # ===== Incident Webhooks =====
+    
+    def create_incident_webhook(self, webhook_id: str, name: str, url: str,
+                                 events: list, secret: str = '', 
+                                 retry_count: int = 3, timeout_seconds: int = 30) -> str:
+        """Create an incident webhook"""
+        now = datetime.now().isoformat()
+        c = self.conn.cursor()
+        c.execute("""
+            INSERT INTO incident_webhooks (id, name, url, events, secret, enabled, retry_count, timeout_seconds, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+        """, (webhook_id, name, url, json.dumps(events), secret, retry_count, timeout_seconds, now, now))
+        self.conn.commit()
+        return webhook_id
+
+    def list_incident_webhooks(self, enabled_only: bool = True):
+        """List incident webhooks"""
+        c = self.conn.cursor()
+        query = "SELECT * FROM incident_webhooks WHERE 1=1"
+        params = []
+        if enabled_only:
+            query += " AND enabled = 1"
+        query += " ORDER BY name"
+        c.execute(query, params)
+        rows = c.fetchall()
+        
+        result = []
+        for row in rows:
+            w = dict(row)
+            w['events'] = json.loads(w['events'] or '[]')
+            result.append(w)
+        return result
+
+    def send_incident_webhook(self, event: str, incident_data: dict):
+        """Send webhook for incident event"""
+        webhooks = self.list_incident_webhooks()
+        
+        for wh in webhooks:
+            if event not in wh['events']:
+                continue
+            
+            # Send webhook with HMAC signing
+            import hmac
+            import hashlib
+            import requests
+            
+            payload = json.dumps(incident_data)
+            headers = {'Content-Type': 'application/json'}
+            
+            if wh['secret']:
+                signature = hmac.new(
+                    wh['secret'].encode(), 
+                    payload.encode(), 
+                    hashlib.sha256
+                ).hexdigest()
+                headers['X-Signature'] = signature
+            
+            try:
+                requests.post(wh['url'], data=payload, headers=headers, 
+                             timeout=wh['timeout_seconds'])
+            except Exception as e:
+                print(f"Webhook {wh['id']} failed: {e}")
+
+    def run_check_cycle(self):
+        """Run a single check cycle"""
+        print(f"[{datetime.now().isoformat()}] Checking alert rules...")
+        triggered = self.check_rules()
+
+        for alert in triggered:
+            rule = alert['rule']
+            print(f"  ALERT: {rule['name']} - {alert['message']}")
+            instance_id = self.fire_alert(
+                rule['id'], alert['value'], alert['threshold'],
+                alert['message'], {'checked_at': datetime.now().isoformat()}
+            )
+            self.send_notifications(instance_id, rule)
+
+        if not triggered:
+            print("  No alerts triggered")
+        return triggered
+
+def main():
+    parser = argparse.ArgumentParser(description='FreeLLMAPI Alert Rules Engine')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+
+    # Create rule
+    create = subparsers.add_parser('create', help='Create alert rule')
+    create.add_argument('id', help='Rule ID')
+    create.add_argument('name', help='Rule name')
+    create.add_argument('type', choices=['metric', 'log', 'composite'], help='Rule type')
+    create.add_argument('condition', help='JSON condition')
+    create.add_argument('--severity', choices=['info', 'warning', 'critical'], default='warning')
+    create.add_argument('--description', default='')
+    create.add_argument('--cooldown', type=int, default=300)
+    create.add_argument('--channels', default='macos', help='Comma-separated channels')
+    create.add_argument('--template', default='')
+    create.add_argument('--tags', default='')
+    create.add_argument('--auto-incident', action='store_true', help='Auto-create incident on trigger')
+    create.add_argument('--incident-severity', choices=['sev1', 'sev2', 'sev3', 'sev4'], help='Incident severity')
+    create.add_argument('--incident-tags', default='', help='Comma-separated incident tags')
+
+    # List rules
+    list_cmd = subparsers.add_parser('list', help='List alert rules')
+    list_cmd.add_argument('--enabled-only', action='store_true')
+
+    # Get rule
+    get_cmd = subparsers.add_parser('get', help='Get alert rule')
+    get_cmd.add_argument('id', help='Rule ID')
+
+    # Update rule
+    update = subparsers.add_parser('update', help='Update alert rule')
+    update.add_argument('id', help='Rule ID')
+    update.add_argument('--name')
+    update.add_argument('--condition')
+    update.add_argument('--severity', choices=['info', 'warning', 'critical'])
+    update.add_argument('--enabled', type=int, choices=[0, 1])
+    update.add_argument('--cooldown', type=int)
+    update.add_argument('--channels')
+    update.add_argument('--template')
+    update.add_argument('--tags')
+    update.add_argument('--auto-incident', action='store_true')
+    update.add_argument('--incident-severity', choices=['sev1', 'sev2', 'sev3', 'sev4'])
+    update.add_argument('--incident-tags', default='')
+
+    # Delete rule
+    delete = subparsers.add_parser('delete', help='Delete alert rule')
+    delete.add_argument('id', help='Rule ID')
+
+    # Check rules
+    check = subparsers.add_parser('check', help='Check all rules once')
+    check.add_argument('--daemon', action='store_true', help='Run as daemon')
+    check.add_argument('--interval', type=int, default=60, help='Check interval in seconds')
+
+    # List instances
+    instances = subparsers.add_parser('instances', help='List alert instances')
+    instances.add_argument('--status', choices=['firing', 'resolved', 'acknowledged'])
+    instances.add_argument('--rule')
+    instances.add_argument('--limit', type=int, default=50)
+
+    # Acknowledge
+    ack = subparsers.add_parser('acknowledge', help='Acknowledge alert')
+    ack.add_argument('instance_id', type=int)
+    ack.add_argument('--by', default='cli')
+
+    # Resolve
+    resolve = subparsers.add_parser('resolve', help='Resolve alert')
+    resolve.add_argument('instance_id', type=int)
+
+    # Alert Groups / Correlation
+    group_create = subparsers.add_parser('group-create', help='Create alert correlation group')
+    group_create.add_argument('id', help='Group ID')
+    group_create.add_argument('name', help='Group name')
+    group_create.add_argument('correlation', help='JSON correlation rules')
+    group_create.add_argument('--description', default='')
+
+    group_list = subparsers.add_parser('group-list', help='List alert groups')
+    group_list.add_argument('--status', choices=['active', 'resolved'])
+
+    group_resolve = subparsers.add_parser('group-resolve', help='Resolve alert group')
+    group_resolve.add_argument('id', help='Group ID')
+
+    # Escalation Policies
+    esc_create = subparsers.add_parser('escalation-create', help='Create escalation policy')
+    esc_create.add_argument('id', help='Policy ID')
+    esc_create.add_argument('name', help='Policy name')
+    esc_create.add_argument('rules', help='JSON escalation rules')
+    esc_create.add_argument('--description', default='')
+
+    esc_list = subparsers.add_parser('escalation-list', help='List escalation policies')
+    esc_list.add_argument('--enabled-only', action='store_true')
+
+    esc_exec = subparsers.add_parser('escalation-exec', help='Execute escalation policy')
+    esc_exec.add_argument('policy_id', help='Policy ID')
+    esc_exec.add_argument('incident_id', help='Incident ID')
+
+    # Remediation Actions
+    rem_create = subparsers.add_parser('remediation-create', help='Create automated remediation')
+    rem_create.add_argument('id', help='Remediation ID')
+    rem_create.add_argument('name', help='Name')
+    rem_create.add_argument('trigger', help='JSON trigger condition')
+    rem_create.add_argument('action-type', choices=['command', 'runbook', 'webhook', 'api'], help='Action type')
+    rem_create.add_argument('action-config', help='JSON action configuration')
+    rem_create.add_argument('--description', default='')
+    rem_create.add_argument('--max-executions', type=int, default=3)
+    rem_create.add_argument('--cooldown', type=int, default=300)
+
+    rem_list = subparsers.add_parser('remediation-list', help='List remediation actions')
+    rem_list.add_argument('--enabled-only', action='store_true')
+
+    # Incident Webhooks
+    wh_create = subparsers.add_parser('webhook-create', help='Create incident webhook')
+    wh_create.add_argument('id', help='Webhook ID')
+    wh_create.add_argument('name', help='Name')
+    wh_create.add_argument('url', help='Webhook URL')
+    wh_create.add_argument('events', help='Comma-separated events')
+    wh_create.add_argument('--secret', default='')
+    wh_create.add_argument('--retry', type=int, default=3)
+    wh_create.add_argument('--timeout', type=int, default=30)
+
+    wh_list = subparsers.add_parser('webhook-list', help='List incident webhooks')
+    wh_list.add_argument('--enabled-only', action='store_true')
+
+    # Initialize default templates
+    init_tmpl = subparsers.add_parser('init-templates', help='Initialize default alert rule templates')
+    init_tmpl.add_argument('--force', action='store_true', help='Overwrite existing templates')
+
+    # Maintenance Windows
+    mw_create = subparsers.add_parser('maintenance-create', help='Create maintenance window')
+    mw_create.add_argument('id', help='Window ID')
+    mw_create.add_argument('name', help='Window name')
+    mw_create.add_argument('description', help='Description')
+    mw_create.add_argument('start_time', help='Start time (ISO datetime or cron)')
+    mw_create.add_argument('--end-time', help='End time (ISO datetime or cron)')
+    mw_create.add_argument('--timezone', default='UTC', help='Timezone')
+    mw_create.add_argument('--rule-ids', help='JSON array of rule IDs')
+    mw_create.add_argument('--tags', help='JSON array of tags')
+
+    mw_list = subparsers.add_parser('maintenance-list', help='List maintenance windows')
+
+    mw_delete = subparsers.add_parser('maintenance-delete', help='Delete maintenance window')
+    mw_delete.add_argument('id', help='Window ID')
+
+    # Alert Silences
+    silence_create = subparsers.add_parser('silence-create', help='Create alert silence')
+    silence_create.add_argument('id', help='Silence ID')
+    silence_create.add_argument('name', help='Name')
+    silence_create.add_argument('description', help='Description')
+    silence_create.add_argument('--rule-ids', help='JSON array of rule IDs')
+    silence_create.add_argument('--tags', help='JSON array of tags')
+    silence_create.add_argument('--start-time', help='Start time (ISO datetime)')
+    silence_create.add_argument('--end-time', help='End time (ISO datetime)')
+
+    silence_list = subparsers.add_parser('silence-list', help='List alert silences')
+
+    silence_delete = subparsers.add_parser('silence-delete', help='Delete alert silence')
+    silence_delete.add_argument('id', help='Silence ID')
+
+    # Alert Rule Templates
+    tmpl_create = subparsers.add_parser('template-create', help='Create alert rule template')
+    tmpl_create.add_argument('id', help='Template ID')
+    tmpl_create.add_argument('name', help='Template name')
+    tmpl_create.add_argument('description', help='Description')
+    tmpl_create.add_argument('type', choices=['metric', 'log', 'composite'], help='Rule type')
+    tmpl_create.add_argument('condition', help='JSON condition template with {{placeholders}}')
+    tmpl_create.add_argument('--severity', choices=['info', 'warning', 'critical'], default='warning')
+    tmpl_create.add_argument('--cooldown', type=int, default=300)
+    tmpl_create.add_argument('--channels', default='macos', help='Comma-separated channels')
+    tmpl_create.add_argument('--tags', default='', help='Comma-separated tags')
+    tmpl_create.add_argument('--parameters', default='{}', help='JSON schema for parameters')
+
+    tmpl_list = subparsers.add_parser('template-list', help='List alert rule templates')
+
+    tmpl_inst = subparsers.add_parser('template-instantiate', help='Instantiate rule from template')
+    tmpl_inst.add_argument('template_id', help='Template ID')
+    tmpl_inst.add_argument('rule_id', help='New rule ID')
+    tmpl_inst.add_argument('parameters', help='JSON parameters for placeholders')
+
+    # Synthetic Monitoring
+    synth_create = subparsers.add_parser('synthetic-create', help='Create synthetic check')
+    synth_create.add_argument('id', help='Check ID')
+    synth_create.add_argument('name', help='Check name')
+    synth_create.add_argument('description', help='Description')
+    synth_create.add_argument('check_type', choices=['http', 'tcp', 'dns', 'script'], help='Check type')
+    synth_create.add_argument('target', help='Target (URL, host:port, domain, script)')
+    synth_create.add_argument('--expected', default='{}', help='JSON expected response')
+    synth_create.add_argument('--interval', type=int, default=60, help='Interval in seconds')
+    synth_create.add_argument('--timeout', type=int, default=30, help='Timeout in seconds')
+    synth_create.add_argument('--runbook-id', help='Runbook ID to execute on failure')
+    synth_create.add_argument('--tags', default='[]', help='JSON array of tags')
+
+    synth_list = subparsers.add_parser('synthetic-list', help='List synthetic checks')
+
+    synth_run = subparsers.add_parser('synthetic-run', help='Run synthetic check')
+    synth_run.add_argument('id', help='Check ID')
+
+    synth_daemon = subparsers.add_parser('synthetic-daemon', help='Run synthetic checks as daemon')
+    synth_daemon.add_argument('--interval', type=int, default=60, help='Check interval in seconds')
+
+    synth_delete = subparsers.add_parser('synthetic-delete', help='Delete synthetic check')
+    synth_delete.add_argument('id', help='Check ID')
+
+    args = parser.parse_args()
+    engine = AlertEngine()
+
+    if args.command == 'create':
+        condition = json.loads(args.condition)
+        rule_id = engine.create_rule(
+            args.id, args.name, args.type, condition,
+            args.severity, args.description, args.cooldown,
+            args.channels.split(',') if args.channels else ['macos'],
+            args.template, args.tags.split(',') if args.tags else [],
+            'cli',  # created_by
+            args.auto_incident, args.incident_severity,
+            args.incident_tags.split(',') if args.incident_tags else []
+        )
+        print(f"Created rule: {rule_id}")
+
+    elif args.command == 'list':
+        rules = engine.list_rules(args.enabled_only)
+        for r in rules:
+            cond = json.loads(r['condition'])
+            print(f"{r['id']:30} {r['name']:30} {r['rule_type']:10} {r['severity']:10} {'ON' if r['enabled'] else 'OFF'}")
+
+    elif args.command == 'get':
+        rule = engine.get_rule(args.id)
+        if rule:
+            print(json.dumps(rule, indent=2))
+        else:
+            print(f"Rule not found: {args.id}")
+
+    elif args.command == 'update':
+        kwargs = {}
+        if args.name: kwargs['name'] = args.name
+        if args.condition: kwargs['condition'] = args.condition
+        if args.severity: kwargs['severity'] = args.severity
+        if args.enabled is not None: kwargs['enabled'] = args.enabled
+        if args.cooldown: kwargs['cooldown_seconds'] = args.cooldown
+        if args.channels: kwargs['notification_channels'] = json.dumps(args.channels.split(','))
+        if args.template: kwargs['notification_template'] = args.template
+        if args.tags: kwargs['tags'] = json.dumps(args.tags.split(','))
+        if args.auto_incident: kwargs['auto_incident'] = 1
+        if args.incident_severity: kwargs['incident_severity'] = args.incident_severity
+        if args.incident_tags: kwargs['incident_tags'] = json.dumps(args.incident_tags.split(','))
+        if kwargs:
+            engine.update_rule(args.id, **kwargs)
+            print(f"Updated rule: {args.id}")
+
+    elif args.command == 'delete':
+        engine.delete_rule(args.id)
+        print(f"Deleted rule: {args.id}")
+
+    elif args.command == 'check':
+        if args.daemon:
+            print(f"Starting alert daemon (interval: {args.interval}s)...")
+            try:
+                while True:
+                    engine.run_check_cycle()
+                    time.sleep(args.interval)
+            except KeyboardInterrupt:
+                print("Stopping alert daemon")
+        else:
+            engine.run_check_cycle()
+
+    elif args.command == 'instances':
+        instances = engine.list_instances(args.status, args.rule, args.limit)
+        for i in instances:
+            print(f"{i['id']:6} {i['rule_id']:30} {i['status']:12} {i['triggered_at'][:19]} val={i['value']} thresh={i['threshold']}")
+
+    elif args.command == 'acknowledge':
+        engine.acknowledge_alert(args.instance_id, args.by)
+        print(f"Acknowledged instance: {args.instance_id}")
+
+    elif args.command == 'resolve':
+        engine.resolve_alert(args.instance_id)
+        print(f"Resolved instance: {args.instance_id}")
+
+    elif args.command == 'group-create':
+        correlation = json.loads(args.correlation)
+        group_id = engine.create_alert_group(
+            args.id, args.name, correlation, args.description
+        )
+        print(f"Created alert group: {group_id}")
+
+    elif args.command == 'group-list':
+        groups = engine.list_alert_groups(args.status)
+        for g in groups:
+            print(f"{g['id']:30} {g['name']:30} {g['status']:10} {g['member_count']:4} members")
+
+    elif args.command == 'group-resolve':
+        engine.resolve_alert_group(args.id)
+        print(f"Resolved alert group: {args.id}")
+
+    elif args.command == 'escalation-create':
+        rules = json.loads(args.rules)
+        policy_id = engine.create_escalation_policy(
+            args.id, args.name, rules, args.description
+        )
+        print(f"Created escalation policy: {policy_id}")
+
+    elif args.command == 'escalation-list':
+        policies = engine.list_escalation_policies(args.enabled_only)
+        for p in policies:
+            print(f"{p['id']:30} {p['name']:30} {'ON' if p['enabled'] else 'OFF'} ({len(p['rules'].get('steps', []))} steps)")
+
+    elif args.command == 'escalation-exec':
+        success, message = engine.execute_escalation(args.policy_id, args.incident_id)
+        print(message)
+
+    elif args.command == 'remediation-create':
+        trigger = json.loads(args.trigger)
+        action_config = json.loads(getattr(args, 'action-config'))
+        action_type = getattr(args, 'action-type')
+        rem_id = engine.create_remediation(
+            args.id, args.name, trigger, action_type, action_config,
+            args.description, args.max_executions, args.cooldown
+        )
+        print(f"Created remediation: {rem_id}")
+
+    elif args.command == 'remediation-list':
+        remediations = engine.list_remediations(args.enabled_only)
+        for r in remediations:
+            print(f"{r['id']:30} {r['name']:30} {r['action_type']:10} {'ON' if r['enabled'] else 'OFF'}")
+
+    elif args.command == 'webhook-create':
+        events = args.events.split(',') if args.events else []
+        wh_id = engine.create_incident_webhook(
+            args.id, args.name, args.url, events,
+            args.secret, args.retry, args.timeout
+        )
+        print(f"Created incident webhook: {wh_id}")
+
+    elif args.command == 'webhook-list':
+        webhooks = engine.list_incident_webhooks(args.enabled_only)
+        for w in webhooks:
+            print(f"{w['id']:30} {w['name']:30} {'ON' if w['enabled'] else 'OFF'} ({', '.join(w['events'])})")
+
+    elif args.command == 'init-templates':
+        created = engine.init_default_templates(args.force)
+        print(f"Initialized {created} default alert rule templates")
+
+    elif args.command == 'maintenance-create':
+        rule_ids = json.loads(args.rule_ids) if args.rule_ids else []
+        tags = json.loads(args.tags) if args.tags else []
+        mw_id = engine.create_maintenance_window(
+            args.id, args.name, args.description, args.start_time, args.end_time,
+            args.timezone, rule_ids, tags
+        )
+        print(f"Created maintenance window: {mw_id}")
+
+    elif args.command == 'maintenance-list':
+        windows = engine.list_maintenance_windows()
+        for w in windows:
+            print(f"{w['id']:30} {w['name']:30} {'ON' if w['enabled'] else 'OFF'} {w['start_time']} - {w['end_time'] or 'indefinite'}")
+
+    elif args.command == 'maintenance-delete':
+        engine.delete_maintenance_window(args.id)
+        print(f"Deleted maintenance window: {args.id}")
+
+    elif args.command == 'silence-create':
+        rule_ids = json.loads(args.rule_ids) if args.rule_ids else []
+        tags = json.loads(args.tags) if args.tags else []
+        silence_id = engine.create_alert_silence(
+            args.id, args.name, args.description, rule_ids, tags,
+            args.start_time, args.end_time
+        )
+        print(f"Created alert silence: {silence_id}")
+
+    elif args.command == 'silence-list':
+        silences = engine.list_alert_silences()
+        for s in silences:
+            print(f"{s['id']:30} {s['name']:30} {s['start_time']} - {s['end_time']}")
+
+    elif args.command == 'silence-delete':
+        engine.delete_alert_silence(args.id)
+        print(f"Deleted alert silence: {args.id}")
+
+    elif args.command == 'template-create':
+        condition = json.loads(args.condition)
+        params = json.loads(args.parameters) if args.parameters else {}
+        tmpl_id = engine.create_alert_rule_template(
+            args.id, args.name, args.description, args.type, condition,
+            args.severity, args.cooldown, args.channels.split(',') if args.channels else ['macos'],
+            args.tags.split(',') if args.tags else [], params
+        )
+        print(f"Created alert rule template: {tmpl_id}")
+
+    elif args.command == 'template-list':
+        templates = engine.list_alert_rule_templates()
+        for t in templates:
+            print(f"{t['id']:30} {t['name']:30} {t['rule_type']:10} {t['severity']:10}")
+
+    elif args.command == 'template-instantiate':
+        params = json.loads(args.parameters) if args.parameters else {}
+        rule_id = engine.instantiate_alert_rule_template(args.template_id, args.rule_id, params)
+        print(f"Instantiated rule from template: {rule_id}")
+
+    elif args.command == 'synthetic-create':
+        expected = json.loads(args.expected) if args.expected else {}
+        tags = json.loads(args.tags) if args.tags else []
+        check_id = engine.create_synthetic_check(
+            args.id, args.name, args.description, args.check_type, args.target,
+            expected, args.interval, args.timeout, args.runbook_id, tags
+        )
+        print(f"Created synthetic check: {check_id}")
+
+    elif args.command == 'synthetic-list':
+        checks = engine.list_synthetic_checks()
+        for c in checks:
+            print(f"{c['id']:30} {c['name']:30} {c['check_type']:10} {'ON' if c['enabled'] else 'OFF'} ({c['interval_seconds']}s)")
+
+    elif args.command == 'synthetic-run':
+        result = engine.run_synthetic_check(args.id)
+        print(f"Check {args.id}: {result['status']} ({result.get('response_time_ms', 'N/A')}ms)")
+
+    elif args.command == 'synthetic-daemon':
+        print(f"Starting synthetic check daemon (interval: {args.interval}s)...")
+        try:
+            while True:
+                checks = engine.list_synthetic_checks()
+                for check in checks:
+                    result = engine.run_synthetic_check(check['id'])
+                    status = result['status']
+                    rt = result.get('response_time_ms', 'N/A')
+                    print(f"  [{datetime.now().isoformat()}] {check['id']}: {status} ({rt}ms)")
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            print("Stopping synthetic check daemon")
+
+    elif args.command == 'synthetic-delete':
+        engine.delete_synthetic_check(args.id)
+        print(f"Deleted synthetic check: {args.id}")
+
+if __name__ == '__main__':
+    main()

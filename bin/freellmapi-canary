@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+# freellmapi-canary - Canary deployment and progressive rollout
+import hashlib
+import json
+import os
+import random
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+DB = Path.home() / '.freellmapi' / 'canary.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class CanaryManager:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS canary_deployments (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                model_a TEXT NOT NULL,
+                model_b TEXT NOT NULL,
+                traffic_split REAL DEFAULT 0.1,
+                status TEXT DEFAULT 'active',
+                criteria TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS canary_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                deployment_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                latency_ms REAL,
+                tokens INTEGER,
+                cost_usd REAL,
+                success INTEGER,
+                error TEXT,
+                timestamp TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS canary_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                deployment_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                requests INTEGER DEFAULT 0,
+                successes INTEGER DEFAULT 0,
+                errors INTEGER DEFAULT 0,
+                avg_latency_ms REAL,
+                p50_latency_ms REAL,
+                p99_latency_ms REAL,
+                total_tokens INTEGER DEFAULT 0,
+                total_cost_usd REAL DEFAULT 0
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_results_deployment ON canary_results(deployment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_results_model ON canary_results(model)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_metrics_deployment ON canary_metrics(deployment_id)")
+        conn.commit()
+        conn.close()
+    
+    def create_deployment(self, name, model_a, model_b, traffic_split=0.1, criteria=None):
+        """Create a new canary deployment"""
+        import uuid
+        deployment_id = str(uuid.uuid4())[:12]
+        
+        default_criteria = {
+            'max_error_rate': 0.05,
+            'max_latency_p99_ms': 10000,
+            'min_requests': 100,
+            'duration_minutes': 60
+        }
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO canary_deployments (id, name, model_a, model_b, traffic_split, criteria, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            deployment_id, name, model_a, model_b, traffic_split,
+            json.dumps({**default_criteria, **(criteria or {})}),
+            datetime.now().isoformat(), datetime.now().isoformat()
+        ))
+        conn.commit()
+        conn.close()
+        
+        return deployment_id
+    
+    def start_deployment(self, deployment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            UPDATE canary_deployments SET status = 'active', started_at = ?, updated_at = ?
+            WHERE id = ?
+        """, (datetime.now().isoformat(), datetime.now().isoformat(), deployment_id))
+        conn.commit()
+        conn.close()
+    
+    def stop_deployment(self, deployment_id, status='completed'):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            UPDATE canary_deployments SET status = ?, completed_at = ?, updated_at = ?
+            WHERE id = ?
+        """, (status, datetime.now().isoformat(), datetime.now().isoformat(), deployment_id))
+        conn.commit()
+        conn.close()
+    
+    def should_use_canary(self, deployment_id, request_id=None):
+        """Determine if a request should use the canary model"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT traffic_split, model_a, model_b, status FROM canary_deployments WHERE id = ?", (deployment_id,))
+        row = c.fetchone()
+        conn.close()
+        
+        if not row or row[3] != 'active':
+            return False, row[1] if row else None  # Use model_a (control)
+        
+        traffic_split = float(row[0])
+        
+        # Use consistent hashing for request_id to ensure same request goes to same model
+        if request_id:
+            hash_val = int(hashlib.md5(f"{deployment_id}:{request_id}".encode()).hexdigest(), 16)
+            use_canary = (hash_val / (2**128)) < traffic_split
+            return use_canary, row[2] if use_canary else row[1]
+        else:
+            use_canary = random.random() < traffic_split
+            return use_canary, row[2] if use_canary else row[1]
+    
+    def record_result(self, deployment_id, model, request_id, latency_ms, tokens, cost_usd, success, error=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO canary_results (deployment_id, model, request_id, latency_ms, tokens, cost_usd, success, error, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (deployment_id, model, request_id, latency_ms, tokens, cost_usd, 1 if success else 0, error, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def get_deployment(self, deployment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM canary_deployments WHERE id = ?", (deployment_id,))
+        row = c.fetchone()
+        conn.close()
+        
+        if not row:
+            return None
+        
+        return {
+            'id': row[0], 'name': row[1], 'model_a': row[2], 'model_b': row[3],
+            'traffic_split': row[4], 'status': row[5],
+            'criteria': json.loads(row[6]) if row[6] else {},
+            'created_at': row[7], 'updated_at': row[8],
+            'started_at': row[9], 'completed_at': row[10]
+        }
+    
+    def list_deployments(self, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM canary_deployments WHERE status = ? ORDER BY created_at DESC", (status,))
+        else:
+            c.execute("SELECT * FROM canary_deployments ORDER BY created_at DESC")
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'id': row[0], 'name': row[1], 'model_a': row[2], 'model_b': row[3],
+                'traffic_split': row[4], 'status': row[5],
+                'criteria': json.loads(row[6]) if row[6] else {},
+                'created_at': row[7], 'updated_at': row[8],
+                'started_at': row[9], 'completed_at': row[10]
+            }
+            for row in rows
+        ]
+    
+    def analyze_deployment(self, deployment_id):
+        """Analyze canary results and provide recommendation"""
+        deployment = self.get_deployment(deployment_id)
+        if not deployment:
+            return {'error': 'Deployment not found'}
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("""
+            SELECT model, COUNT(*), SUM(success), AVG(latency_ms), 
+                   MAX(latency_ms), SUM(tokens), SUM(cost_usd)
+            FROM canary_results
+            WHERE deployment_id = ?
+            GROUP BY model
+        """, (deployment_id,))
+        rows = c.fetchall()
+        
+        # Get latency percentiles
+        c.execute("""
+            SELECT model, latency_ms FROM canary_results
+            WHERE deployment_id = ? AND latency_ms IS NOT NULL
+            ORDER BY model, latency_ms
+        """, (deployment_id,))
+        latency_rows = c.fetchall()
+        
+        conn.close()
+        
+        results = {}
+        for row in rows:
+            model = row[0]
+            requests = row[1]
+            successes = row[2]
+            avg_latency = row[3] or 0
+            max_latency = row[4] or 0
+            total_tokens = row[5] or 0
+            total_cost = row[6] or 0
+            error_rate = (requests - successes) / requests if requests > 0 else 0
+            
+            # Calculate percentiles
+            model_latencies = [r[1] for r in latency_rows if r[0] == model]
+            p50 = model_latencies[len(model_latencies)//2] if model_latencies else 0
+            p99 = model_latencies[int(len(model_latencies)*0.99)] if model_latencies else 0
+            
+            results[model] = {
+                'requests': requests,
+                'successes': successes,
+                'error_rate': error_rate,
+                'avg_latency_ms': avg_latency,
+                'p50_latency_ms': p50,
+                'p99_latency_ms': p99,
+                'max_latency_ms': max_latency,
+                'total_tokens': total_tokens,
+                'total_cost_usd': total_cost
+            }
+        
+        # Evaluate against criteria
+        criteria = deployment['criteria']
+        model_a = deployment['model_a']
+        model_b = deployment['model_b']
+        
+        a_results = results.get(model_a, {})
+        b_results = results.get(model_b, {})
+        
+        recommendation = 'continue'
+        reasons = []
+        
+        # Check if canary (model_b) meets criteria
+        if b_results:
+            if b_results['error_rate'] > criteria.get('max_error_rate', 0.05):
+                recommendation = 'rollback'
+                reasons.append(f"Canary error rate {b_results['error_rate']:.2%} exceeds threshold {criteria.get('max_error_rate', 0.05):.2%}")
+            
+            if b_results['p99_latency_ms'] > criteria.get('max_latency_p99_ms', 10000):
+                recommendation = 'rollback'
+                reasons.append(f"Canary P99 latency {b_results['p99_latency_ms']:.0f}ms exceeds threshold {criteria.get('max_latency_p99_ms', 10000)}ms")
+            
+            if b_results['requests'] < criteria.get('min_requests', 100):
+                recommendation = 'continue'
+                reasons.append(f"Canary has only {b_results['requests']} requests, minimum is {criteria.get('min_requests', 100)}")
+        
+        # Compare canary to control
+        if a_results and b_results:
+            if b_results['error_rate'] > a_results['error_rate'] * 1.5:
+                recommendation = 'rollback'
+                reasons.append(f"Canary error rate {b_results['error_rate']:.2%} is 1.5x control {a_results['error_rate']:.2%}")
+            
+            if b_results['p99_latency_ms'] > a_results['p99_latency_ms'] * 1.5:
+                recommendation = 'rollback'
+                reasons.append(f"Canary P99 latency {b_results['p99_latency_ms']:.0f}ms is 1.5x control {a_results['p99_latency_ms']:.0f}ms")
+        
+        if recommendation == 'continue' and b_results and b_results['requests'] >= criteria.get('min_requests', 100):
+            if not reasons:
+                recommendation = 'promote'
+                reasons.append("Canary meets all criteria, ready for promotion")
+        
+        return {
+            'deployment': deployment,
+            'results': results,
+            'recommendation': recommendation,
+            'reasons': reasons
+        }
+    
+    def promote(self, deployment_id):
+        """Promote canary to 100% traffic"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            UPDATE canary_deployments SET traffic_split = 1.0, updated_at = ?
+            WHERE id = ?
+        """, (datetime.now().isoformat(), deployment_id))
+        conn.commit()
+        conn.close()
+    
+    def rollback(self, deployment_id):
+        """Rollback canary to 0% traffic"""
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            UPDATE canary_deployments SET traffic_split = 0.0, updated_at = ?
+            WHERE id = ?
+        """, (datetime.now().isoformat(), deployment_id))
+        conn.commit()
+        conn.close()
+
+
+manager = CanaryManager()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Canary deployment manager')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    create_parser = subparsers.add_parser('create', help='Create canary deployment')
+    create_parser.add_argument('name', help='Deployment name')
+    create_parser.add_argument('model_a', help='Control model')
+    create_parser.add_argument('model_b', help='Canary model')
+    create_parser.add_argument('--split', type=float, default=0.1, help='Traffic split (0-1)')
+    create_parser.add_argument('--max-error-rate', type=float, default=0.05)
+    create_parser.add_argument('--max-latency-p99', type=int, default=10000)
+    create_parser.add_argument('--min-requests', type=int, default=100)
+    create_parser.add_argument('--duration', type=int, default=60)
+    
+    list_parser = subparsers.add_parser('list', help='List deployments')
+    list_parser.add_argument('--status', help='Filter by status')
+    list_parser.add_argument('--json', action='store_true')
+    
+    start_parser = subparsers.add_parser('start', help='Start deployment')
+    start_parser.add_argument('deployment_id', help='Deployment ID')
+    
+    stop_parser = subparsers.add_parser('stop', help='Stop deployment')
+    stop_parser.add_argument('deployment_id', help='Deployment ID')
+    stop_parser.add_argument('--status', choices=['completed', 'failed'], default='completed')
+    
+    analyze_parser = subparsers.add_parser('analyze', help='Analyze deployment')
+    analyze_parser.add_argument('deployment_id', help='Deployment ID')
+    analyze_parser.add_argument('--json', action='store_true')
+    
+    promote_parser = subparsers.add_parser('promote', help='Promote canary')
+    promote_parser.add_argument('deployment_id', help='Deployment ID')
+    
+    rollback_parser = subparsers.add_parser('rollback', help='Rollback canary')
+    rollback_parser.add_argument('deployment_id', help='Deployment ID')
+    
+    record_parser = subparsers.add_parser('record', help='Record result')
+    record_parser.add_argument('deployment_id', help='Deployment ID')
+    record_parser.add_argument('model', help='Model used')
+    record_parser.add_argument('request_id', help='Request ID')
+    record_parser.add_argument('--latency', type=float, required=True)
+    record_parser.add_argument('--tokens', type=int, default=0)
+    record_parser.add_argument('--cost', type=float, default=0)
+    record_parser.add_argument('--success', type=lambda x: x.lower() == 'true', default=True)
+    record_parser.add_argument('--error', help='Error message')
+    
+    route_parser = subparsers.add_parser('route', help='Get routing decision')
+    route_parser.add_argument('deployment_id', help='Deployment ID')
+    route_parser.add_argument('--request-id', help='Request ID for consistent routing')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        manager.init_db()
+        print("Canary database initialized")
+        
+    elif args.command == 'create':
+        criteria = {
+            'max_error_rate': args.max_error_rate,
+            'max_latency_p99_ms': args.max_latency_p99,
+            'min_requests': args.min_requests,
+            'duration_minutes': args.duration
+        }
+        deployment_id = manager.create_deployment(args.name, args.model_a, args.model_b, args.split, criteria)
+        print(f"Created canary deployment: {deployment_id}")
+        print(f"  Name: {args.name}")
+        print(f"  Control: {args.model_a}")
+        print(f"  Canary: {args.model_b}")
+        print(f"  Traffic split: {args.split*100}%")
+        
+    elif args.command == 'list':
+        deployments = manager.list_deployments(args.status)
+        if args.json:
+            print(json.dumps(deployments, indent=2))
+        else:
+            print(f"{'ID':<14} {'Name':<20} {'Control':<20} {'Canary':<20} {'Split':>6} {'Status':<12}")
+            print("-" * 90)
+            for d in deployments:
+                print(f"{d['id']:<14} {d['name']:<20} {d['model_a']:<20} {d['model_b']:<20} {d['traffic_split']*100:>5.1f}% {d['status']:<12}")
+                
+    elif args.command == 'start':
+        manager.start_deployment(args.deployment_id)
+        print(f"Started deployment: {args.deployment_id}")
+        
+    elif args.command == 'stop':
+        manager.stop_deployment(args.deployment_id, args.status)
+        print(f"Stopped deployment: {args.deployment_id} ({args.status})")
+        
+    elif args.command == 'analyze':
+        analysis = manager.analyze_deployment(args.deployment_id)
+        if 'error' in analysis:
+            print(analysis['error'])
+            return
+        
+        if args.json:
+            print(json.dumps(analysis, indent=2))
+        else:
+            d = analysis['deployment']
+            print(f"Deployment: {d['name']} ({d['id']})")
+            print(f"  Control: {d['model_a']} | Canary: {d['model_b']} | Split: {d['traffic_split']*100:.1f}%")
+            print(f"  Status: {d['status']}")
+            print(f"\nResults:")
+            for model, r in analysis['results'].items():
+                print(f"  {model}:")
+                print(f"    Requests: {r['requests']}, Successes: {r['successes']}")
+                print(f"    Error Rate: {r['error_rate']:.2%}")
+                print(f"    Latency - Avg: {r['avg_latency_ms']:.1f}ms, P50: {r['p50_latency_ms']:.1f}ms, P99: {r['p99_latency_ms']:.1f}ms")
+                print(f"    Tokens: {r['total_tokens']}, Cost: ${r['total_cost_usd']:.4f}")
+            
+            print(f"\nRecommendation: {analysis['recommendation'].upper()}")
+            for reason in analysis['reasons']:
+                print(f"  - {reason}")
+                
+    elif args.command == 'promote':
+        manager.promote(args.deployment_id)
+        print(f"Promoted canary to 100%: {args.deployment_id}")
+        
+    elif args.command == 'rollback':
+        manager.rollback(args.deployment_id)
+        print(f"Rolled back canary to 0%: {args.deployment_id}")
+        
+    elif args.command == 'record':
+        manager.record_result(args.deployment_id, args.model, args.request_id, 
+                            args.latency, args.tokens, args.cost, args.success, args.error)
+        print(f"Recorded result for {args.model}")
+        
+    elif args.command == 'route':
+        use_canary, model = manager.should_use_canary(args.deployment_id, args.request_id)
+        print(f"Model: {model} (canary: {use_canary})")
+
+
+if __name__ == '__main__':
+    main()

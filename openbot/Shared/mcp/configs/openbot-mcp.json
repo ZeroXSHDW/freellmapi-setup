@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "freellmapi-gateway": {
+      "command": "python3",
+      "args": ["/Users/user/freellmapi-system/openbot/Shared/mcp/servers/freellmapi-gateway.py"]
+    },
+    "openbot-agents": {
+      "command": "python3",
+      "args": ["/Users/user/freellmapi-system/openbot/Shared/mcp/servers/openbot-agents.py"]
+    },
+    "unified-router": {
+      "command": "python3",
+      "args": ["/Users/user/freellmapi-system/openbot/Shared/mcp/servers/unified-router.py"]
+    }
+  }
+}

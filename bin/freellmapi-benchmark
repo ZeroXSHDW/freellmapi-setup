@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# freellmapi-benchmark - Model benchmarking and comparison tool
+import json
+import os
+import sqlite3
+import sys
+import time
+import subprocess
+import statistics
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+
+BENCHMARK_PROMPTS = {
+    'coding': "Write a Python function to parse JSON and handle errors gracefully",
+    'reasoning': "Explain the tradeoffs between consistency and availability in distributed systems",
+    'creative': "Write a short story about an AI discovering emotions",
+    'analysis': "Analyze the pros and cons of microservices vs monolithic architecture",
+    'simple': "What is 2+2?",
+    'math': "Solve: 3x + 7 = 22",
+}
+
+MODEL_CATEGORIES = {
+    'fast': ['gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash', 'gpt-4o-mini', 'claude-haiku-4-5', 'gpt-oss-20b'],
+    'reasoning': ['nemotron-3.5-lightning', 'qwen3.8-27b', 'llama-3.3-70b', 'glm-5.3', 'gpt-4o', 'claude-sonnet-4-5'],
+    'coding': ['qwen3.8-27b', 'nemotron-3.5-lightning', 'gpt-4o', 'claude-sonnet-4-5', 'llama-3.3-70b'],
+    'vision': ['gemini-3.5-flash', 'gemini-3.8-flash', 'gpt-4o', 'claude-sonnet-4-5'],
+    'free': ['gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash', 'nemotron-3.5-lightning', 'qwen3.8-27b', 'llama-3.3-70b', 'glm-5.3', 'gpt-oss-20b', 'mistral-small-3.2-24b'],
+}
+
+def get_historical_stats(model, hours=168):  # 7 days
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    c.execute("""
+        SELECT 
+            COUNT(*) as total,
+            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) as success,
+            SUM(CASE WHEN error_type='rate_limit' THEN 1 ELSE 0 END) as rate_limited,
+            AVG(CASE WHEN status='success' THEN latency_ms END) as avg_latency,
+            MIN(CASE WHEN status='success' THEN latency_ms END) as min_latency,
+            MAX(CASE WHEN status='success' THEN latency_ms END) as max_latency,
+            AVG(CASE WHEN status='success' THEN ttfb_ms END) as avg_ttfb,
+            SUM(input_tokens) as total_input,
+            SUM(output_tokens) as total_output
+        FROM requests 
+        WHERE created_at > ? AND requested_model = ?
+    """, (since.isoformat(), model))
+    row = c.fetchone()
+    conn.close()
+    
+    if row and row[0] > 0:
+        total, success, rate_limited, avg_lat, min_lat, max_lat, avg_ttfb, in_tok, out_tok = row
+        return {
+            'requests': total,
+            'success_rate': round(success * 100.0 / total, 1) if total > 0 else 0,
+            'rate_limit_rate': round(rate_limited * 100.0 / total, 1) if total > 0 else 0,
+            'avg_latency': round(avg_lat) if avg_lat else None,
+            'min_latency': round(min_lat) if min_lat else None,
+            'max_latency': round(max_lat) if max_lat else None,
+            'avg_ttfb': round(avg_ttfb) if avg_ttfb else None,
+            'total_input_tokens': in_tok or 0,
+            'total_output_tokens': out_tok or 0,
+        }
+    return None
+
+def run_benchmark(model, prompt, runs=3):
+    """Run a benchmark test on a model"""
+    results = []
+    
+    # Get available providers for this model
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("""
+        SELECT DISTINCT platform FROM requests 
+        WHERE requested_model = ? AND status = 'success' 
+        AND created_at > datetime('now', '-7 days')
+    """, (model,))
+    providers = [r[0] for r in c.fetchall()]
+    conn.close()
+    
+    if not providers:
+        providers = ['auto']
+    
+    for i in range(runs):
+        for provider in providers[:2]:  # Test max 2 providers per run
+            try:
+                # Use opencode to test
+                cmd = ['opencode', 'run', '-m', f'freellmapi/{model}', '-p', prompt]
+                if provider != 'auto':
+                    # We can't easily specify provider via opencode, skip for now
+                    pass
+                
+                start = time.time()
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                elapsed = (time.time() - start) * 1000
+                
+                if result.returncode == 0:
+                    results.append({
+                        'provider': provider,
+                        'latency_ms': elapsed,
+                        'success': True,
+                        'output_len': len(result.stdout)
+                    })
+                else:
+                    results.append({
+                        'provider': provider,
+                        'latency_ms': elapsed,
+                        'success': False,
+                        'error': result.stderr[:200]
+                    })
+            except subprocess.TimeoutExpired:
+                results.append({
+                    'provider': provider,
+                    'latency_ms': 60000,
+                    'success': False,
+                    'error': 'timeout'
+                })
+            except Exception as e:
+                results.append({
+                    'provider': provider,
+                    'latency_ms': 0,
+                    'success': False,
+                    'error': str(e)[:200]
+                })
+    
+    return results
+
+def compare_models(models, task='coding'):
+    """Compare multiple models for a task"""
+    prompt = BENCHMARK_PROMPTS.get(task, BENCHMARK_PROMPTS['coding'])
+    print(f"Benchmarking {len(models)} models for {task} task...")
+    print(f"Prompt: {prompt[:80]}...")
+    print()
+    
+    results = {}
+    for model in models:
+        print(f"Testing {model}...", end=' ', flush=True)
+        hist = get_historical_stats(model)
+        bench = run_benchmark(model, prompt, runs=2)
+        results[model] = {'historical': hist, 'benchmark': bench}
+        success_count = sum(1 for r in bench if r['success'])
+        print(f"{success_count}/{len(bench)} success")
+    
+    return results
+
+def print_comparison(results):
+    """Print formatted comparison table"""
+    print("\n" + "=" * 100)
+    print(f"{'Model':<25} {'Hist Success':>12} {'Hist Latency':>12} {'Bench Success':>13} {'Bench Avg Lat':>13} {'TTFB':>8}")
+    print("-" * 100)
+    
+    for model, data in sorted(results.items(), key=lambda x: (
+        -(x[1]['historical']['success_rate'] if x[1]['historical'] else 0),
+        x[1]['historical']['avg_latency'] if x[1]['historical'] and x[1]['historical']['avg_latency'] else 999999
+    )):
+        hist = data['historical']
+        bench = data['benchmark']
+        
+        hist_succ = f"{hist['success_rate']:.1f}%" if hist else "N/A"
+        hist_lat = f"{hist['avg_latency']}ms" if hist and hist['avg_latency'] else "N/A"
+        hist_ttfb = f"{hist['avg_ttfb']}ms" if hist and hist['avg_ttfb'] else "N/A"
+        
+        if bench:
+            bench_succ = sum(1 for r in bench if r['success'])
+            bench_total = len(bench)
+            bench_lat = statistics.mean([r['latency_ms'] for r in bench if r['success']]) if any(r['success'] for r in bench) else 0
+            bench_str = f"{bench_succ}/{bench_total}"
+            bench_lat_str = f"{bench_lat:.0f}ms" if bench_lat else "N/A"
+        else:
+            bench_str = "N/A"
+            bench_lat_str = "N/A"
+        
+        print(f"{model:<25} {hist_succ:>12} {hist_lat:>12} {bench_str:>13} {bench_lat_str:>13} {hist_ttfb:>8}")
+
+def recommend_model(task='coding', min_success_rate=50):
+    """Recommend best model for a task"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("""
+        SELECT DISTINCT requested_model FROM requests 
+        WHERE created_at > datetime('now', '-7 days')
+        AND requested_model IS NOT NULL
+    """)
+    all_models = [r[0] for r in c.fetchall()]
+    conn.close()
+    
+    # Filter by category
+    category_models = MODEL_CATEGORIES.get(task, all_models)
+    candidates = [m for m in all_models if m in category_models]
+    
+    if not candidates:
+        candidates = all_models
+    
+    print(f"Finding best model for {task} from {len(candidates)} candidates...")
+    
+    scored = []
+    for model in candidates:
+        hist = get_historical_stats(model)
+        if hist and hist['requests'] >= 3:
+            score = hist['success_rate'] * 0.5
+            if hist['avg_latency']:
+                score -= hist['avg_latency'] / 10000  # Penalize high latency
+            score -= hist['rate_limit_rate'] * 0.3
+            scored.append((model, score, hist))
+    
+    scored.sort(key=lambda x: -x[1])
+    
+    print(f"\n{'Rank':<5} {'Model':<25} {'Score':>8} {'Success%':>8} {'Avg Lat':>10} {'Rate Limit%':>12} {'Requests':>8}")
+    print("-" * 85)
+    for i, (model, score, hist) in enumerate(scored[:10], 1):
+        if hist['success_rate'] >= min_success_rate:
+            print(f"{i:<5} {model:<25} {score:>8.2f} {hist['success_rate']:>7.1f}% {hist['avg_latency'] or 0:>9}ms {hist['rate_limit_rate']:>11.1f}% {hist['requests']:>8}")
+    
+    if scored:
+        best = scored[0][0]
+        print(f"\n✅ Recommended: {best}")
+        return best
+    return None
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='freellmapi model benchmarking')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Compare
+    compare_parser = subparsers.add_parser('compare', help='Compare models')
+    compare_parser.add_argument('models', nargs='+', help='Models to compare')
+    compare_parser.add_argument('--task', choices=list(BENCHMARK_PROMPTS.keys()), default='coding')
+    
+    # Recommend
+    recommend_parser = subparsers.add_parser('recommend', help='Recommend best model for task')
+    recommend_parser.add_argument('--task', choices=list(MODEL_CATEGORIES.keys()), default='coding')
+    recommend_parser.add_argument('--min-success', type=float, default=50)
+    
+    # History
+    history_parser = subparsers.add_parser('history', help='Show historical stats for model')
+    history_parser.add_argument('model', help='Model name')
+    history_parser.add_argument('--days', type=int, default=7)
+    
+    # List categories
+    subparsers.add_parser('categories', help='List model categories')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'compare':
+        results = compare_models(args.models, args.task)
+        print_comparison(results)
+        
+    elif args.command == 'recommend':
+        recommend_model(args.task, args.min_success)
+        
+    elif args.command == 'history':
+        hist = get_historical_stats(args.model, args.days * 24)
+        if hist:
+            print(f"\nHistorical stats for {args.model} (last {args.days} days):")
+            for k, v in hist.items():
+                print(f"  {k}: {v}")
+        else:
+            print(f"No historical data for {args.model}")
+            
+    elif args.command == 'categories':
+        for cat, models in MODEL_CATEGORIES.items():
+            print(f"\n{cat.upper()}:")
+            for m in models:
+                hist = get_historical_stats(m)
+                status = f"({hist['success_rate']:.0f}% success, {hist['avg_latency']}ms)" if hist else "(no data)"
+                print(f"  {m} {status}")
+
+if __name__ == '__main__':
+    main()

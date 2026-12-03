@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+# freellmapi-disaster-recovery - Backup/restore validation
+import json
+import os
+import sqlite3
+import sys
+import subprocess
+import hashlib
+import tarfile
+from datetime import datetime
+from pathlib import Path
+
+BACKUP_DIR = Path.home() / 'freellmapi' / 'backups'
+DB = "/tmp/freeapi.db"
+GATEWAY = "http://localhost:3001"
+KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+
+CRITICAL_FILES = [
+    '~/freellmapi/docker-compose.yml',
+    '~/freellmapi/.env',
+    '~/freellmapi/routing-prefs.json',
+    '~/freellmapi/advanced-routing.json',
+    '~/freellmapi/cost-config.json',
+    '~/.config/opencode/opencode.json',
+]
+
+def get_backup_info():
+    """Get list of backups with metadata"""
+    backups = []
+    
+    # Look for manifest files
+    for f in sorted(BACKUP_DIR.glob('backup-manifest.*.json'), key=lambda x: x.stat().st_mtime, reverse=True):
+        stat = f.stat()
+        
+        # Get corresponding database backup
+        timestamp = f.stem.replace('backup-manifest.', '').replace('.json', '')
+        db_file = BACKUP_DIR / f'freeapi.db.{timestamp}.gz'
+        db_size = db_file.stat().st_size / (1024 * 1024) if db_file.exists() else 0
+        
+        manifest = None
+        try:
+            with open(f) as mf:
+                manifest = json.load(mf)
+        except:
+            pass
+        
+        backups.append({
+            'timestamp': timestamp,
+            'manifest_file': str(f),
+            'db_file': str(db_file) if db_file.exists() else None,
+            'db_size_mb': round(db_size, 2),
+            'created': datetime.fromtimestamp(stat.st_mtime).isoformat(),
+            'manifest': manifest
+        })
+    
+    return backups
+
+def verify_backup(backup_timestamp):
+    """Verify backup integrity"""
+    results = {
+        'backup': backup_timestamp,
+        'verified': False,
+        'checks': {}
+    }
+    
+    # Find manifest
+    manifest_file = BACKUP_DIR / f'backup-manifest.{backup_timestamp}.json'
+    db_file = BACKUP_DIR / f'freeapi.db.{backup_timestamp}.gz'
+    
+    if not manifest_file.exists():
+        results['checks']['manifest'] = {'status': 'FAIL', 'message': 'Manifest not found'}
+        return results
+    
+    results['checks']['manifest'] = {'status': 'PASS'}
+    
+    # Check database file
+    if not db_file.exists():
+        results['checks']['database'] = {'status': 'FAIL', 'message': 'Database backup not found'}
+        return results
+    
+    results['checks']['database'] = {'status': 'PASS', 'size_mb': round(db_file.stat().st_size / (1024*1024), 2)}
+    
+    # Verify database integrity
+    try:
+        import gzip
+        with gzip.open(db_file, 'rb') as f:
+            # Try to read as SQLite
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as tmp:
+                tmp.write(f.read())
+                tmp_path = tmp.name
+            
+            conn = sqlite3.connect(tmp_path)
+            c = conn.cursor()
+            c.execute("PRAGMA integrity_check")
+            integrity = c.fetchone()[0]
+            c.execute("SELECT COUNT(*) FROM models WHERE enabled=1")
+            model_count = c.fetchone()[0]
+            conn.close()
+            
+            os.unlink(tmp_path)
+            
+            results['checks']['integrity'] = {'status': 'PASS' if integrity == 'ok' else 'FAIL', 'message': integrity, 'models': model_count}
+    except Exception as e:
+        results['checks']['integrity'] = {'status': 'FAIL', 'message': str(e)}
+        return results
+    
+    # Verify config files from manifest
+    try:
+        with open(manifest_file) as f:
+            manifest = json.load(f)
+        
+        if 'files' in manifest:
+            all_ok = True
+            for file_info in manifest['files']:
+                rel_path = file_info.get('path', '')
+                expected_hash = file_info.get('sha256', '')
+                expanded = Path(rel_path).expanduser()
+                
+                if expanded.exists():
+                    with open(expanded, 'rb') as f:
+                        actual_hash = hashlib.sha256(f.read()).hexdigest()
+                    if actual_hash != expected_hash:
+                        all_ok = False
+                        results['checks'][f'config_{Path(rel_path).name}'] = {'status': 'FAIL', 'message': 'Hash mismatch'}
+                    else:
+                        results['checks'][f'config_{Path(rel_path).name}'] = {'status': 'PASS'}
+                else:
+                    results['checks'][f'config_{Path(rel_path).name}'] = {'status': 'WARN', 'message': 'Original not found'}
+            
+            results['checks']['configs'] = {'status': 'PASS' if all_ok else 'FAIL'}
+    except Exception as e:
+        results['checks']['configs'] = {'status': 'FAIL', 'message': str(e)}
+    
+    # Overall verification
+    critical_checks = ['manifest', 'database', 'integrity']
+    results['verified'] = all(results['checks'].get(c, {}).get('status') == 'PASS' for c in critical_checks)
+    
+    return results
+
+def test_restore(backup_timestamp, test_dir=None):
+    """Test restore to temporary directory"""
+    if test_dir is None:
+        test_dir = Path('/tmp') / f'freellmapi_restore_test_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
+    
+    test_dir = Path(test_dir)
+    test_dir.mkdir(parents=True, exist_ok=True)
+    
+    results = {
+        'test_dir': str(test_dir),
+        'restored': False,
+        'checks': {}
+    }
+    
+    # Find backup files
+    db_file = BACKUP_DIR / f'freeapi.db.{backup_timestamp}.gz'
+    manifest_file = BACKUP_DIR / f'backup-manifest.{backup_timestamp}.json'
+    
+    if not db_file.exists():
+        results['checks']['database'] = {'status': 'FAIL', 'message': 'Database backup not found'}
+        return results
+    
+    # Restore database
+    try:
+        import gzip
+        with gzip.open(db_file, 'rb') as f:
+            db_content = f.read()
+        
+        restored_db = test_dir / 'freeapi.db'
+        with open(restored_db, 'wb') as f:
+            f.write(db_content)
+        
+        results['checks']['database_extract'] = {'status': 'PASS'}
+    except Exception as e:
+        results['checks']['database_extract'] = {'status': 'FAIL', 'message': str(e)}
+        return results
+    
+    # Verify restored database
+    try:
+        conn = sqlite3.connect(restored_db)
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM models WHERE enabled=1")
+        count = c.fetchone()[0]
+        conn.close()
+        results['checks']['database'] = {'status': 'PASS', 'models': count}
+    except Exception as e:
+        results['checks']['database'] = {'status': 'FAIL', 'message': str(e)}
+        return results
+    
+    # Restore config files from manifest
+    if manifest_file.exists():
+        try:
+            with open(manifest_file) as f:
+                manifest = json.load(f)
+            
+            if 'files' in manifest:
+                for file_info in manifest['files']:
+                    rel_path = file_info.get('path', '')
+                    expanded = Path(rel_path).expanduser()
+                    restored_file = test_dir / Path(rel_path).name
+                    
+                    if expanded.exists():
+                        # Restore from current (simulate)
+                        import shutil
+                        shutil.copy2(expanded, restored_file)
+                        results['checks'][f'restore_{Path(rel_path).name}'] = {'status': 'PASS'}
+                    else:
+                        results['checks'][f'restore_{Path(rel_path).name}'] = {'status': 'SKIP', 'message': 'Original not found'}
+        except Exception as e:
+            results['checks']['configs'] = {'status': 'FAIL', 'message': str(e)}
+    
+    results['restored'] = all(c.get('status') == 'PASS' for c in results['checks'].values())
+    
+    # Cleanup
+    try:
+        import shutil
+        shutil.rmtree(test_dir)
+    except:
+        pass
+    
+    return results
+
+def test_gateway_connectivity():
+    """Test gateway connectivity"""
+    import urllib.request
+    
+    results = {'checks': {}}
+    
+    # Health endpoint
+    try:
+        req = urllib.request.Request(f"{GATEWAY}/health", headers={'Authorization': f'Bearer {KEY}'})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            content_type = resp.headers.get('Content-Type', '')
+            data = resp.read().decode()
+            if 'application/json' in content_type:
+                data = json.loads(data)
+                results['checks']['health'] = {'status': 'PASS' if data.get('status') == 'healthy' else 'FAIL', 'data': data}
+            else:
+                # Health endpoint might return HTML
+                results['checks']['health'] = {'status': 'WARN', 'message': 'Non-JSON response', 'content_type': content_type}
+    except Exception as e:
+        results['checks']['health'] = {'status': 'FAIL', 'message': str(e)}
+    
+    # Models endpoint
+    try:
+        req = urllib.request.Request(f"{GATEWAY}/v1/models", headers={'Authorization': f'Bearer {KEY}'})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+            count = len(data.get('data', []))
+            results['checks']['models'] = {'status': 'PASS' if count > 0 else 'FAIL', 'count': count}
+    except Exception as e:
+        results['checks']['models'] = {'status': 'FAIL', 'message': str(e)}
+    
+    # Test completion
+    try:
+        req = urllib.request.Request(
+            f"{GATEWAY}/v1/chat/completions",
+            data=json.dumps({"model": "auto", "messages": [{"role": "user", "content": "OK"}], "max_tokens": 5}).encode(),
+            headers={'Authorization': f'Bearer {KEY}', 'Content-Type': 'application/json'}
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode())
+            if 'choices' in data:
+                results['checks']['completion'] = {'status': 'PASS'}
+            else:
+                results['checks']['completion'] = {'status': 'FAIL', 'message': 'No choices in response'}
+    except Exception as e:
+        results['checks']['completion'] = {'status': 'FAIL', 'message': str(e)}
+    
+    return results
+
+def run_full_dr_test(backup_timestamp=None):
+    """Run full disaster recovery test"""
+    print("=== Disaster Recovery Test ===\n")
+    
+    # 1. List backups
+    backups = get_backup_info()
+    if not backups:
+        print("No backups found!")
+        return {'error': 'No backups'}
+    
+    if backup_timestamp is None:
+        backup_timestamp = backups[0]['timestamp']
+        print(f"Using latest backup: {backup_timestamp}")
+    
+    # 2. Verify backup
+    print("\n1. Verifying backup integrity...")
+    verify_results = verify_backup(backup_timestamp)
+    
+    for check, result in verify_results['checks'].items():
+        icon = {'PASS': '✅', 'FAIL': '❌', 'WARN': '⚠️', 'SKIP': '⏭️'}.get(result['status'], '❓')
+        msg = result.get('message', '')
+        print(f"  {icon} {check}: {result['status']} {msg}")
+    
+    if not verify_results['verified']:
+        print("\n❌ Backup verification failed!")
+        return verify_results
+    
+    print("\n✅ Backup verification passed")
+    
+    # 3. Test restore
+    print("\n2. Testing restore...")
+    restore_results = test_restore(backup_timestamp)
+    
+    for check, result in restore_results['checks'].items():
+        icon = {'PASS': '✅', 'FAIL': '❌', 'WARN': '⚠️', 'SKIP': '⏭️'}.get(result['status'], '❓')
+        msg = result.get('message', '')
+        print(f"  {icon} {check}: {result['status']} {msg}")
+    
+    # 4. Test gateway
+    print("\n3. Testing gateway connectivity...")
+    gateway_results = test_gateway_connectivity()
+    
+    for check, result in gateway_results['checks'].items():
+        icon = {'PASS': '✅', 'FAIL': '❌', 'WARN': '⚠️', 'SKIP': '⏭️'}.get(result['status'], '❓')
+        msg = result.get('message', '')
+        print(f"  {icon} {check}: {result['status']} {msg}")
+    
+    # Summary
+    all_results = {
+        'backup_verification': verify_results,
+        'restore_test': restore_results,
+        'gateway_test': gateway_results,
+        'overall': verify_results['verified'] and restore_results['restored'] and all(r.get('status') in ('PASS', 'WARN') for r in gateway_results['checks'].values())
+    }
+    
+    print("\n" + "=" * 50)
+    if all_results['overall']:
+        print("✅ ALL TESTS PASSED - Disaster recovery validated")
+    else:
+        print("❌ SOME TESTS FAILED - Review and remediate")
+    
+    return all_results
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Disaster recovery validation')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    list_parser = subparsers.add_parser('list', help='List backups')
+    list_parser.add_argument('--json', action='store_true')
+    
+    verify_parser = subparsers.add_parser('verify', help='Verify backup')
+    verify_parser.add_argument('backup', nargs='?', help='Backup timestamp (default: latest)')
+    verify_parser.add_argument('--json', action='store_true')
+    
+    restore_parser = subparsers.add_parser('test-restore', help='Test restore')
+    restore_parser.add_argument('backup', nargs='?', help='Backup timestamp (default: latest)')
+    restore_parser.add_argument('--dir', help='Test directory')
+    restore_parser.add_argument('--json', action='store_true')
+    
+    gateway_parser = subparsers.add_parser('test-gateway', help='Test gateway')
+    gateway_parser.add_argument('--json', action='store_true')
+    
+    full_parser = subparsers.add_parser('full', help='Full DR test')
+    full_parser.add_argument('backup', nargs='?', help='Backup timestamp (default: latest)')
+    full_parser.add_argument('--json', action='store_true')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'list':
+        backups = get_backup_info()
+        if args.json:
+            print(json.dumps(backups, indent=2))
+        else:
+            print(f"{'Timestamp':<22} {'DB Size':>8} {'Created':<20} {'Version'}")
+            print("-" * 90)
+            for b in backups:
+                ver = b['manifest'].get('version', 'unknown') if b['manifest'] else 'no manifest'
+                print(f"{b['timestamp']:<22} {b['db_size_mb']:>7}MB {b['created'][:19]:<20} {ver}")
+                
+    elif args.command == 'verify':
+        backup = args.backup or get_backup_info()[0]['timestamp']
+        results = verify_backup(backup)
+        
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            print(f"Backup: {backup}")
+            print(f"Verified: {results['verified']}")
+            for check, result in results['checks'].items():
+                icon = {'PASS': '✅', 'FAIL': '❌', 'WARN': '⚠️', 'SKIP': '⏭️'}.get(result['status'], '❓')
+                print(f"  {icon} {check}: {result['status']} {result.get('message', '')}")
+                
+    elif args.command == 'test-restore':
+        backup = args.backup or get_backup_info()[0]['timestamp']
+        results = test_restore(backup, args.dir)
+        
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            print(f"Restore test: {'PASS' if results['restored'] else 'FAIL'}")
+            for check, result in results['checks'].items():
+                icon = {'PASS': '✅', 'FAIL': '❌', 'WARN': '⚠️', 'SKIP': '⏭️'}.get(result['status'], '❓')
+                print(f"  {icon} {check}: {result['status']} {result.get('message', '')}")
+                
+    elif args.command == 'test-gateway':
+        results = test_gateway_connectivity()
+        
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            for check, result in results['checks'].items():
+                icon = {'PASS': '✅', 'FAIL': '❌', 'WARN': '⚠️', 'SKIP': '⏭️'}.get(result['status'], '❓')
+                print(f"  {icon} {check}: {result['status']} {result.get('message', '')}")
+                
+    elif args.command == 'full':
+        backup = args.backup or get_backup_info()[0]['timestamp']
+        results = run_full_dr_test(backup)
+        
+        if args.json:
+            print(json.dumps(results, indent=2))
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,58 @@
+name: collaborative-debug
+version: "2.0.0"
+type: dag
+description: Multi-agent debugging session
+params:
+  - name: error
+    required: true
+    description: Error message or description
+  - name: context
+    required: false
+    default: ""
+    description: Code context or logs
+
+steps:
+  - id: analyze
+    agent: analyst
+    prompt: |
+      Analyze this error:
+      {{error}}
+      Context: {{context}}
+      
+      Identify: root cause hypotheses, affected components, reproduction steps.
+    output: analysis
+  
+  - id: reason
+    agent: reasoner
+    depends_on: [analyze]
+    prompt: |
+      Reason through debugging:
+      {{analysis}}
+      
+      Apply: systematic debugging, elimination, hypothesis testing.
+    output: reasoning
+  
+  - id: fix
+    agent: coding
+    depends_on: [reason]
+    prompt: |
+      Propose fixes based on:
+      Analysis: {{analysis}}
+      Reasoning: {{reasoning}}
+      
+      Provide: specific code changes, test cases, prevention measures.
+    output: fixes
+  
+  - id: verify
+    agent: coding
+    depends_on: [fix]
+    prompt: |
+      Create verification tests for the fixes:
+      {{fixes}}
+      
+      Include: unit tests, integration tests, regression tests.
+    output: tests
+
+outputs:
+  - fixes
+  - tests

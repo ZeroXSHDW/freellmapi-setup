@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+# freellmapi-model-pipeline - Model deployment pipeline with CI/CD, artifact management, staging
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tarfile
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'model_pipeline.db'
+ARTIFACTS_DIR = Path.home() / '.freellmapi' / 'model_artifacts'
+DB.parent.mkdir(parents=True, exist_ok=True)
+ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+
+class ModelPipeline:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS models (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                display_name TEXT,
+                description TEXT,
+                model_type TEXT NOT NULL,  -- base, finetuned, distilled, quantized
+                base_model_id TEXT,
+                framework TEXT,  -- pytorch, tensorflow, onnx, ggml, gguf
+                architecture TEXT,
+                parameters INTEGER,
+                context_window INTEGER,
+                license TEXT,
+                tags TEXT,  -- JSON array
+                metadata TEXT,  -- JSON
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT,
+                FOREIGN KEY (base_model_id) REFERENCES models(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                artifact_path TEXT NOT NULL,
+                artifact_hash TEXT NOT NULL,
+                artifact_size INTEGER,
+                config TEXT,  -- JSON: training config, hyperparameters
+                metrics TEXT,  -- JSON: eval metrics
+                changelog TEXT,
+                status TEXT DEFAULT 'staged',  -- staged, promoted, deployed, archived, failed
+                promoted_at TEXT,
+                deployed_at TEXT,
+                archived_at TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT,
+                FOREIGN KEY (model_id) REFERENCES models(id),
+                UNIQUE(model_id, version)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS deployments (
+                id TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                version_id INTEGER NOT NULL,
+                environment TEXT NOT NULL,  -- dev, staging, production, canary
+                replica_count INTEGER DEFAULT 1,
+                resources TEXT,  -- JSON: cpu, memory, gpu
+                endpoint_url TEXT,
+                health_check_url TEXT,
+                status TEXT DEFAULT 'pending',  -- pending, deploying, healthy, unhealthy, rolling_back, rolled_back
+                strategy TEXT DEFAULT 'rolling',  -- rolling, blue_green, canary
+                canary_percentage INTEGER DEFAULT 0,
+                rollback_version_id INTEGER,
+                deployed_at TEXT,
+                updated_at TEXT,
+                deployed_by TEXT,
+                FOREIGN KEY (model_id) REFERENCES models(id),
+                FOREIGN KEY (version_id) REFERENCES model_versions(id),
+                FOREIGN KEY (rollback_version_id) REFERENCES model_versions(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS deployment_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                deployment_id TEXT NOT NULL,
+                action TEXT NOT NULL,  -- deploy, scale, rollback, promote, archive
+                from_version INTEGER,
+                to_version INTEGER,
+                status TEXT NOT NULL,
+                message TEXT,
+                performed_by TEXT,
+                performed_at TEXT NOT NULL,
+                FOREIGN KEY (deployment_id) REFERENCES deployments(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pipelines (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                model_id TEXT,
+                stages TEXT NOT NULL,  -- JSON array of stage configs
+                trigger TEXT,  -- JSON: type, config
+                notifications TEXT,  -- JSON: webhook, email, slack
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (model_id) REFERENCES models(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id TEXT PRIMARY KEY,
+                pipeline_id TEXT NOT NULL,
+                trigger_type TEXT,  -- manual, scheduled, webhook, model_registered
+                trigger_data TEXT,  -- JSON
+                status TEXT DEFAULT 'pending',  -- pending, running, success, failed, cancelled
+                current_stage INTEGER DEFAULT 0,
+                started_at TEXT,
+                completed_at TEXT,
+                logs TEXT,  -- JSON array
+                artifacts TEXT,  -- JSON: output artifacts
+                FOREIGN KEY (pipeline_id) REFERENCES pipelines(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS pipeline_stage_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                stage_index INTEGER NOT NULL,
+                stage_name TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                started_at TEXT,
+                completed_at TEXT,
+                logs TEXT,
+                artifacts TEXT,
+                metrics TEXT,
+                FOREIGN KEY (run_id) REFERENCES pipeline_runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS compliance_checks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                check_type TEXT NOT NULL,  -- license, bias, performance, security, privacy, custom
+                config TEXT,  -- JSON: thresholds, rules
+                severity TEXT DEFAULT 'warning',  -- info, warning, error, critical
+                active INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS compliance_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                version_id INTEGER NOT NULL,
+                check_id TEXT NOT NULL,
+                status TEXT NOT NULL,  -- pass, fail, warning, skipped
+                score REAL,
+                details TEXT,  -- JSON
+                checked_at TEXT NOT NULL,
+                FOREIGN KEY (model_id) REFERENCES models(id),
+                FOREIGN KEY (version_id) REFERENCES model_versions(id),
+                FOREIGN KEY (check_id) REFERENCES compliance_checks(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS model_lineage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                model_id TEXT NOT NULL,
+                parent_model_id TEXT,
+                parent_version_id INTEGER,
+                relationship TEXT NOT NULL,  -- finetuned_from, distilled_from, quantized_from, merged_from
+                dataset_id TEXT,
+                training_config TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (model_id) REFERENCES models(id),
+                FOREIGN KEY (parent_model_id) REFERENCES models(id),
+                FOREIGN KEY (parent_version_id) REFERENCES model_versions(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS datasets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                source TEXT,  -- huggingface, local, s3, gcs
+                path TEXT,
+                format TEXT,  -- jsonl, parquet, csv, arrow
+                size_bytes INTEGER,
+                num_samples INTEGER,
+                schema TEXT,  -- JSON schema
+                splits TEXT,  -- JSON: train/val/test splits
+                metadata TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_models_name ON models(name)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_versions_model ON model_versions(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_versions_status ON model_versions(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_deployments_model ON deployments(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_deployments_env ON deployments(environment)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_deployments_status ON deployments(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_pipeline ON pipeline_runs(pipeline_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_compliance_model ON compliance_results(model_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_lineage_model ON model_lineage(model_id)")
+        conn.commit()
+        conn.close()
+    
+    # Model registry
+    def register_model(self, id, name, model_type, display_name="", description="", base_model_id=None, framework="", architecture="", parameters=0, context_window=0, license="", tags=None, metadata=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO models (id, name, display_name, description, model_type, base_model_id, framework, architecture, parameters, context_window, license, tags, metadata, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, display_name or name, description, model_type, base_model_id, framework, architecture, parameters, context_window, license, json.dumps(tags or []), json.dumps(metadata or {}), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_model(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM models WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_models(self, model_type=None, status=None, limit=50):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM models WHERE 1=1"
+        params = []
+        if model_type:
+            query += " AND model_type = ?"
+            params.append(model_type)
+        query += " ORDER BY updated_at DESC LIMIT ?"
+        params.append(limit)
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Version management
+    def create_version(self, model_id, version, artifact_path, config=None, metrics=None, changelog="", created_by="cli"):
+        # Calculate hash
+        hasher = hashlib.sha256()
+        with open(artifact_path, 'rb') as f:
+            for chunk in iter(lambda: f.read(8192), b''):
+                hasher.update(chunk)
+        artifact_hash = hasher.hexdigest()
+        artifact_size = os.path.getsize(artifact_path)
+        
+        # Copy to artifacts dir
+        dest_path = ARTIFACTS_DIR / f"{model_id}_{version}_{artifact_hash[:8]}.tar.gz"
+        shutil.copy2(artifact_path, dest_path)
+        
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_versions (model_id, version, artifact_path, artifact_hash, artifact_size, config, metrics, changelog, status, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?)
+        """, (model_id, version, str(dest_path), artifact_hash, artifact_size, json.dumps(config or {}), json.dumps(metrics or {}), changelog, now, created_by))
+        version_id = c.lastrowid
+        conn.commit()
+        conn.close()
+        return version_id
+    
+    def promote_version(self, model_id, version_id, target_status="promoted"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if target_status == "promoted":
+            c.execute("UPDATE model_versions SET status = 'promoted', promoted_at = ? WHERE id = ? AND model_id = ?", (now, version_id, model_id))
+        elif target_status == "deployed":
+            c.execute("UPDATE model_versions SET status = 'deployed', deployed_at = ? WHERE id = ? AND model_id = ?", (now, version_id, model_id))
+        elif target_status == "archived":
+            c.execute("UPDATE model_versions SET status = 'archived', archived_at = ? WHERE id = ? AND model_id = ?", (now, version_id, model_id))
+        conn.commit()
+        conn.close()
+    
+    def get_versions(self, model_id, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM model_versions WHERE model_id = ? AND status = ? ORDER BY created_at DESC", (model_id, status))
+        else:
+            c.execute("SELECT * FROM model_versions WHERE model_id = ? ORDER BY created_at DESC", (model_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Deployments
+    def create_deployment(self, id, model_id, version_id, environment, replica_count=1, resources=None, strategy="rolling", canary_percentage=0, deployed_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO deployments (id, model_id, version_id, environment, replica_count, resources, status, strategy, canary_percentage, deployed_at, updated_at, deployed_by)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+        """, (id, model_id, version_id, environment, replica_count, json.dumps(resources or {}), strategy, canary_percentage, now, now, deployed_by))
+        conn.commit()
+        conn.close()
+    
+    def update_deployment_status(self, deployment_id, status, message="", performed_by="system"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE deployments SET status = ?, updated_at = ? WHERE id = ?", (status, now, deployment_id))
+        # Add to history
+        c.execute("SELECT version_id FROM deployments WHERE id = ?", (deployment_id,))
+        row = c.fetchone()
+        if row:
+            c.execute("""
+                INSERT INTO deployment_history (deployment_id, action, to_version, status, message, performed_by, performed_at)
+                VALUES (?, 'deploy', ?, ?, ?, ?, ?)
+            """, (deployment_id, row[0], status, message, performed_by, now))
+        conn.commit()
+        conn.close()
+    
+    def rollback_deployment(self, deployment_id, target_version_id, performed_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT version_id FROM deployments WHERE id = ?", (deployment_id,))
+        row = c.fetchone()
+        from_version = row[0] if row else None
+        
+        c.execute("UPDATE deployments SET version_id = ?, rollback_version_id = ?, status = 'rolling_back', updated_at = ? WHERE id = ?", (target_version_id, from_version, now, deployment_id))
+        c.execute("""
+            INSERT INTO deployment_history (deployment_id, action, from_version, to_version, status, message, performed_by, performed_at)
+            VALUES (?, 'rollback', ?, ?, 'rolling_back', 'Rollback initiated', ?, ?)
+        """, (deployment_id, from_version, target_version_id, performed_by, now))
+        conn.commit()
+        conn.close()
+    
+    def get_deployment(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM deployments WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_deployments(self, environment=None, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM deployments WHERE 1=1"
+        params = []
+        if environment:
+            query += " AND environment = ?"
+            params.append(environment)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY deployed_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def get_deployment_history(self, deployment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM deployment_history WHERE deployment_id = ? ORDER BY performed_at DESC", (deployment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Pipelines
+    def create_pipeline(self, id, name, stages, description="", model_id=None, trigger=None, notifications=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO pipelines (id, name, description, model_id, stages, trigger, notifications, active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        """, (id, name, description, model_id, json.dumps(stages), json.dumps(trigger or {}), json.dumps(notifications or {}), now, now))
+        conn.commit()
+        conn.close()
+    
+    def run_pipeline(self, pipeline_id, trigger_type="manual", trigger_data=None):
+        run_id = f"run_{pipeline_id}_{int(time.time())}"
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT stages FROM pipelines WHERE id = ?", (pipeline_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return None
+        
+        c.execute("""
+            INSERT INTO pipeline_runs (id, pipeline_id, trigger_type, trigger_data, status, started_at)
+            VALUES (?, ?, ?, ?, 'running', ?)
+        """, (run_id, pipeline_id, trigger_type, json.dumps(trigger_data or {}), now))
+        
+        stages = json.loads(row[0])
+        for i, stage in enumerate(stages):
+            c.execute("""
+                INSERT INTO pipeline_stage_runs (run_id, stage_index, stage_name, status)
+                VALUES (?, ?, ?, 'pending')
+            """, (run_id, i, stage.get('name', f'stage_{i}')))
+        
+        conn.commit()
+        conn.close()
+        return run_id
+    
+    def update_stage_run(self, run_id, stage_index, status, logs=None, artifacts=None, metrics=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            UPDATE pipeline_stage_runs SET status = ?, started_at = COALESCE(started_at, ?), completed_at = ?, logs = ?, artifacts = ?, metrics = ?
+            WHERE run_id = ? AND stage_index = ?
+        """, (status, now, now if status in ('success', 'failed') else None, json.dumps(logs or []), json.dumps(artifacts or {}), json.dumps(metrics or {}), run_id, stage_index))
+        
+        # Update run status
+        c.execute("SELECT stage_index, status FROM pipeline_stage_runs WHERE run_id = ?", (run_id,))
+        stages = c.fetchall()
+        all_success = all(s[1] == 'success' for s in stages)
+        any_failed = any(s[1] == 'failed' for s in stages)
+        current = max(s[0] for s in stages) if stages else 0
+        
+        if any_failed:
+            run_status = 'failed'
+        elif all_success:
+            run_status = 'success'
+        else:
+            run_status = 'running'
+        
+        c.execute("UPDATE pipeline_runs SET status = ?, current_stage = ?, completed_at = ? WHERE id = ?", (run_status, current, now if run_status in ('success', 'failed') else None, run_id))
+        conn.commit()
+        conn.close()
+    
+    def get_pipeline_run(self, run_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM pipeline_runs WHERE id = ?", (run_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return None
+        cols = [d[0] for d in c.description]
+        run = dict(zip(cols, row))
+        
+        c.execute("SELECT * FROM pipeline_stage_runs WHERE run_id = ? ORDER BY stage_index", (run_id,))
+        stage_rows = c.fetchall()
+        stage_cols = [d[0] for d in c.description]
+        run['stages'] = [dict(zip(stage_cols, r)) for r in stage_rows]
+        
+        conn.close()
+        return run
+    
+    # Compliance
+    def create_compliance_check(self, id, name, check_type, config, description="", severity="warning"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO compliance_checks (id, name, description, check_type, config, severity, active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+        """, (id, name, description, check_type, json.dumps(config), severity, now))
+        conn.commit()
+        conn.close()
+    
+    def run_compliance_check(self, model_id, version_id, check_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT config, severity FROM compliance_checks WHERE id = ?", (check_id,))
+        row = c.fetchone()
+        if not row:
+            conn.close()
+            return None
+        
+        config, severity = row
+        # Placeholder - real implementation would run actual checks
+        status = "pass"
+        score = 1.0
+        details = {"message": "Compliance check passed (mock)"}
+        
+        c.execute("""
+            INSERT INTO compliance_results (model_id, version_id, check_id, status, score, details, checked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (model_id, version_id, check_id, status, score, json.dumps(details), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+        return {"status": status, "score": score, "details": details}
+    
+    def get_compliance_report(self, model_id, version_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if version_id:
+            c.execute("""
+                SELECT cr.*, cc.name, cc.check_type, cc.severity
+                FROM compliance_results cr
+                JOIN compliance_checks cc ON cr.check_id = cc.id
+                WHERE cr.model_id = ? AND cr.version_id = ?
+            """, (model_id, version_id))
+        else:
+            c.execute("""
+                SELECT cr.*, cc.name, cc.check_type, cc.severity
+                FROM compliance_results cr
+                JOIN compliance_checks cc ON cr.check_id = cc.id
+                WHERE cr.model_id = ?
+                ORDER BY cr.checked_at DESC
+            """, (model_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Lineage
+    def add_lineage(self, model_id, parent_model_id=None, parent_version_id=None, relationship="finetuned_from", dataset_id=None, training_config=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO model_lineage (model_id, parent_model_id, parent_version_id, relationship, dataset_id, training_config, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (model_id, parent_model_id, parent_version_id, relationship, dataset_id, json.dumps(training_config or {}), datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def get_lineage(self, model_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM model_lineage WHERE model_id = ?", (model_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Datasets
+    def register_dataset(self, id, name, source, path, format, description="", size_bytes=0, num_samples=0, schema=None, splits=None, metadata=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO datasets (id, name, description, source, path, format, size_bytes, num_samples, schema, splits, metadata, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, source, path, format, size_bytes, num_samples, json.dumps(schema or {}), json.dumps(splits or {}), json.dumps(metadata or {}), now, now))
+        conn.commit()
+        conn.close()
+    
+    def get_dataset(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM datasets WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_datasets(self, limit=50):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM datasets ORDER BY created_at DESC LIMIT ?", (limit,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+
+
+pipeline = ModelPipeline()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Model Deployment Pipeline')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Model commands
+    model_parser = subparsers.add_parser('model', help='Manage models')
+    model_sub = model_parser.add_subparsers(dest='model_cmd', required=True)
+    
+    m_reg = model_sub.add_parser('register', help='Register model')
+    m_reg.add_argument('id', help='Model ID')
+    m_reg.add_argument('name', help='Name')
+    m_reg.add_argument('type', choices=['base', 'finetuned', 'distilled', 'quantized'], help='Model type')
+    m_reg.add_argument('--display-name', help='Display name')
+    m_reg.add_argument('--description', default='')
+    m_reg.add_argument('--base-model', help='Base model ID')
+    m_reg.add_argument('--framework', default='')
+    m_reg.add_argument('--architecture', default='')
+    m_reg.add_argument('--parameters', type=int, default=0)
+    m_reg.add_argument('--context', type=int, default=0)
+    m_reg.add_argument('--license', default='')
+    m_reg.add_argument('--tags', help='Comma-separated tags')
+    m_reg.add_argument('--metadata', help='JSON metadata')
+    
+    m_list = model_sub.add_parser('list', help='List models')
+    m_list.add_argument('--type', help='Filter by type')
+    m_list.add_argument('--json', action='store_true')
+    
+    m_get = model_sub.add_parser('get', help='Get model')
+    m_get.add_argument('id', help='Model ID')
+    m_get.add_argument('--json', action='store_true')
+    
+    # Version commands
+    ver_parser = subparsers.add_parser('version', help='Manage versions')
+    ver_sub = ver_parser.add_subparsers(dest='ver_cmd', required=True)
+    
+    v_create = ver_sub.add_parser('create', help='Create version from artifact')
+    v_create.add_argument('model_id', help='Model ID')
+    v_create.add_argument('version', help='Version string')
+    v_create.add_argument('artifact', help='Path to artifact file')
+    v_create.add_argument('--config', help='JSON training config')
+    v_create.add_argument('--metrics', help='JSON eval metrics')
+    v_create.add_argument('--changelog', default='')
+    
+    v_list = ver_sub.add_parser('list', help='List versions')
+    v_list.add_argument('model_id', help='Model ID')
+    v_list.add_argument('--status', help='Filter by status')
+    v_list.add_argument('--json', action='store_true')
+    
+    v_promote = ver_sub.add_parser('promote', help='Promote version')
+    v_promote.add_argument('model_id', help='Model ID')
+    v_promote.add_argument('version_id', type=int, help='Version ID')
+    v_promote.add_argument('--status', default='promoted', choices=['promoted', 'deployed', 'archived'])
+    
+    # Deployment commands
+    dep_parser = subparsers.add_parser('deploy', help='Manage deployments')
+    dep_sub = dep_parser.add_subparsers(dest='dep_cmd', required=True)
+    
+    d_create = dep_sub.add_parser('create', help='Create deployment')
+    d_create.add_argument('id', help='Deployment ID')
+    d_create.add_argument('model_id', help='Model ID')
+    d_create.add_argument('version_id', type=int, help='Version ID')
+    d_create.add_argument('environment', choices=['dev', 'staging', 'production', 'canary'])
+    d_create.add_argument('--replicas', type=int, default=1)
+    d_create.add_argument('--resources', help='JSON resources')
+    d_create.add_argument('--strategy', default='rolling', choices=['rolling', 'blue_green', 'canary'])
+    d_create.add_argument('--canary-pct', type=int, default=0)
+    
+    d_status = dep_sub.add_parser('status', help='Update deployment status')
+    d_status.add_argument('id', help='Deployment ID')
+    d_status.add_argument('status', choices=['pending', 'deploying', 'healthy', 'unhealthy', 'rolling_back', 'rolled_back'])
+    d_status.add_argument('--message', default='')
+    
+    d_rollback = dep_sub.add_parser('rollback', help='Rollback deployment')
+    d_rollback.add_argument('id', help='Deployment ID')
+    d_rollback.add_argument('version_id', type=int, help='Target version ID')
+    
+    d_list = dep_sub.add_parser('list', help='List deployments')
+    d_list.add_argument('--env', help='Filter by environment')
+    d_list.add_argument('--status', help='Filter by status')
+    d_list.add_argument('--json', action='store_true')
+    
+    d_history = dep_sub.add_parser('history', help='Deployment history')
+    d_history.add_argument('id', help='Deployment ID')
+    
+    # Pipeline commands
+    pipe_parser = subparsers.add_parser('pipeline', help='Manage pipelines')
+    pipe_sub = pipe_parser.add_subparsers(dest='pipe_cmd', required=True)
+    
+    p_create = pipe_sub.add_parser('create', help='Create pipeline')
+    p_create.add_argument('id', help='Pipeline ID')
+    p_create.add_argument('name', help='Name')
+    p_create.add_argument('stages', help='JSON stages array')
+    p_create.add_argument('--description', default='')
+    p_create.add_argument('--model-id', help='Model ID')
+    p_create.add_argument('--trigger', help='JSON trigger config')
+    p_create.add_argument('--notifications', help='JSON notifications')
+    
+    p_run = pipe_sub.add_parser('run', help='Run pipeline')
+    p_run.add_argument('id', help='Pipeline ID')
+    p_run.add_argument('--trigger', default='manual', choices=['manual', 'scheduled', 'webhook', 'model_registered'])
+    p_run.add_argument('--data', help='JSON trigger data')
+    
+    p_status = pipe_sub.add_parser('status', help='Update stage status')
+    p_status.add_argument('run_id', help='Run ID')
+    p_status.add_argument('stage', type=int, help='Stage index')
+    p_status.add_argument('status', choices=['pending', 'running', 'success', 'failed'])
+    p_status.add_argument('--logs', help='JSON logs')
+    p_status.add_argument('--artifacts', help='JSON artifacts')
+    p_status.add_argument('--metrics', help='JSON metrics')
+    
+    p_get = pipe_sub.add_parser('get', help='Get run')
+    p_get.add_argument('run_id', help='Run ID')
+    
+    # Compliance commands
+    comp_parser = subparsers.add_parser('compliance', help='Compliance checks')
+    comp_sub = comp_parser.add_subparsers(dest='comp_cmd', required=True)
+    
+    c_create = comp_sub.add_parser('create', help='Create compliance check')
+    c_create.add_argument('id', help='Check ID')
+    c_create.add_argument('name', help='Name')
+    c_create.add_argument('type', choices=['license', 'bias', 'performance', 'security', 'privacy', 'custom'])
+    c_create.add_argument('config', help='JSON config')
+    c_create.add_argument('--description', default='')
+    c_create.add_argument('--severity', default='warning', choices=['info', 'warning', 'error', 'critical'])
+    
+    c_run = comp_sub.add_parser('run', help='Run compliance check')
+    c_run.add_argument('model_id', help='Model ID')
+    c_run.add_argument('version_id', type=int, help='Version ID')
+    c_run.add_argument('check_id', help='Check ID')
+    
+    c_report = comp_sub.add_parser('report', help='Compliance report')
+    c_report.add_argument('model_id', help='Model ID')
+    c_report.add_argument('--version', type=int, help='Version ID')
+    
+    # Lineage commands
+    line_parser = subparsers.add_parser('lineage', help='Model lineage')
+    line_sub = line_parser.add_subparsers(dest='line_cmd', required=True)
+    
+    l_add = line_sub.add_parser('add', help='Add lineage')
+    l_add.add_argument('model_id', help='Model ID')
+    l_add.add_argument('--parent-model', help='Parent model ID')
+    l_add.add_argument('--parent-version', type=int, help='Parent version ID')
+    l_add.add_argument('--relationship', default='finetuned_from', choices=['finetuned_from', 'distilled_from', 'quantized_from', 'merged_from'])
+    l_add.add_argument('--dataset', help='Dataset ID')
+    l_add.add_argument('--config', help='JSON training config')
+    
+    l_get = line_sub.add_parser('get', help='Get lineage')
+    l_get.add_argument('model_id', help='Model ID')
+    
+    # Dataset commands
+    ds_parser = subparsers.add_parser('dataset', help='Manage datasets')
+    ds_sub = ds_parser.add_subparsers(dest='ds_cmd', required=True)
+    
+    ds_reg = ds_sub.add_parser('register', help='Register dataset')
+    ds_reg.add_argument('id', help='Dataset ID')
+    ds_reg.add_argument('name', help='Name')
+    ds_reg.add_argument('source', help='Source (huggingface, local, s3, gcs)')
+    ds_reg.add_argument('path', help='Path')
+    ds_reg.add_argument('format', choices=['jsonl', 'parquet', 'csv', 'arrow'])
+    ds_reg.add_argument('--description', default='')
+    ds_reg.add_argument('--size', type=int, default=0)
+    ds_reg.add_argument('--samples', type=int, default=0)
+    ds_reg.add_argument('--schema', help='JSON schema')
+    ds_reg.add_argument('--splits', help='JSON splits')
+    ds_reg.add_argument('--metadata', help='JSON metadata')
+    
+    ds_list = ds_sub.add_parser('list', help='List datasets')
+    ds_list.add_argument('--json', action='store_true')
+    
+    ds_get = ds_sub.add_parser('get', help='Get dataset')
+    ds_get.add_argument('id', help='Dataset ID')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        pipeline.init_db()
+        print("Model pipeline database initialized")
+        
+    elif args.command == 'model':
+        if args.model_cmd == 'register':
+            pipeline.register_model(args.id, args.name, args.type, args.display_name, args.description, args.base_model, args.framework, args.architecture, args.parameters, args.context, args.license, args.tags.split(',') if args.tags else None, json.loads(args.metadata) if args.metadata else None)
+            print(f"Registered model: {args.id}")
+        elif args.model_cmd == 'list':
+            models = pipeline.list_models(args.type)
+            if args.json:
+                print(json.dumps(models, indent=2))
+            else:
+                print(f"{'ID':<30} {'Name':<30} {'Type':<12} {'Framework':<12} {'Params':>10}")
+                print("-" * 95)
+                for m in models:
+                    print(f"{m['id']:<30} {m['name']:<30} {m['model_type']:<12} {m['framework']:<12} {m['parameters']:>10,}")
+        elif args.model_cmd == 'get':
+            model = pipeline.get_model(args.id)
+            if model:
+                if args.json:
+                    print(json.dumps(model, indent=2))
+                else:
+                    for k, v in model.items():
+                        print(f"{k}: {v}")
+            else:
+                print(f"Model not found: {args.id}")
+                
+    elif args.command == 'version':
+        if args.ver_cmd == 'create':
+            vid = pipeline.create_version(args.model_id, args.version, args.artifact, json.loads(args.config) if args.config else None, json.loads(args.metrics) if args.metrics else None, args.changelog)
+            print(f"Created version: {vid}")
+        elif args.ver_cmd == 'list':
+            versions = pipeline.get_versions(args.model_id, args.status)
+            if args.json:
+                print(json.dumps(versions, indent=2))
+            else:
+                print(f"{'ID':>6} {'Version':<15} {'Status':<12} {'Hash':<12} {'Size':>10} {'Created':<20}")
+                print("-" * 80)
+                for v in versions:
+                    print(f"{v['id']:>6} {v['version']:<15} {v['status']:<12} {v['artifact_hash'][:12]:<12} {v['artifact_size']:>10,} {v['created_at'][:19]:<20}")
+        elif args.ver_cmd == 'promote':
+            pipeline.promote_version(args.model_id, args.version_id, args.status)
+            print(f"Promoted version {args.version_id} to {args.status}")
+            
+    elif args.command == 'deploy':
+        if args.dep_cmd == 'create':
+            pipeline.create_deployment(args.id, args.model_id, args.version_id, args.environment, args.replicas, json.loads(args.resources) if args.resources else None, args.strategy, args.canary_pct)
+            print(f"Created deployment: {args.id}")
+        elif args.dep_cmd == 'status':
+            pipeline.update_deployment_status(args.id, args.status, args.message)
+            print(f"Updated deployment {args.id} status to {args.status}")
+        elif args.dep_cmd == 'rollback':
+            pipeline.rollback_deployment(args.id, args.version_id)
+            print(f"Rollback initiated for {args.id} to version {args.version_id}")
+        elif args.dep_cmd == 'list':
+            deployments = pipeline.list_deployments(args.env, args.status)
+            if args.json:
+                print(json.dumps(deployments, indent=2))
+            else:
+                print(f"{'ID':<30} {'Model':<30} {'Env':<12} {'Status':<12} {'Strategy':<12} {'Replicas':>8}")
+                print("-" * 110)
+                for d in deployments:
+                    print(f"{d['id']:<30} {d['model_id']:<30} {d['environment']:<12} {d['status']:<12} {d['strategy']:<12} {d['replica_count']:>8}")
+        elif args.dep_cmd == 'history':
+            history = pipeline.get_deployment_history(args.id)
+            print(f"{'Action':<12} {'From':>6} {'To':>6} {'Status':<12} {'Message':<40} {'By':<15} {'At':<20}")
+            print("-" * 110)
+            for h in history:
+                print(f"{h['action']:<12} {str(h['from_version'] or ''):>6} {str(h['to_version'] or ''):>6} {h['status']:<12} {h['message'][:40]:<40} {h['performed_by']:<15} {h['performed_at'][:19]:<20}")
+                
+    elif args.command == 'pipeline':
+        if args.pipe_cmd == 'create':
+            pipeline.create_pipeline(args.id, args.name, json.loads(args.stages), args.description, args.model_id, json.loads(args.trigger) if args.trigger else None, json.loads(args.notifications) if args.notifications else None)
+            print(f"Created pipeline: {args.id}")
+        elif args.pipe_cmd == 'run':
+            run_id = pipeline.run_pipeline(args.id, args.trigger, json.loads(args.data) if args.data else None)
+            print(f"Started pipeline run: {run_id}")
+        elif args.pipe_cmd == 'status':
+            pipeline.update_stage_run(args.run_id, args.stage, args.status, json.loads(args.logs) if args.logs else None, json.loads(args.artifacts) if args.artifacts else None, json.loads(args.metrics) if args.metrics else None)
+            print(f"Updated run {args.run_id} stage {args.stage} to {args.status}")
+        elif args.pipe_cmd == 'get':
+            run = pipeline.get_pipeline_run(args.run_id)
+            if run:
+                print(json.dumps(run, indent=2))
+            else:
+                print(f"Run not found: {args.run_id}")
+                
+    elif args.command == 'compliance':
+        if args.comp_cmd == 'create':
+            pipeline.create_compliance_check(args.id, args.name, args.type, json.loads(args.config), args.description, args.severity)
+            print(f"Created compliance check: {args.id}")
+        elif args.comp_cmd == 'run':
+            result = pipeline.run_compliance_check(args.model_id, args.version_id, args.check_id)
+            if result:
+                print(json.dumps(result, indent=2))
+            else:
+                print("Check not found")
+        elif args.comp_cmd == 'report':
+            report = pipeline.get_compliance_report(args.model_id, args.version)
+            print(json.dumps(report, indent=2))
+            
+    elif args.command == 'lineage':
+        if args.line_cmd == 'add':
+            pipeline.add_lineage(args.model_id, args.parent_model, args.parent_version, args.relationship, args.dataset, json.loads(args.config) if args.config else None)
+            print(f"Added lineage for {args.model_id}")
+        elif args.line_cmd == 'get':
+            lineage = pipeline.get_lineage(args.model_id)
+            print(json.dumps(lineage, indent=2))
+            
+    elif args.command == 'dataset':
+        if args.ds_cmd == 'register':
+            pipeline.register_dataset(args.id, args.name, args.source, args.path, args.format, args.description, args.size, args.samples, json.loads(args.schema) if args.schema else None, json.loads(args.splits) if args.splits else None, json.loads(args.metadata) if args.metadata else None)
+            print(f"Registered dataset: {args.id}")
+        elif args.ds_cmd == 'list':
+            datasets = pipeline.list_datasets()
+            if args.json:
+                print(json.dumps(datasets, indent=2))
+            else:
+                print(f"{'ID':<30} {'Name':<30} {'Source':<12} {'Format':<10} {'Samples':>10} {'Size':>12}")
+                print("-" * 100)
+                for d in datasets:
+                    print(f"{d['id']:<30} {d['name']:<30} {d['source']:<12} {d['format']:<10} {d['num_samples']:>10,} {d['size_bytes']:>12,}")
+        elif args.ds_cmd == 'get':
+            dataset = pipeline.get_dataset(args.id)
+            if dataset:
+                print(json.dumps(dataset, indent=2))
+            else:
+                print(f"Dataset not found: {args.id}")
+
+
+if __name__ == '__main__':
+    main()

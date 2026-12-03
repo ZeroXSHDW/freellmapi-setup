@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+# freellmapi-trace - Distributed tracing with OpenTelemetry compatibility
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+DB = Path.home() / '.freellmapi' / 'traces.db'
+DB.parent.mkdir(parents=True, exist_ok=True)
+
+class Tracer:
+    def __init__(self, service_name='freellmapi'):
+        self.service_name = service_name
+        self.current_trace = None
+        self.current_span = None
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS traces (
+                trace_id TEXT PRIMARY KEY,
+                root_span_id TEXT NOT NULL,
+                service_name TEXT NOT NULL,
+                start_time REAL NOT NULL,
+                end_time REAL,
+                duration_ms REAL,
+                status TEXT DEFAULT 'ok',
+                tags TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS spans (
+                span_id TEXT PRIMARY KEY,
+                trace_id TEXT NOT NULL,
+                parent_span_id TEXT,
+                operation_name TEXT NOT NULL,
+                service_name TEXT NOT NULL,
+                start_time REAL NOT NULL,
+                end_time REAL,
+                duration_ms REAL,
+                status TEXT DEFAULT 'ok',
+                tags TEXT,
+                logs TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS tracer_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_spans_parent ON spans(parent_span_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_traces_time ON traces(start_time)")
+        conn.commit()
+        conn.close()
+        self._load_state()
+    
+    def _load_state(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT value FROM tracer_state WHERE key = 'current_trace'")
+        row = c.fetchone()
+        if row:
+            self.current_trace = json.loads(row[0])
+        c.execute("SELECT value FROM tracer_state WHERE key = 'current_span'")
+        row = c.fetchone()
+        if row:
+            self.current_span = json.loads(row[0])
+        conn.close()
+        
+        # Also check for trace_id file (for cross-process)
+        trace_file = Path.home() / '.freellmapi' / 'current_trace.json'
+        if trace_file.exists() and not self.current_trace:
+            try:
+                with open(trace_file) as f:
+                    data = json.load(f)
+                    self.current_trace = data.get('trace')
+                    self.current_span = data.get('span')
+            except Exception as e:
+                pass
+    
+    def _save_state(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if self.current_trace:
+            c.execute("""
+                INSERT OR REPLACE INTO tracer_state (key, value, updated_at)
+                VALUES ('current_trace', ?, ?)
+            """, (json.dumps(self.current_trace), datetime.now().isoformat()))
+        else:
+            c.execute("DELETE FROM tracer_state WHERE key = 'current_trace'")
+        
+        if self.current_span:
+            c.execute("""
+                INSERT OR REPLACE INTO tracer_state (key, value, updated_at)
+                VALUES ('current_span', ?, ?)
+            """, (json.dumps(self.current_span), datetime.now().isoformat()))
+        else:
+            c.execute("DELETE FROM tracer_state WHERE key = 'current_span'")
+        conn.commit()
+        conn.close()
+        
+        # Also write to file for cross-process access
+        trace_file = Path.home() / '.freellmapi' / 'current_trace.json'
+        with open(trace_file, 'w') as f:
+            json.dump({'trace': self.current_trace, 'span': self.current_span}, f)
+    
+    def start_trace(self, operation_name, tags=None):
+        trace_id = uuid.uuid4().hex
+        span_id = uuid.uuid4().hex[:16]
+        start_time = time.time()
+        
+        self.current_trace = {
+            'trace_id': trace_id,
+            'root_span_id': span_id,
+            'service_name': self.service_name,
+            'start_time': start_time,
+            'tags': json.dumps(tags or {}),
+            'created_at': datetime.now().isoformat()
+        }
+        
+        self.current_span = {
+            'span_id': span_id,
+            'trace_id': trace_id,
+            'parent_span_id': None,
+            'operation_name': operation_name,
+            'service_name': self.service_name,
+            'start_time': start_time,
+            'tags': json.dumps(tags or {}),
+            'logs': json.dumps([]),
+            'created_at': datetime.now().isoformat()
+        }
+        
+        self._save_state()
+        return trace_id
+    
+    def start_span(self, operation_name, tags=None):
+        if not self.current_trace:
+            raise RuntimeError("No active trace. Call start_trace first.")
+        
+        parent_span_id = self.current_span['span_id'] if self.current_span else self.current_trace['root_span_id']
+        span_id = uuid.uuid4().hex[:16]
+        start_time = time.time()
+        
+        span = {
+            'span_id': span_id,
+            'trace_id': self.current_trace['trace_id'],
+            'parent_span_id': parent_span_id,
+            'operation_name': operation_name,
+            'service_name': self.service_name,
+            'start_time': start_time,
+            'tags': json.dumps(tags or {}),
+            'logs': json.dumps([]),
+            'created_at': datetime.now().isoformat()
+        }
+        
+        self.current_span = span
+        self._save_state()
+        return span_id
+    
+    def end_span(self, span_id=None, status='ok', tags=None):
+        if not self.current_span:
+            return
+        
+        span = self.current_span
+        if span_id and span['span_id'] != span_id:
+            return
+        
+        end_time = time.time()
+        duration_ms = (end_time - span['start_time']) * 1000
+        
+        # Merge tags
+        existing_tags = json.loads(span['tags']) if span['tags'] else {}
+        if tags:
+            existing_tags.update(tags)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO spans (span_id, trace_id, parent_span_id, operation_name, service_name,
+                              start_time, end_time, duration_ms, status, tags, logs, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            span['span_id'], span['trace_id'], span['parent_span_id'],
+            span['operation_name'], span['service_name'],
+            span['start_time'], end_time, duration_ms, status,
+            json.dumps(existing_tags), span['logs'], span['created_at']
+        ))
+        conn.commit()
+        conn.close()
+        
+        # If this was the root span, also update trace
+        if span['span_id'] == self.current_trace['root_span_id']:
+            self.end_trace(status, existing_tags)
+        else:
+            self.current_span = None
+            self._save_state()
+    
+    def end_trace(self, status='ok', tags=None):
+        if not self.current_trace:
+            return
+        
+        end_time = time.time()
+        duration_ms = (end_time - self.current_trace['start_time']) * 1000
+        
+        existing_tags = json.loads(self.current_trace['tags']) if self.current_trace['tags'] else {}
+        if tags:
+            existing_tags.update(tags)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO traces (trace_id, root_span_id, service_name, start_time, end_time,
+                               duration_ms, status, tags, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            self.current_trace['trace_id'], self.current_trace['root_span_id'],
+            self.current_trace['service_name'], self.current_trace['start_time'],
+            end_time, duration_ms, status, json.dumps(existing_tags),
+            self.current_trace['created_at']
+        ))
+        conn.commit()
+        conn.close()
+        
+        self.current_trace = None
+        self.current_span = None
+        self._save_state()
+    
+    def add_log(self, message, level='info', fields=None):
+        if not self.current_span:
+            return
+        
+        logs = json.loads(self.current_span['logs']) if self.current_span['logs'] else []
+        logs.append({
+            'timestamp': time.time(),
+            'level': level,
+            'message': message,
+            'fields': fields or {}
+        })
+        self.current_span['logs'] = json.dumps(logs)
+        self._save_state()
+    
+    def set_tag(self, key, value):
+        if not self.current_span:
+            return
+        tags = json.loads(self.current_span['tags']) if self.current_span['tags'] else {}
+        tags[key] = value
+        self.current_span['tags'] = json.dumps(tags)
+        self._save_state()
+    
+    @contextmanager
+    def span(self, operation_name, tags=None):
+        span_id = self.start_span(operation_name, tags)
+        try:
+            yield self
+        except Exception as e:
+            self.end_span(status='error', tags={'error': str(e)})
+            raise
+        else:
+            self.end_span(status='ok')
+    
+    def get_trace(self, trace_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM traces WHERE trace_id = ?", (trace_id,))
+        trace_row = c.fetchone()
+        c.execute("SELECT * FROM spans WHERE trace_id = ? ORDER BY start_time", (trace_id,))
+        span_rows = c.fetchall()
+        conn.close()
+        
+        if not trace_row:
+            return None
+        
+        return {
+            'trace': {
+                'trace_id': trace_row[0],
+                'root_span_id': trace_row[1],
+                'service_name': trace_row[2],
+                'start_time': trace_row[3],
+                'end_time': trace_row[4],
+                'duration_ms': trace_row[5],
+                'status': trace_row[6],
+                'tags': json.loads(trace_row[7]) if trace_row[7] else {},
+                'created_at': trace_row[8]
+            },
+            'spans': [
+                {
+                    'span_id': r[0],
+                    'trace_id': r[1],
+                    'parent_span_id': r[2],
+                    'operation_name': r[3],
+                    'service_name': r[4],
+                    'start_time': r[5],
+                    'end_time': r[6],
+                    'duration_ms': r[7],
+                    'status': r[8],
+                    'tags': json.loads(r[9]) if r[9] else {},
+                    'logs': json.loads(r[10]) if r[10] else [],
+                    'created_at': r[11]
+                }
+                for r in span_rows
+            ]
+        }
+    
+    def query_traces(self, service_name=None, operation_name=None, status=None, 
+                     min_duration=None, max_duration=None, since=None, limit=100):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        query = "SELECT * FROM traces WHERE 1=1"
+        params = []
+        
+        if service_name:
+            query += " AND service_name = ?"
+            params.append(service_name)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if min_duration:
+            query += " AND duration_ms >= ?"
+            params.append(min_duration)
+        if max_duration:
+            query += " AND duration_ms <= ?"
+            params.append(max_duration)
+        if since:
+            query += " AND start_time >= ?"
+            params.append(since)
+        
+        query += " ORDER BY start_time DESC LIMIT ?"
+        params.append(limit)
+        
+        c.execute(query, params)
+        rows = c.fetchall()
+        conn.close()
+        
+        return [
+            {
+                'trace_id': r[0],
+                'root_span_id': r[1],
+                'service_name': r[2],
+                'start_time': r[3],
+                'end_time': r[4],
+                'duration_ms': r[5],
+                'status': r[6],
+                'tags': json.loads(r[7]) if r[7] else {},
+                'created_at': r[8]
+            }
+            for r in rows
+        ]
+    
+    def get_stats(self, hours=24):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        since = time.time() - (hours * 3600)
+        
+        c.execute("""
+            SELECT COUNT(*), AVG(duration_ms), MAX(duration_ms), MIN(duration_ms),
+                   SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END)
+            FROM traces WHERE start_time >= ?
+        """, (since,))
+        row = c.fetchone()
+        
+        c.execute("""
+            SELECT operation_name, COUNT(*), AVG(duration_ms), MAX(duration_ms)
+            FROM spans WHERE start_time >= ?
+            GROUP BY operation_name
+            ORDER BY COUNT(*) DESC
+            LIMIT 10
+        """, (since,))
+        span_stats = c.fetchall()
+        
+        conn.close()
+        
+        return {
+            'total_traces': row[0] or 0,
+            'avg_duration_ms': row[1] or 0,
+            'max_duration_ms': row[2] or 0,
+            'min_duration_ms': row[3] or 0,
+            'error_count': row[4] or 0,
+            'error_rate': (row[4] or 0) / (row[0] or 1) * 100,
+            'top_operations': [
+                {'operation': r[0], 'count': r[1], 'avg_ms': r[2], 'max_ms': r[3]}
+                for r in span_stats
+            ]
+        }
+    
+    def export_jaeger(self, trace_id):
+        """Export trace in Jaeger format"""
+        trace = self.get_trace(trace_id)
+        if not trace:
+            return None
+        
+        spans = []
+        for s in trace['spans']:
+            spans.append({
+                'traceId': trace['trace']['trace_id'],
+                'spanId': s['span_id'],
+                'parentSpanId': s['parent_span_id'],
+                'operationName': s['operation_name'],
+                'startTime': int(s['start_time'] * 1000000),
+                'duration': int((s['duration_ms'] or 0) * 1000),
+                'tags': [{'key': k, 'value': str(v)} for k, v in s['tags'].items()],
+                'logs': [{
+                    'timestamp': int(l['timestamp'] * 1000000),
+                    'fields': [{'key': k, 'value': str(v)} for k, v in {**l['fields'], 'message': l['message'], 'level': l['level']}.items()]
+                } for l in s['logs']]
+            })
+        
+        return {'spans': spans, 'processes': {self.service_name: {'serviceName': self.service_name}}}
+
+
+tracer = Tracer()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Distributed tracing')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    trace_parser = subparsers.add_parser('trace', help='Run a traced operation')
+    trace_parser.add_argument('operation', help='Operation name')
+    trace_parser.add_argument('--service', default='freellmapi')
+    trace_parser.add_argument('--tags', help='JSON tags')
+    
+    span_parser = subparsers.add_parser('span', help='Start a span')
+    span_parser.add_argument('operation', help='Operation name')
+    span_parser.add_argument('--tags', help='JSON tags')
+    
+    end_parser = subparsers.add_parser('end', help='End current span')
+    end_parser.add_argument('--status', choices=['ok', 'error'], default='ok')
+    end_parser.add_argument('--tags', help='JSON tags')
+    
+    log_parser = subparsers.add_parser('log', help='Add log to current span')
+    log_parser.add_argument('message')
+    log_parser.add_argument('--level', default='info')
+    log_parser.add_argument('--fields', help='JSON fields')
+    
+    tag_parser = subparsers.add_parser('tag', help='Add tag to current span')
+    tag_parser.add_argument('key')
+    tag_parser.add_argument('value')
+    
+    get_parser = subparsers.add_parser('get', help='Get trace by ID')
+    get_parser.add_argument('trace_id')
+    get_parser.add_argument('--json', action='store_true')
+    get_parser.add_argument('--jaeger', action='store_true')
+    
+    query_parser = subparsers.add_parser('query', help='Query traces')
+    query_parser.add_argument('--service')
+    query_parser.add_argument('--operation')
+    query_parser.add_argument('--status', choices=['ok', 'error'])
+    query_parser.add_argument('--min-duration', type=float)
+    query_parser.add_argument('--max-duration', type=float)
+    query_parser.add_argument('--since', type=float, help='Unix timestamp')
+    query_parser.add_argument('--limit', type=int, default=50)
+    query_parser.add_argument('--json', action='store_true')
+    
+    stats_parser = subparsers.add_parser('stats', help='Show tracing stats')
+    stats_parser.add_argument('--hours', type=int, default=24)
+    stats_parser.add_argument('--json', action='store_true')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        tracer.init_db()
+        print("Tracing database initialized")
+        
+    elif args.command == 'trace':
+        tags = json.loads(args.tags) if args.tags else {}
+        trace_id = tracer.start_trace(args.operation, tags)
+        print(f"Started trace: {trace_id}")
+        
+    elif args.command == 'span':
+        tags = json.loads(args.tags) if args.tags else {}
+        span_id = tracer.start_span(args.operation, tags)
+        print(f"Started span: {span_id}")
+        
+    elif args.command == 'end':
+        tags = json.loads(args.tags) if args.tags else {}
+        tracer.end_span(status=args.status, tags=tags)
+        print("Ended span")
+        
+    elif args.command == 'log':
+        fields = json.loads(args.fields) if args.fields else {}
+        tracer.add_log(args.message, args.level, fields)
+        print("Added log")
+        
+    elif args.command == 'tag':
+        tracer.set_tag(args.key, args.value)
+        print(f"Set tag: {args.key}={args.value}")
+        
+    elif args.command == 'get':
+        trace = tracer.get_trace(args.trace_id)
+        if not trace:
+            print(f"Trace not found: {args.trace_id}")
+            return
+        
+        if args.jaeger:
+            jaeger = tracer.export_jaeger(args.trace_id)
+            print(json.dumps(jaeger, indent=2))
+        elif args.json:
+            print(json.dumps(trace, indent=2))
+        else:
+            t = trace['trace']
+            print(f"Trace: {t['trace_id']}")
+            print(f"  Service: {t['service_name']}")
+            print(f"  Duration: {t['duration_ms']:.2f}ms")
+            print(f"  Status: {t['status']}")
+            print(f"  Spans: {len(trace['spans'])}")
+            for s in trace['spans']:
+                indent = "  " if s['parent_span_id'] else ""
+                print(f"  {indent}{s['operation_name']}: {s['duration_ms']:.2f}ms [{s['status']}]")
+                
+    elif args.command == 'query':
+        traces = tracer.query_traces(
+            args.service, args.operation, args.status,
+            args.min_duration, args.max_duration, args.since, args.limit
+        )
+        if args.json:
+            print(json.dumps(traces, indent=2))
+        else:
+            print(f"{'Trace ID':<32} {'Service':<20} {'Duration':>10} {'Status':<8} {'Time'}")
+            print("-" * 90)
+            for t in traces:
+                print(f"{t['trace_id']:<32} {t['service_name']:<20} {t['duration_ms']:>10.2f} {t['status']:<8} {datetime.fromtimestamp(t['start_time']).strftime('%H:%M:%S')}")
+                
+    elif args.command == 'stats':
+        stats = tracer.get_stats(args.hours)
+        if args.json:
+            print(json.dumps(stats, indent=2))
+        else:
+            print(f"Tracing Stats (last {args.hours}h)")
+            print(f"  Total Traces: {stats['total_traces']}")
+            print(f"  Avg Duration: {stats['avg_duration_ms']:.2f}ms")
+            print(f"  Max Duration: {stats['max_duration_ms']:.2f}ms")
+            print(f"  Min Duration: {stats['min_duration_ms']:.2f}ms")
+            print(f"  Errors: {stats['error_count']} ({stats['error_rate']:.1f}%)")
+            print(f"\n  Top Operations:")
+            for op in stats['top_operations']:
+                print(f"    {op['operation']}: {op['count']} calls, avg {op['avg_ms']:.2f}ms, max {op['max_ms']:.2f}ms")
+
+
+if __name__ == '__main__':
+    main()

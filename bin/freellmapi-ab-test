@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# freellmapi-ab-test - A/B testing for model comparison
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+
+TEST_PROMPTS = {
+    'coding': [
+        "Write a Python function to parse JSON with error handling",
+        "Create a REST API endpoint for user authentication",
+        "Implement a binary search tree in Python",
+    ],
+    'reasoning': [
+        "Explain the CAP theorem tradeoffs",
+        "Compare microservices vs monolith architecture",
+        "Analyze the pros and cons of event-driven architecture",
+    ],
+    'creative': [
+        "Write a haiku about debugging",
+        "Create a short story about an AI learning to paint",
+        "Write a poem about distributed systems",
+    ],
+    'analysis': [
+        "Analyze the performance implications of database indexing",
+        "Compare SQL vs NoSQL for a social media app",
+        "Explain when to use GraphQL vs REST",
+    ],
+}
+
+def run_model_test(model, prompt, timeout=60):
+    """Run a single model test"""
+    cmd = ['opencode', 'run', '-m', f'freellmapi/{model}', '-p', prompt]
+    
+    start = time.time()
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        elapsed = (time.time() - start) * 1000
+        
+        return {
+            'model': model,
+            'prompt': prompt,
+            'success': result.returncode == 0,
+            'latency_ms': elapsed,
+            'output': result.stdout[:2000] if result.stdout else '',
+            'error': result.stderr[:500] if result.stderr else '',
+            'timestamp': datetime.now().isoformat()
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            'model': model,
+            'prompt': prompt,
+            'success': False,
+            'latency_ms': timeout * 1000,
+            'output': '',
+            'error': 'timeout',
+            'timestamp': datetime.now().isoformat()
+        }
+    except Exception as e:
+        return {
+            'model': model,
+            'prompt': prompt,
+            'success': False,
+            'latency_ms': 0,
+            'output': '',
+            'error': str(e)[:500],
+            'timestamp': datetime.now().isoformat()
+        }
+
+def run_ab_test(models, task='coding', runs_per_model=2):
+    """Run A/B test across multiple models"""
+    prompts = TEST_PROMPTS.get(task, TEST_PROMPTS['coding'])
+    
+    print(f"Running A/B test: {task}")
+    print(f"Models: {', '.join(models)}")
+    print(f"Prompts: {len(prompts)}, Runs per model: {runs_per_model}")
+    print("=" * 60)
+    
+    all_results = []
+    
+    for prompt in prompts:
+        print(f"\nPrompt: {prompt[:60]}...")
+        
+        for model in models:
+            for run in range(runs_per_model):
+                print(f"  {model} (run {run+1}/{runs_per_model})...", end=' ', flush=True)
+                result = run_model_test(model, prompt)
+                all_results.append(result)
+                
+                if result['success']:
+                    print(f"✅ {result['latency_ms']:.0f}ms")
+                else:
+                    print(f"❌ {result['error'][:50]}")
+    
+    return all_results
+
+def analyze_results(results):
+    """Analyze A/B test results"""
+    by_model = {}
+    for r in results:
+        model = r['model']
+        if model not in by_model:
+            by_model[model] = {'success': 0, 'total': 0, 'latencies': [], 'outputs': []}
+        
+        by_model[model]['total'] += 1
+        if r['success']:
+            by_model[model]['success'] += 1
+            by_model[model]['latencies'].append(r['latency_ms'])
+            by_model[model]['outputs'].append(r['output'])
+    
+    print("\n" + "=" * 60)
+    print("A/B TEST RESULTS")
+    print("=" * 60)
+    
+    print(f"\n{'Model':<25} {'Success':>10} {'Avg Latency':>12} {'Output Len':>10}")
+    print("-" * 60)
+    
+    for model, data in sorted(by_model.items(), key=lambda x: -x[1]['success']):
+        success_rate = data['success'] * 100.0 / data['total'] if data['total'] > 0 else 0
+        avg_lat = sum(data['latencies']) / len(data['latencies']) if data['latencies'] else 0
+        avg_out_len = sum(len(o) for o in data['outputs']) / len(data['outputs']) if data['outputs'] else 0
+        
+        print(f"{model:<25} {data['success']}/{data['total']} ({success_rate:.0f}%) {avg_lat:>10.0f}ms {avg_out_len:>10.0f}")
+    
+    # Find best model
+    if by_model:
+        best = max(by_model.items(), key=lambda x: (x[1]['success'], -sum(x[1]['latencies'])/len(x[1]['latencies']) if x[1]['latencies'] else 999999))
+        print(f"\n🏆 Winner: {best[0]} (success: {best[1]['success']}/{best[1]['total']})")
+    
+    return by_model
+
+def save_results(results, output_file):
+    """Save results to JSON file"""
+    with open(output_file, 'w') as f:
+        json.dump(results, f, indent=2)
+    print(f"\nResults saved to {output_file}")
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='A/B testing for model comparison')
+    parser.add_argument('models', nargs='+', help='Models to compare')
+    parser.add_argument('--task', choices=list(TEST_PROMPTS.keys()), default='coding')
+    parser.add_argument('--runs', type=int, default=2, help='Runs per model per prompt')
+    parser.add_argument('--output', help='Output JSON file')
+    
+    args = parser.parse_args()
+    
+    results = run_ab_test(args.models, args.task, args.runs)
+    analyze_results(results)
+    
+    if args.output:
+        save_results(results, args.output)
+
+if __name__ == '__main__':
+    main()

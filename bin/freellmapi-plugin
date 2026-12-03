@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+# freellmapi-plugin - Plugin system for extensibility
+import hashlib
+import importlib.util
+import json
+import os
+import sys
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Any, Callable, Optional
+
+PLUGIN_DIR = Path.home() / '.freellmapi' / 'plugins'
+PLUGIN_DIR.mkdir(parents=True, exist_ok=True)
+DB = Path.home() / '.freellmapi' / 'plugins.db'
+
+class PluginManager:
+    def __init__(self):
+        self.plugins = {}
+        self.hooks = {
+            'pre_request': [],
+            'post_request': [],
+            'pre_response': [],
+            'post_response': [],
+            'error': [],
+            'model_select': [],
+            'cost_calculate': [],
+        }
+        self.init_db()
+        self.discover_plugins()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS plugins (
+                name TEXT PRIMARY KEY,
+                version TEXT NOT NULL,
+                description TEXT,
+                author TEXT,
+                entry_point TEXT NOT NULL,
+                enabled INTEGER DEFAULT 1,
+                config TEXT,
+                installed_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS plugin_hooks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                plugin_name TEXT NOT NULL,
+                hook_name TEXT NOT NULL,
+                priority INTEGER DEFAULT 0,
+                FOREIGN KEY (plugin_name) REFERENCES plugins(name)
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_hooks_plugin ON plugin_hooks(plugin_name)")
+        conn.commit()
+        conn.close()
+    
+    def discover_plugins(self):
+        """Discover plugins in plugin directory"""
+        for plugin_path in PLUGIN_DIR.iterdir():
+            if plugin_path.is_dir() and (plugin_path / 'plugin.py').exists():
+                self.load_plugin(plugin_path.name)
+    
+    def load_plugin(self, name: str) -> bool:
+        """Load a plugin by name"""
+        plugin_path = PLUGIN_DIR / name / 'plugin.py'
+        if not plugin_path.exists():
+            return False
+        
+        try:
+            spec = importlib.util.spec_from_file_location(f"freellmapi_plugin_{name}", plugin_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            
+            # Get plugin metadata
+            plugin_class = getattr(module, 'Plugin', None)
+            if not plugin_class:
+                print(f"Plugin {name}: No Plugin class found")
+                return False
+            
+            plugin = plugin_class()
+            
+            # Register hooks
+            for hook_name in self.hooks:
+                hook_method = getattr(plugin, hook_name, None)
+                if hook_method:
+                    priority = getattr(hook_method, '_priority', 0)
+                    self.hooks[hook_name].append((name, hook_method, priority))
+                    # Sort by priority (higher first)
+                    self.hooks[hook_name].sort(key=lambda x: -x[2])
+            
+            self.plugins[name] = {
+                'instance': plugin,
+                'class': plugin_class,
+                'metadata': getattr(plugin, 'metadata', {}),
+                'path': str(plugin_path)
+            }
+            
+            # Save to database
+            self._save_plugin(name, plugin)
+            
+            return True
+        except Exception as e:
+            print(f"Failed to load plugin {name}: {e}")
+            return False
+    
+    def _save_plugin(self, name: str, plugin):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        metadata = getattr(plugin, 'metadata', {})
+        c.execute("""
+            INSERT OR REPLACE INTO plugins (name, version, description, author, entry_point, enabled, config, installed_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            name,
+            metadata.get('version', '1.0.0'),
+            metadata.get('description', ''),
+            metadata.get('author', ''),
+            str(PLUGIN_DIR / name / 'plugin.py'),
+            1,
+            json.dumps(getattr(plugin, 'config', {})),
+            datetime.now().isoformat(),
+            datetime.now().isoformat()
+        ))
+        
+        # Save hooks
+        c.execute("DELETE FROM plugin_hooks WHERE plugin_name = ?", (name,))
+        for hook_name in self.hooks:
+            for p_name, method, priority in self.hooks[hook_name]:
+                if p_name == name:
+                    c.execute("""
+                        INSERT INTO plugin_hooks (plugin_name, hook_name, priority)
+                        VALUES (?, ?, ?)
+                    """, (name, hook_name, priority))
+        
+        conn.commit()
+        conn.close()
+    
+    def unload_plugin(self, name: str):
+        """Unload a plugin"""
+        if name in self.plugins:
+            # Remove hooks
+            for hook_name in self.hooks:
+                self.hooks[hook_name] = [(n, m, p) for n, m, p in self.hooks[hook_name] if n != name]
+            del self.plugins[name]
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("DELETE FROM plugins WHERE name = ?", (name,))
+        c.execute("DELETE FROM plugin_hooks WHERE plugin_name = ?", (name,))
+        conn.commit()
+        conn.close()
+    
+    def enable_plugin(self, name: str):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE plugins SET enabled = 1 WHERE name = ?", (name,))
+        conn.commit()
+        conn.close()
+    
+    def disable_plugin(self, name: str):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE plugins SET enabled = 0 WHERE name = ?", (name,))
+        conn.commit()
+        conn.close()
+    
+    def run_hook(self, hook_name: str, *args, **kwargs) -> List[Any]:
+        """Run all registered hooks for a hook name"""
+        results = []
+        for plugin_name, hook_method, priority in self.hooks.get(hook_name, []):
+            # Check if plugin is enabled
+            if not self.is_enabled(plugin_name):
+                continue
+            try:
+                result = hook_method(*args, **kwargs)
+                results.append({'plugin': plugin_name, 'result': result})
+            except Exception as e:
+                print(f"Hook {hook_name} from {plugin_name} failed: {e}")
+                results.append({'plugin': plugin_name, 'error': str(e)})
+        return results
+    
+    def is_enabled(self, name: str) -> bool:
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT enabled FROM plugins WHERE name = ?", (name,))
+        row = c.fetchone()
+        conn.close()
+        return row and row[0] == 1
+    
+    def list_plugins(self) -> List[Dict]:
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT name, version, description, author, enabled, installed_at FROM plugins")
+        rows = c.fetchall()
+        conn.close()
+        
+        result = []
+        for row in rows:
+            plugin_info = {
+                'name': row[0],
+                'version': row[1],
+                'description': row[2],
+                'author': row[3],
+                'enabled': bool(row[4]),
+                'installed_at': row[5],
+                'loaded': row[0] in self.plugins
+            }
+            if row[0] in self.plugins:
+                plugin_info['hooks'] = [
+                    hook_name for hook_name in self.hooks
+                    if any(p == row[0] for p, _, _ in self.hooks[hook_name])
+                ]
+            result.append(plugin_info)
+        return result
+    
+    def create_plugin_template(self, name: str):
+        """Create a new plugin template"""
+        plugin_dir = PLUGIN_DIR / name
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        
+        template = f'''#!/usr/bin/env python3
+# {name} plugin for freellmapi
+
+class Plugin:
+    metadata = {{
+        'version': '1.0.0',
+        'description': '{name} plugin',
+        'author': 'Your Name'
+    }}
+    
+    config = {{
+        # Plugin configuration
+    }}
+    
+    def __init__(self):
+        pass
+    
+    # Hook: Called before request is sent to provider
+    # def pre_request(self, request_data: dict) -> dict:
+    #     return request_data
+    
+    # Hook: Called after request is sent to provider
+    # def post_request(self, request_data: dict, response: dict) -> dict:
+    #     return response
+    
+    # Hook: Called before response is returned to client
+    # def pre_response(self, response: dict) -> dict:
+    #     return response
+    
+    # Hook: Called after response is returned to client
+    # def post_response(self, response: dict) -> dict:
+    #     return response
+    
+    # Hook: Called when an error occurs
+    # def error(self, error: Exception, context: dict) -> dict:
+    #     return {{'handled': False}}
+    
+    # Hook: Called when selecting a model
+    # def model_select(self, task: str, candidates: list) -> list:
+    #     return candidates
+    
+    # Hook: Called when calculating cost
+    # def cost_calculate(self, model: str, tokens: dict) -> float:
+    #     return 0.0
+
+'''
+        
+        plugin_file = plugin_dir / 'plugin.py'
+        plugin_file.write_text(template)
+        
+        # Create __init__.py
+        (plugin_dir / '__init__.py').write_text(f'# {name} plugin\n')
+        
+        return str(plugin_file)
+
+
+manager = PluginManager()
+
+def priority(p: int):
+    """Decorator to set hook priority"""
+    def decorator(func):
+        func._priority = p
+        return func
+    return decorator
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Plugin manager')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    list_parser = subparsers.add_parser('list', help='List plugins')
+    list_parser.add_argument('--json', action='store_true')
+    
+    load_parser = subparsers.add_parser('load', help='Load a plugin')
+    load_parser.add_argument('name', help='Plugin name')
+    
+    unload_parser = subparsers.add_parser('unload', help='Unload a plugin')
+    unload_parser.add_argument('name', help='Plugin name')
+    
+    enable_parser = subparsers.add_parser('enable', help='Enable a plugin')
+    enable_parser.add_argument('name', help='Plugin name')
+    
+    disable_parser = subparsers.add_parser('disable', help='Disable a plugin')
+    disable_parser.add_argument('name', help='Plugin name')
+    
+    create_parser = subparsers.add_parser('create', help='Create plugin template')
+    create_parser.add_argument('name', help='Plugin name')
+    
+    hooks_parser = subparsers.add_parser('hooks', help='List hooks for a plugin')
+    hooks_parser.add_argument('name', help='Plugin name')
+    
+    run_parser = subparsers.add_parser('run', help='Run a hook manually')
+    run_parser.add_argument('hook', help='Hook name')
+    run_parser.add_argument('--args', help='JSON args')
+    run_parser.add_argument('--kwargs', help='JSON kwargs')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    subparsers.add_parser('discover', help='Discover plugins')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        manager.init_db()
+        print("Plugin database initialized")
+        
+    elif args.command == 'discover':
+        count = 0
+        for plugin_path in PLUGIN_DIR.iterdir():
+            if plugin_path.is_dir() and (plugin_path / 'plugin.py').exists():
+                if manager.load_plugin(plugin_path.name):
+                    count += 1
+        print(f"Discovered and loaded {count} plugins")
+        
+    elif args.command == 'list':
+        plugins = manager.list_plugins()
+        if args.json:
+            print(json.dumps(plugins, indent=2))
+        else:
+            print(f"{'Name':<20} {'Version':<10} {'Enabled':<8} {'Loaded':<8} {'Description'}")
+            print("-" * 80)
+            for p in plugins:
+                status = "✓" if p['enabled'] else "✗"
+                loaded = "✓" if p['loaded'] else "✗"
+                print(f"{p['name']:<20} {p['version']:<10} {status:<8} {loaded:<8} {p['description']}")
+                
+    elif args.command == 'load':
+        if manager.load_plugin(args.name):
+            print(f"Loaded plugin: {args.name}")
+        else:
+            print(f"Failed to load plugin: {args.name}")
+            
+    elif args.command == 'unload':
+        manager.unload_plugin(args.name)
+        print(f"Unloaded plugin: {args.name}")
+        
+    elif args.command == 'enable':
+        manager.enable_plugin(args.name)
+        print(f"Enabled plugin: {args.name}")
+        
+    elif args.command == 'disable':
+        manager.disable_plugin(args.name)
+        print(f"Disabled plugin: {args.name}")
+        
+    elif args.command == 'create':
+        path = manager.create_plugin_template(args.name)
+        print(f"Created plugin template: {path}")
+        
+    elif args.command == 'hooks':
+        if args.name in manager.plugins:
+            plugin = manager.plugins[args.name]
+            hooks = [h for h in manager.hooks if any(p == args.name for p, _, _ in manager.hooks[h])]
+            print(f"Hooks for {args.name}: {', '.join(hooks) if hooks else 'none'}")
+        else:
+            print(f"Plugin not loaded: {args.name}")
+            
+    elif args.command == 'run':
+        hook_args = json.loads(args.args) if args.args else []
+        hook_kwargs = json.loads(args.kwargs) if args.kwargs else {}
+        results = manager.run_hook(args.hook, *hook_args, **hook_kwargs)
+        print(json.dumps(results, indent=2))
+
+
+if __name__ == '__main__':
+    main()

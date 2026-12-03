@@ -1,0 +1,850 @@
+#!/usr/bin/env python3
+# freellmapi-federated - Federated Learning Coordinator
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'federated.db'
+CHECKPOINTS_DIR = Path.home() / '.freellmapi' / 'federated_checkpoints'
+DB.parent.mkdir(parents=True, exist_ok=True)
+CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+
+class FederatedLearningEngine:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS federated_nodes (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                node_type TEXT NOT NULL,  -- client, server, aggregator
+                endpoint TEXT NOT NULL,  -- gRPC/REST endpoint
+                capabilities TEXT,  -- JSON: hardware, frameworks, data_types
+                status TEXT DEFAULT 'offline',  -- offline, online, training, error
+                last_heartbeat TEXT,
+                public_key TEXT,  -- for secure aggregation
+                metadata TEXT,  -- JSON
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS federated_experiments (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                algorithm TEXT NOT NULL,  -- fedavg, fedprox, scaffold, fedopt, moon, fedbn
+                model_architecture TEXT NOT NULL,
+                model_config TEXT,  -- JSON: layers, params, etc.
+                global_model_path TEXT,
+                rounds INTEGER DEFAULT 10,
+                clients_per_round INTEGER DEFAULT 10,
+                min_clients INTEGER DEFAULT 3,
+                fraction_fit REAL DEFAULT 1.0,
+                fraction_evaluate REAL DEFAULT 1.0,
+                aggregation_strategy TEXT DEFAULT 'fedavg',  -- fedavg, fedprox, scaffold, krum, median
+                dp_config TEXT,  -- JSON: differential privacy config
+                secure_agg_config TEXT,  -- JSON: secure aggregation config
+                status TEXT DEFAULT 'draft',  -- draft, running, completed, failed, stopped
+                current_round INTEGER DEFAULT 0,
+                best_metric REAL,
+                config TEXT,  -- JSON: learning_rate, batch_size, epochs, etc.
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS experiment_clients (
+                id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                role TEXT DEFAULT 'client',  -- client, validator
+                local_epochs INTEGER DEFAULT 1,
+                batch_size INTEGER DEFAULT 32,
+                learning_rate REAL,
+                dataset_id TEXT,
+                dataset_size INTEGER,
+                data_distribution TEXT,  -- JSON: label distribution, etc.
+                status TEXT DEFAULT 'pending',  -- pending, selected, training, completed, failed
+                last_round_participated INTEGER DEFAULT 0,
+                metrics TEXT,  -- JSON: local metrics history
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (experiment_id) REFERENCES federated_experiments(id),
+                FOREIGN KEY (node_id) REFERENCES federated_nodes(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS federated_rounds (
+                id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL,
+                round_number INTEGER NOT NULL,
+                status TEXT DEFAULT 'pending',  -- pending, distributing, aggregating, completed, failed
+                selected_clients TEXT,  -- JSON array of client IDs
+                global_model_before TEXT,  -- path/checksum
+                global_model_after TEXT,  -- path/checksum
+                aggregation_metrics TEXT,  -- JSON: loss, accuracy, etc.
+                client_updates TEXT,  -- JSON: per-client updates
+                started_at TEXT,
+                completed_at TEXT,
+                duration_seconds REAL,
+                FOREIGN KEY (experiment_id) REFERENCES federated_experiments(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS client_updates (
+                id TEXT PRIMARY KEY,
+                round_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                model_delta_path TEXT,  -- path to model delta
+                model_delta_size INTEGER,
+                num_samples INTEGER,
+                training_loss REAL,
+                training_accuracy REAL,
+                training_duration_seconds REAL,
+                metrics TEXT,  -- JSON: additional metrics
+                status TEXT DEFAULT 'received',  -- received, validated, aggregated, rejected
+                received_at TEXT,
+                validated_at TEXT,
+                FOREIGN KEY (round_id) REFERENCES federated_rounds(id),
+                FOREIGN KEY (client_id) REFERENCES experiment_clients(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS global_evaluations (
+                id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL,
+                round_number INTEGER NOT NULL,
+                eval_type TEXT NOT NULL,  -- global_test, validation, centralized
+                dataset_id TEXT,
+                metrics TEXT,  -- JSON: accuracy, loss, f1, etc.
+                num_samples INTEGER,
+                evaluated_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS privacy_budgets (
+                id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL,
+                client_id TEXT,
+                epsilon REAL NOT NULL,
+                delta REAL,
+                mechanism TEXT,  -- gaussian, laplace, exponential
+                composition_method TEXT,  -- basic, advanced, rdp
+                spent_epsilon REAL DEFAULT 0.0,
+                spent_delta REAL DEFAULT 0.0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS federated_checkpoints (
+                id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL,
+                round_number INTEGER NOT NULL,
+                model_path TEXT NOT NULL,
+                model_type TEXT NOT NULL,  -- global, client_best, server
+                metrics TEXT,  -- JSON
+                size_bytes INTEGER,
+                sha256 TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_nodes_status ON federated_nodes(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_experiments_status ON federated_experiments(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_clients_experiment ON experiment_clients(experiment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rounds_experiment ON federated_rounds(experiment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_updates_round ON client_updates(round_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_evals_experiment ON global_evaluations(experiment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_privacy_experiment ON privacy_budgets(experiment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_checkpoints_experiment ON federated_checkpoints(experiment_id)")
+        conn.commit()
+        conn.close()
+    
+    # Nodes
+    def register_node(self, id, name, node_type, endpoint, description="", capabilities=None, public_key=None, metadata=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO federated_nodes (id, name, description, node_type, endpoint, capabilities, status, public_key, metadata, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, 'offline', ?, ?, ?, ?, ?)
+        """, (id, name, description, node_type, endpoint, json.dumps(capabilities or {}), public_key, json.dumps(metadata or {}), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def update_node_heartbeat(self, id, status=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("UPDATE federated_nodes SET last_heartbeat = ?, status = ?, updated_at = ? WHERE id = ?", (now, status, now, id))
+        else:
+            c.execute("UPDATE federated_nodes SET last_heartbeat = ?, updated_at = ? WHERE id = ?", (now, now, id))
+        conn.commit()
+        conn.close()
+    
+    def list_nodes(self, status=None, node_type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM federated_nodes WHERE 1=1"
+        params = []
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if node_type:
+            query += " AND node_type = ?"
+            params.append(node_type)
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Experiments
+    def create_experiment(self, id, name, algorithm, model_architecture, description="", model_config=None, global_model_path=None, rounds=10, clients_per_round=10, min_clients=3, fraction_fit=1.0, fraction_evaluate=1.0, aggregation_strategy="fedavg", dp_config=None, secure_agg_config=None, config=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO federated_experiments (id, name, description, algorithm, model_architecture, model_config, global_model_path, rounds, clients_per_round, min_clients, fraction_fit, fraction_evaluate, aggregation_strategy, dp_config, secure_agg_config, config, status, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
+        """, (id, name, description, algorithm, model_architecture, json.dumps(model_config or {}), global_model_path, rounds, clients_per_round, min_clients, fraction_fit, fraction_evaluate, aggregation_strategy, json.dumps(dp_config or {}), json.dumps(secure_agg_config or {}), json.dumps(config or {}), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def list_experiments(self, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM federated_experiments WHERE status = ? ORDER BY created_at DESC", (status,))
+        else:
+            c.execute("SELECT * FROM federated_experiments ORDER BY created_at DESC")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def get_experiment(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM federated_experiments WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def start_experiment(self, id):
+        exp = self.get_experiment(id)
+        if not exp:
+            return False
+        
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE federated_experiments SET status = 'running', updated_at = ? WHERE id = ?", (now, id))
+        conn.commit()
+        conn.close()
+        return True
+    
+    # Clients
+    def add_client(self, id, experiment_id, node_id, role="client", local_epochs=1, batch_size=32, learning_rate=None, dataset_id=None, dataset_size=None, data_distribution=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO experiment_clients (id, experiment_id, node_id, role, local_epochs, batch_size, learning_rate, dataset_id, dataset_size, data_distribution, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        """, (id, experiment_id, node_id, role, local_epochs, batch_size, learning_rate, dataset_id, dataset_size, json.dumps(data_distribution or {}), now))
+        conn.commit()
+        conn.close()
+    
+    def list_clients(self, experiment_id, status=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if status:
+            c.execute("SELECT * FROM experiment_clients WHERE experiment_id = ? AND status = ?", (experiment_id, status))
+        else:
+            c.execute("SELECT * FROM experiment_clients WHERE experiment_id = ?", (experiment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def select_clients_for_round(self, experiment_id, round_number):
+        """Select clients for a round based on fraction_fit"""
+        exp = self.get_experiment(experiment_id)
+        if not exp:
+            return []
+        
+        clients = self.list_clients(experiment_id, 'pending')
+        if not clients:
+            return []
+        
+        num_to_select = max(exp['min_clients'], int(len(clients) * exp['fraction_fit']))
+        selected = clients[:num_to_select]
+        
+        # Update client status
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        for client in selected:
+            c.execute("UPDATE experiment_clients SET status = 'selected' WHERE id = ?", (client['id'],))
+        conn.commit()
+        conn.close()
+        
+        return [c['id'] for c in selected]
+    
+    # Rounds
+    def create_round(self, experiment_id, round_number, selected_clients):
+        round_id = hashlib.md5(f"{experiment_id}{round_number}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO federated_rounds (id, experiment_id, round_number, status, selected_clients, started_at)
+            VALUES (?, ?, ?, 'distributing', ?, ?)
+        """, (round_id, experiment_id, round_number, json.dumps(selected_clients), now))
+        
+        c.execute("UPDATE federated_experiments SET current_round = ?, updated_at = ? WHERE id = ?", (round_number, now, experiment_id))
+        conn.commit()
+        conn.close()
+        return round_id
+    
+    def list_rounds(self, experiment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM federated_rounds WHERE experiment_id = ? ORDER BY round_number", (experiment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def get_round(self, round_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM federated_rounds WHERE id = ?", (round_id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    # Client Updates
+    def submit_client_update(self, round_id, client_id, model_delta_path, model_delta_size, num_samples, training_loss, training_accuracy, training_duration_seconds, metrics=None):
+        update_id = hashlib.md5(f"{round_id}{client_id}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO client_updates (id, round_id, client_id, model_delta_path, model_delta_size, num_samples, training_loss, training_accuracy, training_duration_seconds, metrics, status, received_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)
+        """, (update_id, round_id, client_id, model_delta_path, model_delta_size, num_samples, training_loss, training_accuracy, training_duration_seconds, json.dumps(metrics or {}), now))
+        conn.commit()
+        conn.close()
+        return update_id
+    
+    def list_client_updates(self, round_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM client_updates WHERE round_id = ?", (round_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def aggregate_round(self, round_id, global_model_after_path, aggregation_metrics):
+        """Mark round as aggregated"""
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        
+        c.execute("UPDATE federated_rounds SET status = 'aggregating', global_model_after = ?, aggregation_metrics = ? WHERE id = ?", (global_model_after_path, json.dumps(aggregation_metrics), round_id))
+        
+        # Mark updates as aggregated
+        c.execute("UPDATE client_updates SET status = 'aggregated', validated_at = ? WHERE round_id = ?", (now, round_id))
+        
+        c.execute("UPDATE federated_rounds SET status = 'completed', completed_at = ? WHERE id = ?", (now, round_id))
+        conn.commit()
+        conn.close()
+    
+    # Global Evaluation
+    def log_global_evaluation(self, experiment_id, round_number, eval_type, dataset_id, metrics, num_samples):
+        eval_id = hashlib.md5(f"{experiment_id}{round_number}{eval_type}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO global_evaluations (id, experiment_id, round_number, eval_type, dataset_id, metrics, num_samples, evaluated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (eval_id, experiment_id, round_number, eval_type, dataset_id, json.dumps(metrics), num_samples, now))
+        
+        # Update best metric
+        c.execute("SELECT best_metric FROM federated_experiments WHERE id = ?", (experiment_id,))
+        row = c.fetchone()
+        current_best = row[0] if row and row[0] else 0
+        primary_metric = metrics.get('accuracy', metrics.get('f1', 0))
+        if primary_metric > current_best:
+            c.execute("UPDATE federated_experiments SET best_metric = ?, updated_at = ? WHERE id = ?", (primary_metric, now, experiment_id))
+        
+        conn.commit()
+        conn.close()
+    
+    def get_global_evaluations(self, experiment_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM global_evaluations WHERE experiment_id = ? ORDER BY round_number", (experiment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Privacy Budget
+    def allocate_privacy_budget(self, experiment_id, epsilon, delta, mechanism="gaussian", composition_method="rdp", client_id=None):
+        budget_id = hashlib.md5(f"{experiment_id}{client_id or 'global'}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO privacy_budgets (id, experiment_id, client_id, epsilon, delta, mechanism, composition_method, spent_epsilon, spent_delta, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?)
+        """, (budget_id, experiment_id, client_id, epsilon, delta, mechanism, composition_method, now))
+        conn.commit()
+        conn.close()
+        return budget_id
+    
+    def spend_privacy_budget(self, experiment_id, spent_epsilon, spent_delta, client_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if client_id:
+            c.execute("UPDATE privacy_budgets SET spent_epsilon = spent_epsilon + ?, spent_delta = spent_delta + ? WHERE experiment_id = ? AND client_id = ?", (spent_epsilon, spent_delta, experiment_id, client_id))
+        else:
+            c.execute("UPDATE privacy_budgets SET spent_epsilon = spent_epsilon + ?, spent_delta = spent_delta + ? WHERE experiment_id = ? AND client_id IS NULL", (spent_epsilon, spent_delta, experiment_id))
+        conn.commit()
+        conn.close()
+    
+    def get_privacy_budget(self, experiment_id, client_id=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if client_id:
+            c.execute("SELECT * FROM privacy_budgets WHERE experiment_id = ? AND client_id = ?", (experiment_id, client_id))
+        else:
+            c.execute("SELECT * FROM privacy_budgets WHERE experiment_id = ? AND client_id IS NULL", (experiment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Checkpoints
+    def save_checkpoint(self, experiment_id, round_number, model_path, model_type, metrics=None):
+        checkpoint_id = hashlib.md5(f"{experiment_id}{round_number}{model_type}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        
+        # Calculate SHA256
+        sha256_hash = hashlib.sha256()
+        with open(model_path, "rb") as f:
+            for chunk in iter(lambda: f.read(4096), b""):
+                sha256_hash.update(chunk)
+        sha256 = sha256_hash.hexdigest()
+        size_bytes = os.path.getsize(model_path)
+        
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO federated_checkpoints (id, experiment_id, round_number, model_path, model_type, metrics, size_bytes, sha256, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (checkpoint_id, experiment_id, round_number, model_path, model_type, json.dumps(metrics or {}), size_bytes, sha256, now))
+        conn.commit()
+        conn.close()
+        return checkpoint_id
+    
+    def list_checkpoints(self, experiment_id, model_type=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if model_type:
+            c.execute("SELECT * FROM federated_checkpoints WHERE experiment_id = ? AND model_type = ? ORDER BY round_number DESC", (experiment_id, model_type))
+        else:
+            c.execute("SELECT * FROM federated_checkpoints WHERE experiment_id = ? ORDER BY round_number DESC", (experiment_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Simulated Training Loop
+    def simulate_training(self, experiment_id):
+        """Simulate a federated training run"""
+        exp = self.get_experiment(experiment_id)
+        if not exp:
+            return False
+        
+        self.start_experiment(experiment_id)
+        
+        for round_num in range(1, exp['rounds'] + 1):
+            # Select clients
+            selected = self.select_clients_for_round(experiment_id, round_num)
+            if len(selected) < exp['min_clients']:
+                print(f"Round {round_num}: Not enough clients ({len(selected)}/{exp['min_clients']})")
+                continue
+            
+            round_id = self.create_round(experiment_id, round_num, selected)
+            
+            # Simulate client training
+            for client_id in selected:
+                # Mock training metrics
+                training_loss = max(0.1, 2.0 - round_num * 0.15 + random.uniform(-0.1, 0.1))
+                training_accuracy = min(0.99, 0.5 + round_num * 0.05 + random.uniform(-0.02, 0.02))
+                
+                self.submit_client_update(
+                    round_id, client_id,
+                    f"{CHECKPOINTS_DIR}/delta_{client_id}_r{round_num}.pt",
+                    random.randint(1000000, 5000000),
+                    random.randint(100, 10000),
+                    training_loss, training_accuracy,
+                    random.uniform(10, 60)
+                )
+            
+            # Aggregate
+            global_model_path = f"{CHECKPOINTS_DIR}/global_r{round_num}.pt"
+            Path(global_model_path).write_text(f"Mock global model round {round_num}")
+            
+            agg_metrics = {
+                'aggregated_loss': max(0.1, 1.8 - round_num * 0.13),
+                'aggregated_accuracy': min(0.98, 0.55 + round_num * 0.045),
+                'num_clients': len(selected)
+            }
+            self.aggregate_round(round_id, global_model_path, agg_metrics)
+            
+            # Global evaluation
+            eval_metrics = {
+                'accuracy': min(0.97, 0.5 + round_num * 0.04),
+                'loss': max(0.15, 1.5 - round_num * 0.12),
+                'f1': min(0.96, 0.48 + round_num * 0.042)
+            }
+            self.log_global_evaluation(experiment_id, round_num, 'global_test', 'test_dataset', eval_metrics, 10000)
+            
+            # Save checkpoint
+            self.save_checkpoint(experiment_id, round_num, global_model_path, 'global', eval_metrics)
+            
+            time.sleep(0.1)
+        
+        # Mark completed
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE federated_experiments SET status = 'completed', updated_at = ? WHERE id = ?", (datetime.now().isoformat(), experiment_id))
+        conn.commit()
+        conn.close()
+        
+        return True
+
+
+engine = FederatedLearningEngine()
+
+import random
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Federated Learning Coordinator')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Nodes
+    node_parser = subparsers.add_parser('node', help='Federated nodes')
+    node_sub = node_parser.add_subparsers(dest='node_cmd', required=True)
+    
+    n_register = node_sub.add_parser('register', help='Register node')
+    n_register.add_argument('id', help='Node ID')
+    n_register.add_argument('name', help='Name')
+    n_register.add_argument('type', choices=['client', 'server', 'aggregator'])
+    n_register.add_argument('endpoint', help='Endpoint URL')
+    n_register.add_argument('--description', default='')
+    n_register.add_argument('--capabilities', help='JSON capabilities')
+    n_register.add_argument('--public-key', help='Public key for secure agg')
+    n_register.add_argument('--metadata', help='JSON metadata')
+    
+    n_list = node_sub.add_parser('list', help='List nodes')
+    n_list.add_argument('--status', help='Filter by status')
+    n_list.add_argument('--type', help='Filter by node type')
+    
+    n_heartbeat = node_sub.add_parser('heartbeat', help='Update node heartbeat')
+    n_heartbeat.add_argument('id', help='Node ID')
+    n_heartbeat.add_argument('--status', help='Node status')
+    
+    # Experiments
+    exp_parser = subparsers.add_parser('experiment', help='Federated experiments')
+    exp_sub = exp_parser.add_subparsers(dest='exp_cmd', required=True)
+    
+    e_create = exp_sub.add_parser('create', help='Create experiment')
+    e_create.add_argument('id', help='Experiment ID')
+    e_create.add_argument('name', help='Name')
+    e_create.add_argument('algorithm', choices=['fedavg', 'fedprox', 'scaffold', 'fedopt', 'moon', 'fedbn'])
+    e_create.add_argument('model_arch', help='Model architecture')
+    e_create.add_argument('--description', default='')
+    e_create.add_argument('--model-config', help='JSON model config')
+    e_create.add_argument('--global-model', help='Global model path')
+    e_create.add_argument('--rounds', type=int, default=10)
+    e_create.add_argument('--clients-per-round', type=int, default=10)
+    e_create.add_argument('--min-clients', type=int, default=3)
+    e_create.add_argument('--fraction-fit', type=float, default=1.0)
+    e_create.add_argument('--fraction-eval', type=float, default=1.0)
+    e_create.add_argument('--agg-strategy', default='fedavg', choices=['fedavg', 'fedprox', 'scaffold', 'krum', 'median'])
+    e_create.add_argument('--dp-config', help='JSON DP config')
+    e_create.add_argument('--secure-agg', help='JSON secure agg config')
+    e_create.add_argument('--config', help='JSON training config')
+    
+    e_list = exp_sub.add_parser('list', help='List experiments')
+    e_list.add_argument('--status', help='Filter by status')
+    
+    e_get = exp_sub.add_parser('get', help='Get experiment')
+    e_get.add_argument('id', help='Experiment ID')
+    
+    e_start = exp_sub.add_parser('start', help='Start experiment')
+    e_start.add_argument('id', help='Experiment ID')
+    
+    e_simulate = exp_sub.add_parser('simulate', help='Simulate training')
+    e_simulate.add_argument('id', help='Experiment ID')
+    
+    # Clients
+    c_parser = subparsers.add_parser('client', help='Experiment clients')
+    c_sub = c_parser.add_subparsers(dest='c_cmd', required=True)
+    
+    c_add = c_sub.add_parser('add', help='Add client')
+    c_add.add_argument('id', help='Client ID')
+    c_add.add_argument('experiment_id', help='Experiment ID')
+    c_add.add_argument('node_id', help='Node ID')
+    c_add.add_argument('--role', default='client', choices=['client', 'validator'])
+    c_add.add_argument('--epochs', type=int, default=1)
+    c_add.add_argument('--batch-size', type=int, default=32)
+    c_add.add_argument('--lr', type=float, help='Learning rate')
+    c_add.add_argument('--dataset', help='Dataset ID')
+    c_add.add_argument('--dataset-size', type=int, help='Dataset size')
+    c_add.add_argument('--distribution', help='JSON data distribution')
+    
+    c_list = c_sub.add_parser('list', help='List clients')
+    c_list.add_argument('experiment_id', help='Experiment ID')
+    c_list.add_argument('--status', help='Filter by status')
+    
+    # Rounds
+    r_parser = subparsers.add_parser('round', help='Federated rounds')
+    r_sub = r_parser.add_subparsers(dest='r_cmd', required=True)
+    
+    r_list = r_sub.add_parser('list', help='List rounds')
+    r_list.add_argument('experiment_id', help='Experiment ID')
+    
+    r_get = r_sub.add_parser('get', help='Get round')
+    r_get.add_argument('id', help='Round ID')
+    
+    r_updates = r_sub.add_parser('updates', help='List client updates')
+    r_updates.add_argument('round_id', help='Round ID')
+    
+    r_submit = r_sub.add_parser('submit', help='Submit client update')
+    r_submit.add_argument('round_id', help='Round ID')
+    r_submit.add_argument('client_id', help='Client ID')
+    r_submit.add_argument('model-delta', help='Model delta path')
+    r_submit.add_argument('size', type=int, help='Model delta size')
+    r_submit.add_argument('samples', type=int, help='Number of samples')
+    r_submit.add_argument('loss', type=float, help='Training loss')
+    r_submit.add_argument('accuracy', type=float, help='Training accuracy')
+    r_submit.add_argument('duration', type=float, help='Training duration (seconds)')
+    r_submit.add_argument('--metrics', help='JSON metrics')
+    
+    r_aggregate = r_sub.add_parser('aggregate', help='Aggregate round')
+    r_aggregate.add_argument('round_id', help='Round ID')
+    r_aggregate.add_argument('model-after', help='Global model after path')
+    r_aggregate.add_argument('--metrics', help='JSON aggregation metrics')
+    
+    # Evaluation
+    eval_parser = subparsers.add_parser('eval', help='Global evaluations')
+    eval_sub = eval_parser.add_subparsers(dest='eval_cmd', required=True)
+    
+    eval_log = eval_sub.add_parser('log', help='Log evaluation')
+    eval_log.add_argument('experiment_id', help='Experiment ID')
+    eval_log.add_argument('round', type=int, help='Round number')
+    eval_log.add_argument('type', choices=['global_test', 'validation', 'centralized'])
+    eval_log.add_argument('dataset', help='Dataset ID')
+    eval_log.add_argument('metrics', help='JSON metrics')
+    eval_log.add_argument('samples', type=int, help='Number of samples')
+    
+    eval_list = eval_sub.add_parser('list', help='List evaluations')
+    eval_list.add_argument('experiment_id', help='Experiment ID')
+    
+    # Privacy
+    priv_parser = subparsers.add_parser('privacy', help='Privacy budgets')
+    priv_sub = priv_parser.add_subparsers(dest='priv_cmd', required=True)
+    
+    priv_allocate = priv_sub.add_parser('allocate', help='Allocate privacy budget')
+    priv_allocate.add_argument('experiment_id', help='Experiment ID')
+    priv_allocate.add_argument('epsilon', type=float, help='Epsilon')
+    priv_allocate.add_argument('--delta', type=float, help='Delta')
+    priv_allocate.add_argument('--mechanism', default='gaussian', choices=['gaussian', 'laplace', 'exponential'])
+    priv_allocate.add_argument('--composition', default='rdp', choices=['basic', 'advanced', 'rdp'])
+    priv_allocate.add_argument('--client', help='Client ID (optional)')
+    
+    priv_spend = priv_sub.add_parser('spend', help='Spend privacy budget')
+    priv_spend.add_argument('experiment_id', help='Experiment ID')
+    priv_spend.add_argument('epsilon', type=float, help='Spent epsilon')
+    priv_spend.add_argument('--delta', type=float, default=0.0, help='Spent delta')
+    priv_spend.add_argument('--client', help='Client ID (optional)')
+    
+    priv_get = priv_sub.add_parser('get', help='Get privacy budget')
+    priv_get.add_argument('experiment_id', help='Experiment ID')
+    priv_get.add_argument('--client', help='Client ID (optional)')
+    
+    # Checkpoints
+    cp_parser = subparsers.add_parser('checkpoint', help='Checkpoints')
+    cp_sub = cp_parser.add_subparsers(dest='cp_cmd', required=True)
+    
+    cp_save = cp_sub.add_parser('save', help='Save checkpoint')
+    cp_save.add_argument('experiment_id', help='Experiment ID')
+    cp_save.add_argument('round', type=int, help='Round number')
+    cp_save.add_argument('path', help='Model path')
+    cp_save.add_argument('type', choices=['global', 'client_best', 'server'])
+    cp_save.add_argument('--metrics', help='JSON metrics')
+    
+    cp_list = cp_sub.add_parser('list', help='List checkpoints')
+    cp_list.add_argument('experiment_id', help='Experiment ID')
+    cp_list.add_argument('--type', help='Filter by model type')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        engine.init_db()
+        print("Federated learning database initialized")
+        
+    elif args.command == 'node':
+        if args.node_cmd == 'register':
+            engine.register_node(args.id, args.name, args.type, args.endpoint, args.description, json.loads(args.capabilities) if args.capabilities else None, args.public_key, json.loads(args.metadata) if args.metadata else None)
+            print(f"Registered node: {args.id}")
+        elif args.node_cmd == 'list':
+            nodes = engine.list_nodes(args.status, args.type)
+            print(f"{'ID':<25} {'Name':<30} {'Type':<12} {'Endpoint':<40} {'Status':<10} {'Last Heartbeat'}")
+            print("-" * 135)
+            for n in nodes:
+                hb = n['last_heartbeat'][:19] if n['last_heartbeat'] else 'Never'
+                print(f"{n['id']:<25} {n['name']:<30} {n['node_type']:<12} {n['endpoint']:<40} {n['status']:<10} {hb}")
+        elif args.node_cmd == 'heartbeat':
+            engine.update_node_heartbeat(args.id, args.status)
+            print(f"Updated heartbeat for: {args.id}")
+            
+    elif args.command == 'experiment':
+        if args.exp_cmd == 'create':
+            engine.create_experiment(args.id, args.name, args.algorithm, args.model_arch, args.description, json.loads(args.model_config) if args.model_config else None, args.global_model, args.rounds, args.clients_per_round, args.min_clients, args.fraction_fit, args.fraction_eval, args.agg_strategy, json.loads(args.dp_config) if args.dp_config else None, json.loads(args.secure_agg) if args.secure_agg else None, json.loads(args.config) if args.config else None)
+            print(f"Created experiment: {args.id}")
+        elif args.exp_cmd == 'list':
+            exps = engine.list_experiments(args.status)
+            print(f"{'ID':<30} {'Name':<30} {'Algorithm':<12} {'Model':<20} {'Rounds':>6} {'Clients/R':>9} {'Status':<12}")
+            print("-" * 120)
+            for e in exps:
+                print(f"{e['id']:<30} {e['name']:<30} {e['algorithm']:<12} {e['model_architecture']:<20} {e['rounds']:>6} {e['clients_per_round']:>9} {e['status']:<12}")
+        elif args.exp_cmd == 'get':
+            exp = engine.get_experiment(args.id)
+            if exp:
+                print(json.dumps(exp, indent=2))
+            else:
+                print(f"Experiment not found: {args.id}")
+        elif args.exp_cmd == 'start':
+            success = engine.start_experiment(args.id)
+            print(f"Experiment {'started' if success else 'failed'}: {args.id}")
+        elif args.exp_cmd == 'simulate':
+            success = engine.simulate_training(args.id)
+            print(f"Simulation {'completed' if success else 'failed'}: {args.id}")
+            
+    elif args.command == 'client':
+        if args.c_cmd == 'add':
+            engine.add_client(args.id, args.experiment_id, args.node_id, args.role, args.epochs, args.batch_size, args.lr, args.dataset, args.dataset_size, json.loads(args.distribution) if args.distribution else None)
+            print(f"Added client: {args.id}")
+        elif args.c_cmd == 'list':
+            clients = engine.list_clients(args.experiment_id, args.status)
+            print(f"{'ID':<25} {'Node':<25} {'Role':<10} {'Epochs':>6} {'Batch':>6} {'LR':>8} {'Status':<12}")
+            print("-" * 95)
+            for c in clients:
+                lr = str(c['learning_rate']) if c['learning_rate'] else 'N/A'
+                print(f"{c['id']:<25} {c['node_id']:<25} {c['role']:<10} {c['local_epochs']:>6} {c['batch_size']:>6} {lr:>8} {c['status']:<12}")
+                
+    elif args.command == 'round':
+        if args.r_cmd == 'list':
+            rounds = engine.list_rounds(args.experiment_id)
+            print(f"{'ID':<20} {'Round':>5} {'Status':<15} {'Clients':>6} {'Duration':>8} {'Started'}")
+            print("-" * 75)
+            for r in rounds:
+                dur = f"{r['duration_seconds']:.1f}s" if r['duration_seconds'] else 'N/A'
+                print(f"{r['id']:<20} {r['round_number']:>5} {r['status']:<15} {len(json.loads(r['selected_clients'] or '[]')):>6} {dur:>8} {r['started_at'][:19] if r['started_at'] else 'N/A'}")
+        elif args.r_cmd == 'get':
+            r = engine.get_round(args.id)
+            if r:
+                print(json.dumps(r, indent=2))
+            else:
+                print(f"Round not found: {args.id}")
+        elif args.r_cmd == 'updates':
+            updates = engine.list_client_updates(args.round_id)
+            print(f"{'ID':<20} {'Client':<25} {'Samples':>8} {'Loss':>8} {'Acc':>8} {'Duration':>8} {'Status':<12}")
+            print("-" * 100)
+            for u in updates:
+                print(f"{u['id']:<20} {u['client_id']:<25} {u['num_samples']:>8} {u['training_loss']:>8.4f} {u['training_accuracy']:>8.4f} {u['training_duration_seconds']:>8.1f} {u['status']:<12}")
+        elif args.r_cmd == 'submit':
+            metrics = json.loads(args.metrics) if args.metrics else None
+            update_id = engine.submit_client_update(args.round_id, args.client_id, args.model_delta, args.size, args.samples, args.loss, args.accuracy, args.duration, metrics)
+            print(f"Submitted update: {update_id}")
+        elif args.r_cmd == 'aggregate':
+            metrics = json.loads(args.metrics) if args.metrics else {}
+            engine.aggregate_round(args.round_id, args.model_after, metrics)
+            print(f"Aggregated round: {args.round_id}")
+            
+    elif args.command == 'eval':
+        if args.eval_cmd == 'log':
+            engine.log_global_evaluation(args.experiment_id, args.round, args.type, args.dataset, json.loads(args.metrics), args.samples)
+            print(f"Logged evaluation for round {args.round}")
+        elif args.eval_cmd == 'list':
+            evals = engine.get_global_evaluations(args.experiment_id)
+            print(f"{'ID':<20} {'Round':>5} {'Type':<15} {'Dataset':<20} {'Accuracy':>8} {'Loss':>8} {'F1':>8}")
+            print("-" * 90)
+            for e in evals:
+                m = json.loads(e['metrics'] or '{}')
+                print(f"{e['id']:<20} {e['round_number']:>5} {e['eval_type']:<15} {e['dataset_id']:<20} {m.get('accuracy', 0):>8.4f} {m.get('loss', 0):>8.4f} {m.get('f1', 0):>8.4f}")
+                
+    elif args.command == 'privacy':
+        if args.priv_cmd == 'allocate':
+            budget_id = engine.allocate_privacy_budget(args.experiment_id, args.epsilon, args.delta, args.mechanism, args.composition, args.client)
+            print(f"Allocated privacy budget: {budget_id} (ε={args.epsilon}, δ={args.delta})")
+        elif args.priv_cmd == 'spend':
+            engine.spend_privacy_budget(args.experiment_id, args.epsilon, args.delta, args.client)
+            print(f"Spent privacy budget: ε={args.epsilon}, δ={args.delta}")
+        elif args.priv_cmd == 'get':
+            budgets = engine.get_privacy_budget(args.experiment_id, args.client)
+            print(f"{'ID':<20} {'Client':<25} {'ε Total':>8} {'δ Total':>10} {'ε Spent':>8} {'δ Spent':>10} {'Mechanism':<12}")
+            print("-" * 100)
+            for b in budgets:
+                client = b['client_id'] or 'global'
+                print(f"{b['id']:<20} {client:<25} {b['epsilon']:>8.4f} {b['delta'] or 0:>10.6f} {b['spent_epsilon']:>8.4f} {b['spent_delta'] or 0:>10.6f} {b['mechanism']:<12}")
+                
+    elif args.command == 'checkpoint':
+        if args.cp_cmd == 'save':
+            cp_id = engine.save_checkpoint(args.experiment_id, args.round, args.path, args.type, json.loads(args.metrics) if args.metrics else None)
+            print(f"Saved checkpoint: {cp_id}")
+        elif args.cp_cmd == 'list':
+            checkpoints = engine.list_checkpoints(args.experiment_id, args.type)
+            print(f"{'ID':<20} {'Round':>5} {'Type':<12} {'Path':<50} {'Size (MB)':>10} {'SHA256':<20}")
+            print("-" * 115)
+            for c in checkpoints:
+                size_mb = c['size_bytes'] / (1024*1024)
+                print(f"{c['id']:<20} {c['round_number']:>5} {c['model_type']:<12} {c['model_path'][-50:]:<50} {size_mb:>10.2f} {c['sha256'][:20]:<20}")
+
+
+if __name__ == '__main__':
+    main()

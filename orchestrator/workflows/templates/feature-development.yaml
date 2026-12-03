@@ -1,0 +1,137 @@
+name: feature-development
+version: "2.0.0"
+type: dag
+description: End-to-end feature development with cross-system agents
+params:
+  - name: spec
+    required: true
+    description: Feature specification
+  - name: language
+    required: false
+    default: "python"
+    description: Implementation language
+  - name: include_tests
+    required: false
+    default: true
+    description: Generate tests
+  - name: include_docs
+    required: false
+    default: true
+    description: Generate documentation
+
+steps:
+  - id: research
+    agent: reasoning
+    prompt: |
+      Research the feature: {{spec}}
+      Language: {{language}}
+      Provide: best practices, patterns, libraries, potential challenges, alternatives.
+    output: research
+    checkpoint: true
+  
+  - id: plan
+    agent: planner
+    depends_on: [research]
+    prompt: |
+      Create detailed implementation plan based on research:
+      {{research}}
+      
+      Spec: {{spec}}
+      Language: {{language}}
+      Include tests: {{include_tests}}
+      Include docs: {{include_docs}}
+      
+      Output: task breakdown, architecture, APIs, data models, timeline, risks.
+    output: plan
+    checkpoint: true
+  
+  - id: design
+    agent: reasoning
+    depends_on: [plan]
+    prompt: |
+      Review and refine the plan:
+      {{plan}}
+      
+      Focus on: scalability, maintainability, patterns, trade-offs, security, performance.
+    output: design
+    checkpoint: true
+  
+  - id: implement
+    agent: coding
+    depends_on: [design]
+    prompt: |
+      Implement the feature:
+      Design: {{design}}
+      Plan: {{plan}}
+      Language: {{language}}
+      
+      Write production-ready code with proper error handling, types, and structure.
+    output: implementation
+    checkpoint: true
+  
+  - id: review
+    agent: reasoning
+    depends_on: [implement]
+    prompt: |
+      Review the implementation:
+      {{implementation}}
+      
+      Check: correctness, security, performance, style, best practices, testability.
+      Provide specific issues with line numbers and suggested fixes.
+    output: review
+    checkpoint: true
+  
+  - id: refine
+    agent: coding
+    depends_on: [review]
+    prompt: |
+      Refine implementation based on review:
+      Implementation: {{implementation}}
+      Review: {{review}}
+      
+      Fix all issues and improve code quality.
+    output: refined
+    checkpoint: true
+  
+  - id: test
+    agent: coding
+    depends_on: [refine]
+    when: "{{include_tests}} == 'true'"
+    prompt: |
+      Create comprehensive tests for:
+      {{refined}}
+      
+      Include: unit tests, integration tests, edge cases, property-based tests.
+    output: tests
+    checkpoint: true
+  
+  - id: verify
+    agent: coding
+    depends_on: [test]
+    when: "{{include_tests}} == 'true'"
+    prompt: |
+      Run tests and fix any failures:
+      Tests: {{tests}}
+      Code: {{refined}}
+    output: verified
+    checkpoint: true
+  
+  - id: document
+    agent: reasoning
+    depends_on: [refine]
+    when: "{{include_docs}} == 'true'"
+    prompt: |
+      Document the feature:
+      Spec: {{spec}}
+      Implementation: {{refined}}
+      Tests: {{tests}}
+      
+      Create: README, API docs, usage examples, architecture decision records.
+    output: documentation
+    checkpoint: true
+
+outputs:
+  - refined
+  - documentation
+  - tests
+  - review

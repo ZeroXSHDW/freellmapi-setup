@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+# freellmapi-quota - Usage quota management
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+
+DB = "/tmp/freeapi.db"
+CONFIG_FILE = os.path.expanduser('~/.config/freellmapi/quota-config.json')
+
+DEFAULT_CONFIG = {
+    'default_daily_requests': 1000,
+    'default_monthly_requests': 10000,
+    'default_daily_tokens': 1000000,
+    'default_monthly_tokens': 10000000,
+    'default_daily_cost': 10.0,
+    'default_monthly_cost': 100.0,
+    'per_user_quotas': {},
+    'per_model_quotas': {},
+    'enforcement': 'warn',  # 'warn', 'block', 'throttle'
+    'alert_threshold': 0.8  # Alert at 80% of quota
+}
+
+MODEL_COSTS = {
+    'gpt-4o': {'input': 2.50, 'output': 10.00},
+    'gpt-4o-mini': {'input': 0.15, 'output': 0.60},
+    'gemini-2.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.5-flash': {'input': 0.00, 'output': 0.00},
+    'gemini-3.8-flash': {'input': 0.00, 'output': 0.00},
+    'nemotron-3.5-lightning': {'input': 0.00, 'output': 0.00},
+    'qwen3.8-27b': {'input': 0.00, 'output': 0.00},
+    'llama-3.3-70b': {'input': 0.00, 'output': 0.00},
+    'glm-5.3': {'input': 0.00, 'output': 0.00},
+    'gpt-oss-20b': {'input': 0.00, 'output': 0.00},
+    'gpt-oss-120b': {'input': 0.00, 'output': 0.00},
+    'mistral-small-3.2-24b': {'input': 0.00, 'output': 0.00},
+}
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            config = json.load(f)
+            for k, v in DEFAULT_CONFIG.items():
+                if k not in config:
+                    config[k] = v
+            return config
+    return DEFAULT_CONFIG.copy()
+
+def save_config(config):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f, indent=2)
+
+def estimate_cost(model, input_tokens=0, output_tokens=0):
+    costs = MODEL_COSTS.get(model, {'input': 0, 'output': 0})
+    return (input_tokens * costs['input'] + output_tokens * costs['output']) / 1_000_000
+
+def get_usage(user='default', hours=24):
+    """Get usage for a user"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    since = datetime.now() - timedelta(hours=hours)
+    
+    c.execute("""
+        SELECT 
+            COUNT(*) as requests,
+            SUM(input_tokens) as input_tokens,
+            SUM(output_tokens) as output_tokens,
+            requested_model
+        FROM requests 
+        WHERE created_at > ? AND client_agent = ?
+        GROUP BY requested_model
+    """, (since.isoformat(), user))
+    
+    rows = c.fetchall()
+    conn.close()
+    
+    total_requests = 0
+    total_input = 0
+    total_output = 0
+    total_cost = 0
+    by_model = {}
+    
+    for requests, input_tok, output_tok, model in rows:
+        total_requests += requests
+        total_input += input_tok or 0
+        total_output += output_tok or 0
+        cost = estimate_cost(model, input_tok or 0, output_tok or 0)
+        total_cost += cost
+        by_model[model] = {
+            'requests': requests,
+            'input_tokens': input_tok or 0,
+            'output_tokens': output_tok or 0,
+            'cost': cost
+        }
+    
+    return {
+        'requests': total_requests,
+        'input_tokens': total_input,
+        'output_tokens': total_output,
+        'total_tokens': total_input + total_output,
+        'cost': total_cost,
+        'by_model': by_model
+    }
+
+def get_quotas(user='default'):
+    """Get effective quotas for a user"""
+    config = load_config()
+    
+    # Start with defaults
+    quotas = {
+        'daily_requests': config['default_daily_requests'],
+        'monthly_requests': config['default_monthly_requests'],
+        'daily_tokens': config['default_daily_tokens'],
+        'monthly_tokens': config['default_monthly_tokens'],
+        'daily_cost': config['default_daily_cost'],
+        'monthly_cost': config['default_monthly_cost'],
+    }
+    
+    # Apply per-user overrides
+    if user in config['per_user_quotas']:
+        quotas.update(config['per_user_quotas'][user])
+    
+    return quotas
+
+def check_quota(user='default'):
+    """Check quota usage and return status"""
+    config = load_config()
+    quotas = get_quotas(user)
+    
+    daily_usage = get_usage(user, 24)
+    monthly_usage = get_usage(user, 24 * 30)
+    
+    results = {}
+    
+    # Daily requests
+    daily_req_pct = daily_usage['requests'] / quotas['daily_requests'] if quotas['daily_requests'] > 0 else 0
+    results['daily_requests'] = {
+        'used': daily_usage['requests'],
+        'limit': quotas['daily_requests'],
+        'percentage': round(daily_req_pct * 100, 1),
+        'exceeded': daily_req_pct >= 1.0,
+        'warning': daily_req_pct >= config['alert_threshold']
+    }
+    
+    # Monthly requests
+    monthly_req_pct = monthly_usage['requests'] / quotas['monthly_requests'] if quotas['monthly_requests'] > 0 else 0
+    results['monthly_requests'] = {
+        'used': monthly_usage['requests'],
+        'limit': quotas['monthly_requests'],
+        'percentage': round(monthly_req_pct * 100, 1),
+        'exceeded': monthly_req_pct >= 1.0,
+        'warning': monthly_req_pct >= config['alert_threshold']
+    }
+    
+    # Daily tokens
+    daily_tok_pct = daily_usage['total_tokens'] / quotas['daily_tokens'] if quotas['daily_tokens'] > 0 else 0
+    results['daily_tokens'] = {
+        'used': daily_usage['total_tokens'],
+        'limit': quotas['daily_tokens'],
+        'percentage': round(daily_tok_pct * 100, 1),
+        'exceeded': daily_tok_pct >= 1.0,
+        'warning': daily_tok_pct >= config['alert_threshold']
+    }
+    
+    # Monthly tokens
+    monthly_tok_pct = monthly_usage['total_tokens'] / quotas['monthly_tokens'] if quotas['monthly_tokens'] > 0 else 0
+    results['monthly_tokens'] = {
+        'used': monthly_usage['total_tokens'],
+        'limit': quotas['monthly_tokens'],
+        'percentage': round(monthly_tok_pct * 100, 1),
+        'exceeded': monthly_tok_pct >= 1.0,
+        'warning': monthly_tok_pct >= config['alert_threshold']
+    }
+    
+    # Daily cost
+    daily_cost_pct = daily_usage['cost'] / quotas['daily_cost'] if quotas['daily_cost'] > 0 else 0
+    results['daily_cost'] = {
+        'used': round(daily_usage['cost'], 4),
+        'limit': quotas['daily_cost'],
+        'percentage': round(daily_cost_pct * 100, 1),
+        'exceeded': daily_cost_pct >= 1.0,
+        'warning': daily_cost_pct >= config['alert_threshold']
+    }
+    
+    # Monthly cost
+    monthly_cost_pct = monthly_usage['cost'] / quotas['monthly_cost'] if quotas['monthly_cost'] > 0 else 0
+    results['monthly_cost'] = {
+        'used': round(monthly_usage['cost'], 4),
+        'limit': quotas['monthly_cost'],
+        'percentage': round(monthly_cost_pct * 100, 1),
+        'exceeded': monthly_cost_pct >= 1.0,
+        'warning': monthly_cost_pct >= config['alert_threshold']
+    }
+    
+    # Overall status
+    any_exceeded = any(r['exceeded'] for r in results.values())
+    any_warning = any(r['warning'] for r in results.values())
+    
+    return {
+        'user': user,
+        'quotas': results,
+        'overall': {
+            'exceeded': any_exceeded,
+            'warning': any_warning,
+            'enforcement': config['enforcement']
+        },
+        'usage': daily_usage,
+        'monthly_usage': monthly_usage
+    }
+
+def should_allow_request(user='default'):
+    """Check if request should be allowed based on quota"""
+    status = check_quota(user)
+    config = load_config()
+    
+    if status['overall']['exceeded']:
+        if config['enforcement'] == 'block':
+            return False, "Quota exceeded"
+        elif config['enforcement'] == 'throttle':
+            return True, "Throttled"  # Would need rate limiting implementation
+    return True, "OK"
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Usage quota management')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    check_parser = subparsers.add_parser('check', help='Check quota status')
+    check_parser.add_argument('--user', default='default')
+    
+    set_parser = subparsers.add_parser('set', help='Set quota for user')
+    set_parser.add_argument('user', help='User identifier')
+    set_parser.add_argument('--daily-requests', type=int)
+    set_parser.add_argument('--monthly-requests', type=int)
+    set_parser.add_argument('--daily-tokens', type=int)
+    set_parser.add_argument('--monthly-tokens', type=int)
+    set_parser.add_argument('--daily-cost', type=float)
+    set_parser.add_argument('--monthly-cost', type=float)
+    
+    config_parser = subparsers.add_parser('config', help='Configure global settings')
+    config_parser.add_argument('--enforcement', choices=['warn', 'block', 'throttle'])
+    config_parser.add_argument('--alert-threshold', type=float)
+    config_parser.add_argument('--default-daily-requests', type=int)
+    config_parser.add_argument('--default-monthly-requests', type=int)
+    
+    subparsers.add_parser('list', help='List all user quotas')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'check':
+        status = check_quota(args.user)
+        
+        print(f"Quota Status for {status['user']}:")
+        print(f"  Enforcement: {status['overall']['enforcement']}")
+        print(f"  Overall: {'❌ EXCEEDED' if status['overall']['exceeded'] else '⚠️ WARNING' if status['overall']['warning'] else '✅ OK'}")
+        print()
+        
+        print(f"{'Metric':<20} {'Used':>15} {'Limit':>15} {'%':>8} {'Status':>10}")
+        print("-" * 75)
+        
+        for metric, data in status['quotas'].items():
+            status_str = "❌ EXCEEDED" if data['exceeded'] else "⚠️ WARNING" if data['warning'] else "✅ OK"
+            used_str = f"{data['used']:,}" if isinstance(data['used'], int) else f"${data['used']:.4f}"
+            limit_str = f"{data['limit']:,}" if isinstance(data['limit'], int) else f"${data['limit']:.2f}"
+            print(f"{metric:<20} {used_str:>15} {limit_str:>15} {data['percentage']:>7.1f}% {status_str:>10}")
+            
+    elif args.command == 'set':
+        config = load_config()
+        if args.user not in config['per_user_quotas']:
+            config['per_user_quotas'][args.user] = {}
+        
+        if args.daily_requests is not None:
+            config['per_user_quotas'][args.user]['daily_requests'] = args.daily_requests
+        if args.monthly_requests is not None:
+            config['per_user_quotas'][args.user]['monthly_requests'] = args.monthly_requests
+        if args.daily_tokens is not None:
+            config['per_user_quotas'][args.user]['daily_tokens'] = args.daily_tokens
+        if args.monthly_tokens is not None:
+            config['per_user_quotas'][args.user]['monthly_tokens'] = args.monthly_tokens
+        if args.daily_cost is not None:
+            config['per_user_quotas'][args.user]['daily_cost'] = args.daily_cost
+        if args.monthly_cost is not None:
+            config['per_user_quotas'][args.user]['monthly_cost'] = args.monthly_cost
+            
+        save_config(config)
+        print(f"Quota updated for {args.user}")
+        
+    elif args.command == 'config':
+        config = load_config()
+        if args.enforcement is not None:
+            config['enforcement'] = args.enforcement
+        if args.alert_threshold is not None:
+            config['alert_threshold'] = args.alert_threshold
+        if args.default_daily_requests is not None:
+            config['default_daily_requests'] = args.default_daily_requests
+        if args.default_monthly_requests is not None:
+            config['default_monthly_requests'] = args.default_monthly_requests
+        save_config(config)
+        print("Global config updated")
+        
+    elif args.command == 'list':
+        config = load_config()
+        print("User Quotas:")
+        for user, quotas in config['per_user_quotas'].items():
+            print(f"  {user}: {quotas}")
+        
+        print("\nDefault Quotas:")
+        for k, v in config.items():
+            if k not in ['per_user_quotas', 'per_model_quotas']:
+                print(f"  {k}: {v}")
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+# freellmapi-experiment - ML Experiment Tracking (MLflow-compatible)
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Any
+
+DB = Path.home() / '.freellmapi' / 'experiments.db'
+ARTIFACTS_DIR = Path.home() / '.freellmapi' / 'experiment_artifacts'
+DB.parent.mkdir(parents=True, exist_ok=True)
+ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+
+class ExperimentTracker:
+    def __init__(self):
+        self.init_db()
+    
+    def init_db(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS experiments (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                tags TEXT,  -- JSON array
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,
+                experiment_id TEXT NOT NULL,
+                name TEXT,
+                status TEXT DEFAULT 'running',  -- running, completed, failed, killed
+                start_time TEXT NOT NULL,
+                end_time TEXT,
+                source_type TEXT,  -- notebook, script, pipeline, finetune, optimization
+                source_id TEXT,
+                entry_point TEXT,
+                user_id TEXT,
+                tags TEXT,  -- JSON array
+                FOREIGN KEY (experiment_id) REFERENCES experiments(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS params (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                param_type TEXT DEFAULT 'string',  -- string, int, float, bool, json
+                FOREIGN KEY (run_id) REFERENCES runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS metrics (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value REAL NOT NULL,
+                step INTEGER DEFAULT 0,
+                timestamp TEXT NOT NULL,
+                FOREIGN KEY (run_id) REFERENCES runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                artifact_type TEXT NOT NULL,  -- model, dataset, plot, log, config, checkpoint
+                size_bytes INTEGER,
+                sha256 TEXT,
+                metadata TEXT,  -- JSON
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (run_id) REFERENCES runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS models (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                model_format TEXT NOT NULL,  -- pytorch, onnx, tensorflow, safetensors, gguf, awq, gptq
+                metrics TEXT,  -- JSON: eval metrics
+                tags TEXT,  -- JSON array
+                stage TEXT DEFAULT 'staging',  -- staging, production, archived
+                description TEXT,
+                created_at TEXT NOT NULL,
+                registered_by TEXT,
+                FOREIGN KEY (run_id) REFERENCES runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS datasets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                description TEXT,
+                source TEXT,  -- path, url, huggingface, etc.
+                size_bytes INTEGER,
+                num_samples INTEGER,
+                num_features INTEGER,
+                schema TEXT,  -- JSON
+                splits TEXT,  -- JSON: train/val/test splits
+                tags TEXT,  -- JSON array
+                sha256 TEXT,
+                created_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS run_dependencies (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                dependency_type TEXT NOT NULL,  -- dataset, model, run, artifact
+                dependency_id TEXT NOT NULL,
+                dependency_name TEXT,
+                FOREIGN KEY (run_id) REFERENCES runs(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS run_comparisons (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                run_ids TEXT NOT NULL,  -- JSON array
+                metrics_to_compare TEXT,  -- JSON array
+                created_at TEXT NOT NULL,
+                created_by TEXT
+            )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_experiment ON runs(experiment_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_runs_start_time ON runs(start_time)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_params_run ON params(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_metrics_run ON metrics(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_metrics_key ON metrics(key)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_models_run ON models(run_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_models_stage ON models(stage)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_datasets_name ON datasets(name)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_deps_run ON run_dependencies(run_id)")
+        conn.commit()
+        conn.close()
+    
+    # Experiments
+    def create_experiment(self, id, name, description="", tags=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO experiments (id, name, description, tags, created_at, updated_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, json.dumps(tags or []), now, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_experiment(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM experiments WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_experiments(self):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM experiments ORDER BY updated_at DESC")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Runs
+    def create_run(self, id, experiment_id, name=None, source_type=None, source_id=None, entry_point=None, user_id=None, tags=None):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO runs (id, experiment_id, name, status, start_time, source_type, source_id, entry_point, user_id, tags)
+            VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)
+        """, (id, experiment_id, name, now, source_type, source_id, entry_point, user_id, json.dumps(tags or [])))
+        conn.commit()
+        conn.close()
+    
+    def get_run(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM runs WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def list_runs(self, experiment_id=None, status=None, limit=50):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM runs WHERE 1=1"
+        params = []
+        if experiment_id:
+            query += " AND experiment_id = ?"
+            params.append(experiment_id)
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY start_time DESC LIMIT ?"
+        params.append(limit)
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def end_run(self, id, status="completed"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE runs SET status = ?, end_time = ? WHERE id = ?", (status, now, id))
+        conn.commit()
+        conn.close()
+    
+    # Params
+    def log_param(self, run_id, key, value, param_type="string"):
+        if param_type == "json":
+            value = json.dumps(value)
+        param_id = hashlib.md5(f"{run_id}{key}".encode()).hexdigest()[:16]
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT OR REPLACE INTO params (id, run_id, key, value, param_type)
+            VALUES (?, ?, ?, ?, ?)
+        """, (param_id, run_id, key, str(value), param_type))
+        conn.commit()
+        conn.close()
+    
+    def log_params(self, run_id, params_dict):
+        for key, value in params_dict.items():
+            self.log_param(run_id, key, value)
+    
+    def get_params(self, run_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT key, value, param_type FROM params WHERE run_id = ?", (run_id,))
+        rows = c.fetchall()
+        conn.close()
+        result = {}
+        for key, value, param_type in rows:
+            if param_type == "int":
+                result[key] = int(value)
+            elif param_type == "float":
+                result[key] = float(value)
+            elif param_type == "bool":
+                result[key] = value.lower() == "true"
+            elif param_type == "json":
+                result[key] = json.loads(value)
+            else:
+                result[key] = value
+        return result
+    
+    # Metrics
+    def log_metric(self, run_id, key, value, step=0):
+        metric_id = hashlib.md5(f"{run_id}{key}{step}{time.time()}".encode()).hexdigest()[:16]
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO metrics (id, run_id, key, value, step, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (metric_id, run_id, key, float(value), step, now))
+        conn.commit()
+        conn.close()
+    
+    def log_metrics(self, run_id, metrics_dict, step=0):
+        for key, value in metrics_dict.items():
+            self.log_metric(run_id, key, value, step)
+    
+    def get_metrics(self, run_id, key=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if key:
+            c.execute("SELECT key, value, step, timestamp FROM metrics WHERE run_id = ? AND key = ? ORDER BY step", (run_id, key))
+        else:
+            c.execute("SELECT key, value, step, timestamp FROM metrics WHERE run_id = ? ORDER BY key, step", (run_id,))
+        rows = c.fetchall()
+        conn.close()
+        if key:
+            return [{"key": r[0], "value": r[1], "step": r[2], "timestamp": r[3]} for r in rows]
+        else:
+            result = {}
+            for k, v, s, t in rows:
+                if k not in result:
+                    result[k] = []
+                result[k].append({"value": v, "step": s, "timestamp": t})
+            return result
+    
+    def get_latest_metrics(self, run_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            SELECT key, value, step FROM metrics m1
+            WHERE run_id = ? AND step = (SELECT MAX(step) FROM metrics m2 WHERE m2.run_id = m1.run_id AND m2.key = m1.key)
+        """, (run_id,))
+        rows = c.fetchall()
+        conn.close()
+        return {r[0]: {"value": r[1], "step": r[2]} for r in rows}
+    
+    # Artifacts
+    def log_artifact(self, run_id, local_path, artifact_type="file", artifact_path=None, metadata=None):
+        path = Path(local_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Artifact not found: {local_path}")
+        
+        artifact_id = hashlib.md5(f"{run_id}{path.name}{time.time()}".encode()).hexdigest()[:16]
+        dest_path = ARTIFACTS_DIR / artifact_id / path.name
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        # Copy artifact
+        import shutil
+        shutil.copy2(path, dest_path)
+        
+        # Calculate SHA256
+        sha256_hash = hashlib.sha256()
+        with open(dest_path, "rb") as f:
+            for chunk in iter(lambda: f.read(4096), b""):
+                sha256_hash.update(chunk)
+        sha256 = sha256_hash.hexdigest()
+        
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO artifacts (id, run_id, path, artifact_type, size_bytes, sha256, metadata, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (artifact_id, run_id, str(artifact_path or path.name), artifact_type, dest_path.stat().st_size, sha256, json.dumps(metadata or {}), now))
+        conn.commit()
+        conn.close()
+        return artifact_id
+    
+    def list_artifacts(self, run_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM artifacts WHERE run_id = ?", (run_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Models
+    def register_model(self, id, run_id, name, version, model_format, metrics=None, tags=None, stage="staging", description="", registered_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO models (id, run_id, name, version, model_format, metrics, tags, stage, description, created_at, registered_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, run_id, name, version, model_format, json.dumps(metrics or {}), json.dumps(tags or []), stage, description, now, registered_by))
+        conn.commit()
+        conn.close()
+    
+    def list_models(self, stage=None, name=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        query = "SELECT * FROM models WHERE 1=1"
+        params = []
+        if stage:
+            query += " AND stage = ?"
+            params.append(stage)
+        if name:
+            query += " AND name = ?"
+            params.append(name)
+        query += " ORDER BY created_at DESC"
+        c.execute(query, params)
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    def transition_model_stage(self, model_id, stage):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("UPDATE models SET stage = ? WHERE id = ?", (stage, model_id))
+        conn.commit()
+        conn.close()
+    
+    # Datasets
+    def register_dataset(self, id, name, version, description="", source=None, size_bytes=None, num_samples=None, num_features=None, schema=None, splits=None, tags=None, sha256=None, created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO datasets (id, name, version, description, source, size_bytes, num_samples, num_features, schema, splits, tags, sha256, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, version, description, source, size_bytes, num_samples, num_features, json.dumps(schema or {}), json.dumps(splits or {}), json.dumps(tags or []), sha256, now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def list_datasets(self, name=None):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        if name:
+            c.execute("SELECT * FROM datasets WHERE name = ? ORDER BY created_at DESC", (name,))
+        else:
+            c.execute("SELECT * FROM datasets ORDER BY created_at DESC")
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Dependencies
+    def log_dependency(self, run_id, dependency_type, dependency_id, dependency_name=None):
+        dep_id = hashlib.md5(f"{run_id}{dependency_type}{dependency_id}".encode()).hexdigest()[:16]
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO run_dependencies (id, run_id, dependency_type, dependency_id, dependency_name)
+            VALUES (?, ?, ?, ?, ?)
+        """, (dep_id, run_id, dependency_type, dependency_id, dependency_name))
+        conn.commit()
+        conn.close()
+    
+    def get_dependencies(self, run_id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM run_dependencies WHERE run_id = ?", (run_id,))
+        rows = c.fetchall()
+        cols = [d[0] for d in c.description]
+        conn.close()
+        return [dict(zip(cols, r)) for r in rows]
+    
+    # Comparisons
+    def create_comparison(self, id, name, run_ids, metrics_to_compare=None, description="", created_by="cli"):
+        now = datetime.now().isoformat()
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("""
+            INSERT INTO run_comparisons (id, name, description, run_ids, metrics_to_compare, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (id, name, description, json.dumps(run_ids), json.dumps(metrics_to_compare or []), now, created_by))
+        conn.commit()
+        conn.close()
+    
+    def get_comparison(self, id):
+        conn = sqlite3.connect(DB, timeout=5)
+        c = conn.cursor()
+        c.execute("SELECT * FROM run_comparisons WHERE id = ?", (id,))
+        row = c.fetchone()
+        conn.close()
+        if row:
+            cols = [d[0] for d in c.description]
+            return dict(zip(cols, row))
+        return None
+    
+    def run_comparison(self, comparison_id):
+        """Run comparison and return results"""
+        comp = self.get_comparison(comparison_id)
+        if not comp:
+            return None
+        
+        run_ids = json.loads(comp['run_ids'])
+        metrics_to_compare = json.loads(comp['metrics_to_compare']) if comp['metrics_to_compare'] else None
+        
+        results = {}
+        for run_id in run_ids:
+            run = self.get_run(run_id)
+            if not run:
+                continue
+            metrics = self.get_latest_metrics(run_id)
+            if metrics_to_compare:
+                metrics = {k: v for k, v in metrics.items() if k in metrics_to_compare}
+            results[run_id] = {
+                "run_name": run['name'],
+                "status": run['status'],
+                "metrics": metrics,
+                "params": self.get_params(run_id)
+            }
+        
+        return results
+
+
+tracker = ExperimentTracker()
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='ML Experiment Tracker')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    # Experiment commands
+    exp_parser = subparsers.add_parser('experiment', help='Experiments')
+    exp_sub = exp_parser.add_subparsers(dest='exp_cmd', required=True)
+    
+    e_create = exp_sub.add_parser('create', help='Create experiment')
+    e_create.add_argument('id', help='Experiment ID')
+    e_create.add_argument('name', help='Name')
+    e_create.add_argument('--description', default='')
+    e_create.add_argument('--tags', help='JSON tags array')
+    
+    e_list = exp_sub.add_parser('list', help='List experiments')
+    
+    e_get = exp_sub.add_parser('get', help='Get experiment')
+    e_get.add_argument('id', help='Experiment ID')
+    
+    # Run commands
+    run_parser = subparsers.add_parser('run', help='Runs')
+    run_sub = run_parser.add_subparsers(dest='run_cmd', required=True)
+    
+    r_create = run_sub.add_parser('create', help='Create run')
+    r_create.add_argument('id', help='Run ID')
+    r_create.add_argument('experiment_id', help='Experiment ID')
+    r_create.add_argument('--name', help='Run name')
+    r_create.add_argument('--source-type', help='Source type')
+    r_create.add_argument('--source-id', help='Source ID')
+    r_create.add_argument('--entry-point', help='Entry point')
+    r_create.add_argument('--user-id', help='User ID')
+    r_create.add_argument('--tags', help='JSON tags array')
+    
+    r_list = run_sub.add_parser('list', help='List runs')
+    r_list.add_argument('--experiment', help='Experiment ID')
+    r_list.add_argument('--status', help='Filter by status')
+    r_list.add_argument('--limit', type=int, default=50)
+    
+    r_get = run_sub.add_parser('get', help='Get run')
+    r_get.add_argument('id', help='Run ID')
+    
+    r_end = run_sub.add_parser('end', help='End run')
+    r_end.add_argument('id', help='Run ID')
+    r_end.add_argument('--status', default='completed', choices=['completed', 'failed', 'killed'])
+    
+    # Params
+    p_parser = subparsers.add_parser('param', help='Parameters')
+    p_sub = p_parser.add_subparsers(dest='p_cmd', required=True)
+    
+    p_log = p_sub.add_parser('log', help='Log parameter')
+    p_log.add_argument('run_id', help='Run ID')
+    p_log.add_argument('key', help='Parameter key')
+    p_log.add_argument('value', help='Parameter value')
+    p_log.add_argument('--type', default='string', choices=['string', 'int', 'float', 'bool', 'json'])
+    
+    p_log_batch = p_sub.add_parser('log-batch', help='Log multiple parameters')
+    p_log_batch.add_argument('run_id', help='Run ID')
+    p_log_batch.add_argument('params', help='JSON params dict')
+    
+    p_get = p_sub.add_parser('get', help='Get parameters')
+    p_get.add_argument('run_id', help='Run ID')
+    
+    # Metrics
+    m_parser = subparsers.add_parser('metric', help='Metrics')
+    m_sub = m_parser.add_subparsers(dest='m_cmd', required=True)
+    
+    m_log = m_sub.add_parser('log', help='Log metric')
+    m_log.add_argument('run_id', help='Run ID')
+    m_log.add_argument('key', help='Metric key')
+    m_log.add_argument('value', type=float, help='Metric value')
+    m_log.add_argument('--step', type=int, default=0)
+    
+    m_log_batch = m_sub.add_parser('log-batch', help='Log multiple metrics')
+    m_log_batch.add_argument('run_id', help='Run ID')
+    m_log_batch.add_argument('metrics', help='JSON metrics dict')
+    m_log_batch.add_argument('--step', type=int, default=0)
+    
+    m_get = m_sub.add_parser('get', help='Get metrics')
+    m_get.add_argument('run_id', help='Run ID')
+    m_get.add_argument('--key', help='Specific metric key')
+    m_get.add_argument('--latest', action='store_true', help='Get latest values only')
+    
+    # Artifacts
+    a_parser = subparsers.add_parser('artifact', help='Artifacts')
+    a_sub = a_parser.add_subparsers(dest='a_cmd', required=True)
+    
+    a_log = a_sub.add_parser('log', help='Log artifact')
+    a_log.add_argument('run_id', help='Run ID')
+    a_log.add_argument('path', help='Local file path')
+    a_log.add_argument('--type', default='file', choices=['model', 'dataset', 'plot', 'log', 'config', 'checkpoint', 'file'])
+    a_log.add_argument('--artifact-path', help='Artifact path in run')
+    a_log.add_argument('--metadata', help='JSON metadata')
+    
+    a_list = a_sub.add_parser('list', help='List artifacts')
+    a_list.add_argument('run_id', help='Run ID')
+    
+    # Models
+    mod_parser = subparsers.add_parser('model', help='Models')
+    mod_sub = mod_parser.add_subparsers(dest='mod_cmd', required=True)
+    
+    mod_reg = mod_sub.add_parser('register', help='Register model')
+    mod_reg.add_argument('id', help='Model ID')
+    mod_reg.add_argument('run_id', help='Run ID')
+    mod_reg.add_argument('name', help='Model name')
+    mod_reg.add_argument('version', help='Version')
+    mod_reg.add_argument('format', help='Model format', choices=['pytorch', 'onnx', 'tensorflow', 'safetensors', 'gguf', 'awq', 'gptq'])
+    mod_reg.add_argument('--metrics', help='JSON metrics')
+    mod_reg.add_argument('--tags', help='JSON tags')
+    mod_reg.add_argument('--stage', default='staging', choices=['staging', 'production', 'archived'])
+    mod_reg.add_argument('--description', default='')
+    
+    mod_list = mod_sub.add_parser('list', help='List models')
+    mod_list.add_argument('--stage', help='Filter by stage')
+    mod_list.add_argument('--name', help='Filter by name')
+    
+    mod_transition = mod_sub.add_parser('transition', help='Transition model stage')
+    mod_transition.add_argument('id', help='Model ID')
+    mod_transition.add_argument('stage', choices=['staging', 'production', 'archived'])
+    
+    # Datasets
+    ds_parser = subparsers.add_parser('dataset', help='Datasets')
+    ds_sub = ds_parser.add_subparsers(dest='ds_cmd', required=True)
+    
+    ds_reg = ds_sub.add_parser('register', help='Register dataset')
+    ds_reg.add_argument('id', help='Dataset ID')
+    ds_reg.add_argument('name', help='Name')
+    ds_reg.add_argument('version', help='Version')
+    ds_reg.add_argument('--description', default='')
+    ds_reg.add_argument('--source', help='Source path/URL')
+    ds_reg.add_argument('--size', type=int, help='Size in bytes')
+    ds_reg.add_argument('--samples', type=int, help='Number of samples')
+    ds_reg.add_argument('--features', type=int, help='Number of features')
+    ds_reg.add_argument('--schema', help='JSON schema')
+    ds_reg.add_argument('--splits', help='JSON splits')
+    ds_reg.add_argument('--tags', help='JSON tags')
+    ds_reg.add_argument('--sha256', help='SHA256 hash')
+    
+    ds_list = ds_sub.add_parser('list', help='List datasets')
+    ds_list.add_argument('--name', help='Filter by name')
+    
+    # Dependencies
+    dep_parser = subparsers.add_parser('dependency', help='Dependencies')
+    dep_sub = dep_parser.add_subparsers(dest='dep_cmd', required=True)
+    
+    dep_log = dep_sub.add_parser('log', help='Log dependency')
+    dep_log.add_argument('run_id', help='Run ID')
+    dep_log.add_argument('type', choices=['dataset', 'model', 'run', 'artifact'])
+    dep_log.add_argument('dep_id', help='Dependency ID')
+    dep_log.add_argument('--name', help='Dependency name')
+    
+    dep_get = dep_sub.add_parser('get', help='Get dependencies')
+    dep_get.add_argument('run_id', help='Run ID')
+    
+    # Comparisons
+    cmp_parser = subparsers.add_parser('compare', help='Run comparisons')
+    cmp_sub = cmp_parser.add_subparsers(dest='cmp_cmd', required=True)
+    
+    cmp_create = cmp_sub.add_parser('create', help='Create comparison')
+    cmp_create.add_argument('id', help='Comparison ID')
+    cmp_create.add_argument('name', help='Name')
+    cmp_create.add_argument('run_ids', help='JSON array of run IDs')
+    cmp_create.add_argument('--metrics', help='JSON array of metrics to compare')
+    cmp_create.add_argument('--description', default='')
+    
+    cmp_run = cmp_sub.add_parser('run', help='Run comparison')
+    cmp_run.add_argument('id', help='Comparison ID')
+    
+    cmp_get = cmp_sub.add_parser('get', help='Get comparison')
+    cmp_get.add_argument('id', help='Comparison ID')
+    
+    subparsers.add_parser('init', help='Initialize database')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'init':
+        tracker.init_db()
+        print("Experiment tracker database initialized")
+        
+    elif args.command == 'experiment':
+        if args.exp_cmd == 'create':
+            tracker.create_experiment(args.id, args.name, args.description, json.loads(args.tags) if args.tags else None)
+            print(f"Created experiment: {args.id}")
+        elif args.exp_cmd == 'list':
+            exps = tracker.list_experiments()
+            print(f"{'ID':<30} {'Name':<30} {'Tags':<20} {'Updated'}")
+            print("-" * 90)
+            for e in exps:
+                tags = json.loads(e['tags'] or '[]')
+                print(f"{e['id']:<30} {e['name']:<30} {', '.join(tags)[:20]:<20} {e['updated_at'][:19]}")
+        elif args.exp_cmd == 'get':
+            exp = tracker.get_experiment(args.id)
+            if exp:
+                print(json.dumps(exp, indent=2))
+            else:
+                print(f"Experiment not found: {args.id}")
+                
+    elif args.command == 'run':
+        if args.run_cmd == 'create':
+            tracker.create_run(args.id, args.experiment_id, args.name, args.source_type, args.source_id, args.entry_point, args.user_id, json.loads(args.tags) if args.tags else None)
+            print(f"Created run: {args.id}")
+        elif args.run_cmd == 'list':
+            runs = tracker.list_runs(args.experiment, args.status, args.limit)
+            print(f"{'ID':<30} {'Experiment':<30} {'Name':<30} {'Status':<12} {'Start Time'}")
+            print("-" * 120)
+            for r in runs:
+                print(f"{r['id']:<30} {r['experiment_id']:<30} {(r['name'] or '')[:30]:<30} {r['status']:<12} {r['start_time'][:19]}")
+        elif args.run_cmd == 'get':
+            run = tracker.get_run(args.id)
+            if run:
+                print(json.dumps(run, indent=2))
+            else:
+                print(f"Run not found: {args.id}")
+        elif args.run_cmd == 'end':
+            tracker.end_run(args.id, args.status)
+            print(f"Run {args.id} marked as {args.status}")
+            
+    elif args.command == 'param':
+        if args.p_cmd == 'log':
+            tracker.log_param(args.run_id, args.key, args.value, args.type)
+            print(f"Logged param: {args.key}={args.value}")
+        elif args.p_cmd == 'log-batch':
+            tracker.log_params(args.run_id, json.loads(args.params))
+            print(f"Logged {len(json.loads(args.params))} parameters")
+        elif args.p_cmd == 'get':
+            params = tracker.get_params(args.run_id)
+            print(json.dumps(params, indent=2))
+            
+    elif args.command == 'metric':
+        if args.m_cmd == 'log':
+            tracker.log_metric(args.run_id, args.key, args.value, args.step)
+            print(f"Logged metric: {args.key}={args.value} (step {args.step})")
+        elif args.m_cmd == 'log-batch':
+            tracker.log_metrics(args.run_id, json.loads(args.metrics), args.step)
+            print(f"Logged {len(json.loads(args.metrics))} metrics at step {args.step}")
+        elif args.m_cmd == 'get':
+            if args.latest:
+                metrics = tracker.get_latest_metrics(args.run_id)
+            else:
+                metrics = tracker.get_metrics(args.run_id, args.key)
+            print(json.dumps(metrics, indent=2))
+            
+    elif args.command == 'artifact':
+        if args.a_cmd == 'log':
+            art_id = tracker.log_artifact(args.run_id, args.path, args.type, args.artifact_path, json.loads(args.metadata) if args.metadata else None)
+            print(f"Logged artifact: {art_id}")
+        elif args.a_cmd == 'list':
+            arts = tracker.list_artifacts(args.run_id)
+            print(f"{'ID':<20} {'Path':<40} {'Type':<15} {'Size':>10} {'SHA256':<20}")
+            print("-" * 110)
+            for a in arts:
+                print(f"{a['id']:<20} {a['path']:<40} {a['artifact_type']:<15} {a['size_bytes']:>10} {a['sha256'][:20] if a['sha256'] else 'N/A':<20}")
+                
+    elif args.command == 'model':
+        if args.mod_cmd == 'register':
+            tracker.register_model(args.id, args.run_id, args.name, args.version, args.format, json.loads(args.metrics) if args.metrics else None, json.loads(args.tags) if args.tags else None, args.stage, args.description)
+            print(f"Registered model: {args.id}")
+        elif args.mod_cmd == 'list':
+            models = tracker.list_models(args.stage, args.name)
+            print(f"{'ID':<30} {'Name':<30} {'Version':<15} {'Format':<12} {'Stage':<12} {'Run'}")
+            print("-" * 110)
+            for m in models:
+                print(f"{m['id']:<30} {m['name']:<30} {m['version']:<15} {m['model_format']:<12} {m['stage']:<12} {m['run_id'][:30]}")
+        elif args.mod_cmd == 'transition':
+            tracker.transition_model_stage(args.id, args.stage)
+            print(f"Model {args.id} transitioned to {args.stage}")
+            
+    elif args.command == 'dataset':
+        if args.ds_cmd == 'register':
+            tracker.register_dataset(args.id, args.name, args.version, args.description, args.source, args.size, args.samples, args.features, json.loads(args.schema) if args.schema else None, json.loads(args.splits) if args.splits else None, json.loads(args.tags) if args.tags else None, args.sha256)
+            print(f"Registered dataset: {args.id}")
+        elif args.ds_cmd == 'list':
+            datasets = tracker.list_datasets(args.name)
+            print(f"{'ID':<30} {'Name':<30} {'Version':<15} {'Samples':>10} {'Size (MB)':>10} {'SHA256':<20}")
+            print("-" * 120)
+            for d in datasets:
+                size_mb = (d['size_bytes'] or 0) / (1024*1024)
+                print(f"{d['id']:<30} {d['name']:<30} {d['version']:<15} {d['num_samples'] or 0:>10} {size_mb:>10.1f} {(d['sha256'] or '')[:20]:<20}")
+                
+    elif args.command == 'dependency':
+        if args.dep_cmd == 'log':
+            tracker.log_dependency(args.run_id, args.type, args.dep_id, args.name)
+            print(f"Logged dependency: {args.type} -> {args.dep_id}")
+        elif args.dep_cmd == 'get':
+            deps = tracker.get_dependencies(args.run_id)
+            print(json.dumps(deps, indent=2))
+            
+    elif args.command == 'compare':
+        if args.cmp_cmd == 'create':
+            tracker.create_comparison(args.id, args.name, json.loads(args.run_ids), json.loads(args.metrics) if args.metrics else None, args.description)
+            print(f"Created comparison: {args.id}")
+        elif args.cmp_cmd == 'run':
+            results = tracker.run_comparison(args.id)
+            if results:
+                print(json.dumps(results, indent=2))
+            else:
+                print(f"Comparison not found: {args.id}")
+        elif args.cmp_cmd == 'get':
+            comp = tracker.get_comparison(args.id)
+            if comp:
+                print(json.dumps(comp, indent=2))
+            else:
+                print(f"Comparison not found: {args.id}")
+
+
+if __name__ == '__main__':
+    main()

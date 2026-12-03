@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# freellmapi-benchmark-scheduler - Automated benchmark scheduling
+import json
+import os
+import sqlite3
+import sys
+import time
+import subprocess
+import threading
+from datetime import datetime, timedelta
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+
+DB = "/tmp/freeapi.db"
+STATE_FILE = Path.home() / '.freellmapi' / 'benchmark_schedule.json'
+RESULTS_DIR = Path.home() / '.freellmapi' / 'benchmarks'
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+DEFAULT_SCHEDULE = {
+    'daily': {
+        'enabled': True,
+        'time': '03:00',
+        'models': ['auto', 'qwen3.8-27b', 'gemini-2.5-flash', 'nemotron-3.5-lightning'],
+        'tasks': ['coding', 'reasoning', 'fast']
+    },
+    'weekly': {
+        'enabled': True,
+        'day': 0,  # Sunday
+        'time': '04:00',
+        'models': 'all',
+        'tasks': 'all'
+    }
+}
+
+TASK_PROMPTS = {
+    'coding': 'Write a Python function to implement binary search with error handling',
+    'reasoning': 'Solve this step by step: If a train leaves at 3 PM traveling 60 mph and another leaves at 4 PM traveling 80 mph, when does the second catch the first?',
+    'fast': 'Say hello in one sentence',
+    'creative': 'Write a haiku about artificial intelligence',
+    'analysis': 'Summarize the key differences between REST and GraphQL in 3 bullet points'
+}
+
+def load_schedule():
+    if STATE_FILE.exists():
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return DEFAULT_SCHEDULE
+
+def save_schedule(schedule):
+    with open(STATE_FILE, 'w') as f:
+        json.dump(schedule, f, indent=2)
+
+def get_available_models():
+    """Get list of available models from gateway"""
+    conn = sqlite3.connect(DB)
+    c = conn.cursor()
+    c.execute("SELECT model_id FROM models WHERE enabled = 1 ORDER BY model_id")
+    models = [row[0] for row in c.fetchall()]
+    conn.close()
+    return models
+
+def run_benchmark(model, task, prompt):
+    """Run a single benchmark"""
+    cmd = [
+        'opencode', 'run',
+        '-m', f'freellmapi/{model}',
+        '-p', prompt
+    ]
+    
+    start = time.time()
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        elapsed = (time.time() - start) * 1000
+        
+        return {
+            'model': model,
+            'task': task,
+            'success': result.returncode == 0,
+            'latency_ms': elapsed,
+            'output_length': len(result.stdout) if result.stdout else 0,
+            'error': result.stderr[:200] if result.stderr else None,
+            'timestamp': datetime.now().isoformat()
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            'model': model,
+            'task': task,
+            'success': False,
+            'latency_ms': 120000,
+            'output_length': 0,
+            'error': 'timeout',
+            'timestamp': datetime.now().isoformat()
+        }
+    except Exception as e:
+        return {
+            'model': model,
+            'task': task,
+            'success': False,
+            'latency_ms': 0,
+            'output_length': 0,
+            'error': str(e)[:200],
+            'timestamp': datetime.now().isoformat()
+        }
+
+def run_scheduled_benchmark(schedule_name, schedule_config):
+    """Run benchmarks for a schedule"""
+    print(f"Running {schedule_name} benchmark...")
+    
+    models = schedule_config.get('models', [])
+    if models == 'all':
+        models = get_available_models()
+    
+    tasks = schedule_config.get('tasks', [])
+    if tasks == 'all':
+        tasks = list(TASK_PROMPTS.keys())
+    
+    results = []
+    
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = []
+        
+        for model in models:
+            for task in tasks:
+                if task in TASK_PROMPTS:
+                    prompt = TASK_PROMPTS[task]
+                    future = executor.submit(run_benchmark, model, task, prompt)
+                    futures.append(future)
+        
+        for future in futures:
+            result = future.result()
+            results.append(result)
+            status = "✅" if result['success'] else "❌"
+            print(f"  {status} {result['model']} / {result['task']}: {result['latency_ms']:.0f}ms")
+    
+    # Save results
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    result_file = RESULTS_DIR / f"{schedule_name}_{timestamp}.json"
+    
+    summary = {
+        'schedule': schedule_name,
+        'timestamp': datetime.now().isoformat(),
+        'models_tested': len(models),
+        'tasks_tested': len(tasks),
+        'total_runs': len(results),
+        'successful': sum(1 for r in results if r['success']),
+        'results': results
+    }
+    
+    with open(result_file, 'w') as f:
+        json.dump(summary, f, indent=2)
+    
+    print(f"Results saved to {result_file}")
+    print(f"Success rate: {summary['successful']}/{summary['total_runs']} ({summary['successful']*100/summary['total_runs']:.1f}%)")
+    
+    return summary
+
+def check_schedule():
+    """Check if any scheduled benchmarks should run"""
+    schedule = load_schedule()
+    now = datetime.now()
+    
+    for name, config in schedule.items():
+        if not config.get('enabled', False):
+            continue
+        
+        if name == 'daily':
+            run_time = config.get('time', '03:00')
+            hour, minute = map(int, run_time.split(':'))
+            scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            
+            # Check if we're within 5 minutes of scheduled time
+            if abs((now - scheduled).total_seconds()) < 300:
+                # Check if already run today
+                today = now.date().isoformat()
+                last_run_file = RESULTS_DIR / f"{name}_last_run.txt"
+                last_run = last_run_file.read_text().strip() if last_run_file.exists() else ''
+                
+                if last_run != today:
+                    run_scheduled_benchmark(name, config)
+                    last_run_file.write_text(today)
+                    
+        elif name == 'weekly':
+            run_day = config.get('day', 0)  # 0 = Sunday
+            run_time = config.get('time', '04:00')
+            hour, minute = map(int, run_time.split(':'))
+            
+            if now.weekday() == run_day:
+                scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                
+                if abs((now - scheduled).total_seconds()) < 300:
+                    week_start = (now - timedelta(days=now.weekday())).date().isoformat()
+                    last_run_file = RESULTS_DIR / f"{name}_last_run.txt"
+                    last_run = last_run_file.read_text().strip() if last_run_file.exists() else ''
+                    
+                    if last_run != week_start:
+                        run_scheduled_benchmark(name, config)
+                        last_run_file.write_text(week_start)
+
+def daemon_mode(interval=60):
+    """Run as daemon checking schedule"""
+    print(f"Starting benchmark scheduler daemon (check interval: {interval}s)...")
+    print("Press Ctrl+C to stop")
+    
+    try:
+        while True:
+            check_schedule()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nScheduler stopped")
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Automated benchmark scheduler')
+    subparsers = parser.add_subparsers(dest='command', required=True)
+    
+    run_parser = subparsers.add_parser('run', help='Run benchmark now')
+    run_parser.add_argument('--schedule', choices=['daily', 'weekly'], default='daily')
+    run_parser.add_argument('--models', nargs='+', help='Models to test')
+    run_parser.add_argument('--tasks', nargs='+', help='Tasks to test')
+    
+    schedule_parser = subparsers.add_parser('schedule', help='Manage schedule')
+    schedule_parser.add_argument('--enable', action='store_true')
+    schedule_parser.add_argument('--disable', action='store_true')
+    schedule_parser.add_argument('--time', help='Run time (HH:MM)')
+    schedule_parser.add_argument('--day', type=int, help='Day of week (0=Sun)')
+    
+    list_parser = subparsers.add_parser('list', help='List past results')
+    list_parser.add_argument('-n', type=int, default=10, help='Number of results')
+    
+    daemon_parser = subparsers.add_parser('daemon', help='Run as daemon')
+    daemon_parser.add_argument('--interval', type=int, default=60, help='Check interval (seconds)')
+    
+    subparsers.add_parser('status', help='Show schedule status')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'run':
+        schedule = load_schedule()
+        config = schedule[args.schedule]
+        
+        models = args.models or config.get('models', [])
+        if models == 'all':
+            models = get_available_models()
+        
+        tasks = args.tasks or config.get('tasks', [])
+        if tasks == 'all':
+            tasks = list(TASK_PROMPTS.keys())
+        
+        # Create temp config
+        temp_config = {'models': models, 'tasks': tasks}
+        run_scheduled_benchmark(f"manual_{args.schedule}", temp_config)
+        
+    elif args.command == 'schedule':
+        schedule = load_schedule()
+        
+        if args.enable:
+            schedule[args.schedule]['enabled'] = True
+        if args.disable:
+            schedule[args.schedule]['enabled'] = False
+        if args.time:
+            schedule[args.schedule]['time'] = args.time
+        if args.day is not None:
+            schedule[args.schedule]['day'] = args.day
+        
+        save_schedule(schedule)
+        print("Schedule updated")
+        
+    elif args.command == 'list':
+        results = sorted(RESULTS_DIR.glob('*.json'), key=lambda f: f.stat().st_mtime, reverse=True)
+        
+        for f in results[:args.n]:
+            with open(f) as fp:
+                data = json.load(fp)
+            print(f"{f.name}: {data['successful']}/{data['total_runs']} success ({data['timestamp'][:19]})")
+            
+    elif args.command == 'daemon':
+        daemon_mode(args.interval)
+        
+    elif args.command == 'status':
+        schedule = load_schedule()
+        print(json.dumps(schedule, indent=2))
+
+if __name__ == '__main__':
+    main()

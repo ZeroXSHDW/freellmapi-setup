@@ -1,0 +1,9 @@
+#!/bin/bash
+# freellmapi-setup-cron - Set up cron jobs for maintenance
+
+# Add to crontab if not present
+(crontab -l 2>/dev/null | grep -v "freellmapi-rotate-logs"; echo "0 3 * * 0 $HOME/.local/bin/freellmapi-rotate-logs >> $HOME/freellmapi/cron.log 2>&1") | crontab -
+(crontab -l 2>/dev/null | grep -v "freellmapi-doctor"; echo "0 */6 * * * $HOME/.local/bin/freellmapi-doctor >> $HOME/freellmapi/health.log 2>&1") | crontab -
+
+echo "Cron jobs installed:"
+crontab -l | grep freellmapi

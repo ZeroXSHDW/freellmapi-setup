@@ -1,0 +1,200 @@
+#!/bin/bash
+# freellmapi-alert - Enhanced alerting system with webhook integration
+
+CHECK_INTERVAL=300  # 5 minutes
+STATE_DIR="$HOME/freellmapi/alert-state"
+mkdir -p "$STATE_DIR"
+
+# Source webhook alert if available
+WEBHOOK_ALERT="/Users/user/.local/bin/freellmapi-webhook-alert"
+COST_BUDGET="/Users/user/.local/bin/freellmapi-cost-budget"
+
+send_alert() {
+    local level="$1"
+    local title="$2"
+    local message="$3"
+    local alert_type="${4:-custom}"
+    
+    echo "[$level] $title: $message"
+    
+    # macOS notification
+    if command -v osascript >/dev/null 2>&1; then
+        osascript -e "display notification \"$message\" with title \"FreeLLMAPI: $title\" subtitle \"$level\" sound name \"Glass\"" 2>/dev/null &
+    fi
+    
+    # Send via webhook alert tool (supports multiple webhooks)
+    if [ -x "$WEBHOOK_ALERT" ]; then
+        local severity="info"
+        case "$level" in
+            "🔴 CRITICAL") severity="critical" ;;
+            "🟡 WARNING") severity="warning" ;;
+            "📊 DAILY") severity="info" ;;
+        esac
+        "$WEBHOOK_ALERT" send "$alert_type" "$title" "$message" --severity "$severity" >/dev/null 2>&1 &
+    fi
+    
+    # Legacy single webhook support
+    if [ -n "$FREELLMAPI_WEBHOOK_URL" ]; then
+        curl -sf -X POST "$FREELLMAPI_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{\"text\":\"[$level] $title\", \"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*$title*\\n$message\"}}]}" \
+            >/dev/null 2>&1
+    fi
+    
+    # Log to file
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [$level] $title: $message" >> "$HOME/freellmapi/alerts.log"
+}
+
+check_gateway() {
+    if ! curl -sf http://localhost:3001/health >/dev/null 2>&1; then
+        if [ ! -f "$STATE_DIR/gateway_down" ]; then
+            send_alert "🔴 CRITICAL" "Gateway Down" "FreeLLMAPI gateway at http://localhost:3001 is not responding" "gateway_down"
+            touch "$STATE_DIR/gateway_down"
+        fi
+    else
+        rm -f "$STATE_DIR/gateway_down"
+    fi
+}
+
+check_docker() {
+    if ! docker ps --format '{{.Names}}' | grep -q freellmapi; then
+        if [ ! -f "$STATE_DIR/docker_down" ]; then
+            send_alert "🔴 CRITICAL" "Docker Container Down" "freellmapi-freellmapi-1 container is not running" "docker_down"
+            touch "$STATE_DIR/docker_down"
+        fi
+    else
+        rm -f "$STATE_DIR/docker_down"
+    fi
+}
+
+check_invalid_keys() {
+    INVALID=$(sqlite3 /tmp/freeapi.db "SELECT COUNT(*) FROM api_keys WHERE status = 'invalid';" 2>/dev/null || echo 0)
+    if [ "$INVALID" -gt 0 ]; then
+        if [ ! -f "$STATE_DIR/invalid_keys_$INVALID" ]; then
+            rm -f "$STATE_DIR"/invalid_keys_*
+            send_alert "🟡 WARNING" "Invalid API Keys" "$INVALID provider key(s) are invalid. Check http://localhost:3001/keys" "key_invalid"
+            touch "$STATE_DIR/invalid_keys_$INVALID"
+        fi
+    else
+        rm -f "$STATE_DIR"/invalid_keys_*
+    fi
+}
+
+check_model_availability() {
+    AVAIL=$(curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" \
+        http://localhost:3001/v1/models 2>/dev/null | jq '[.data[] | select(.available==true)] | length')
+    TOTAL=$(curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" \
+        http://localhost:3001/v1/models 2>/dev/null | jq '.data | length')
+    
+    # Alert if less than 30% available
+    if [ "$TOTAL" -gt 0 ] && [ "$AVAIL" -lt $((TOTAL * 30 / 100)) ]; then
+        if [ ! -f "$STATE_DIR/low_models" ]; then
+            send_alert "🟡 WARNING" "Low Model Availability" "Only $AVAIL/$TOTAL models available (${AVAIL}00/${TOTAL}00%). Many providers may be rate limited or down." "model_down"
+            touch "$STATE_DIR/low_models"
+        fi
+    else
+        rm -f "$STATE_DIR/low_models"
+    fi
+}
+
+check_latency() {
+    # Use enhanced metrics endpoint
+    LATENCY_P99=$(curl -sf http://localhost:9090/metrics 2>/dev/null | grep 'freellmapi_latency_p99' | tail -1 | awk '{print $2}')
+    if [ -n "$LATENCY_P99" ] && [ "$LATENCY_P99" -gt 60000 ]; then
+        if [ ! -f "$STATE_DIR/high_latency" ]; then
+            send_alert "🟡 WARNING" "High Latency" "P99 latency is ${LATENCY_P99}ms (>60s threshold)" "high_latency"
+            touch "$STATE_DIR/high_latency"
+        fi
+    else
+        rm -f "$STATE_DIR/high_latency"
+    fi
+}
+
+check_error_rate() {
+    # Use enhanced metrics endpoint - check error rate from model metrics
+    # Parse the model metrics for overall error rate
+    ERROR_RATE=$(curl -sf http://localhost:9090/metrics 2>/dev/null | awk -F'[{}]' '/freellmapi_model_success_rate/ {sum+=$2; count++} END {if(count>0) print 100-(sum/count); else print 0}')
+    if [ -n "$ERROR_RATE" ] && [ $(echo "$ERROR_RATE > 50" | bc -l 2>/dev/null || echo 0) -eq 1 ]; then
+        if [ ! -f "$STATE_DIR/high_errors" ]; then
+            send_alert "🟡 WARNING" "High Error Rate" "Average model success rate is ${ERROR_RATE}% (<50% threshold)" "error_rate"
+            touch "$STATE_DIR/high_errors"
+        fi
+    else
+        rm -f "$STATE_DIR/high_errors"
+    fi
+}
+
+check_rate_limits() {
+    # Check recent rate limit rate from metrics
+    RL_RATE=$(curl -sf http://localhost:9090/metrics 2>/dev/null | awk -F'[{}]' '/freellmapi_model_requests_total.*rate_limit/ {sum+=$2} /freellmapi_model_requests_total/ && !/rate_limit/ {total+=$2} END {if(total>0) print sum*100/total; else print 0}')
+    if [ -n "$RL_RATE" ] && [ $(echo "$RL_RATE > 30" | bc -l 2>/dev/null || echo 0) -eq 1 ]; then
+        if [ ! -f "$STATE_DIR/high_rate_limits" ]; then
+            send_alert "🟡 WARNING" "High Rate Limits" "Rate limit rate is ${RL_RATE}% (>30% threshold)" "rate_limit"
+            touch "$STATE_DIR/high_rate_limits"
+        fi
+    else
+        rm -f "$STATE_DIR/high_rate_limits"
+    fi
+}
+
+check_cost_budget() {
+    if [ -x "$COST_BUDGET" ]; then
+        BUDGET_CHECK=$("$COST_BUDGET" check 2>&1)
+        if [ $? -ne 0 ]; then
+            # Budget alert triggered
+            if [ ! -f "$STATE_DIR/cost_budget_alert" ]; then
+                send_alert "🟡 WARNING" "Cost Budget Alert" "$BUDGET_CHECK" "cost_budget"
+                touch "$STATE_DIR/cost_budget_alert"
+            fi
+        else
+            rm -f "$STATE_DIR/cost_budget_alert"
+        fi
+    fi
+}
+
+daily_summary() {
+    local now=$(date +%s)
+    local last_summary=$(cat "$STATE_DIR/last_summary" 2>/dev/null || echo 0)
+    
+    # Send daily summary once per day
+    if [ $((now - last_summary)) -gt 86400 ]; then
+        AVAIL=$(curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" \
+            http://localhost:3001/v1/models 2>/dev/null | jq '[.data[] | select(.available==true)] | length')
+        TOTAL=$(curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" \
+            http://localhost:3001/v1/models 2>/dev/null | jq '.data | length')
+        HEALTHY=$(sqlite3 /tmp/freeapi.db "SELECT COUNT(*) FROM api_keys WHERE status = 'healthy';" 2>/dev/null || echo 0)
+        INVALID=$(sqlite3 /tmp/freeapi.db "SELECT COUNT(*) FROM api_keys WHERE status = 'invalid';" 2>/dev/null || echo 0)
+        TOOLS=$(curl -sf -H "Authorization: Bearer ${FREELLMAPI_API_KEY}" \
+            http://localhost:3001/v1/models 2>/dev/null | jq '[.data[] | select(.available==true and (.supported_parameters | index("tools")))] | length')
+        
+        send_alert "📊 DAILY" "FreeLLMAPI Daily Summary" "Gateway: UP | Models: $AVAIL/$TOTAL available | Tools: $TOOLS | Keys: $HEALTHY healthy, $INVALID invalid" "daily_summary"
+        echo "$now" > "$STATE_DIR/last_summary"
+    fi
+}
+
+# Main check
+check_gateway
+check_docker
+check_invalid_keys
+check_model_availability
+check_latency
+check_error_rate
+check_rate_limits
+check_cost_budget
+daily_summary
+
+# If running as daemon, loop
+if [ "$1" = "--daemon" ]; then
+    while true; do
+        sleep $CHECK_INTERVAL
+        check_gateway
+        check_docker
+        check_invalid_keys
+        check_model_availability
+        check_latency
+        check_error_rate
+        check_rate_limits
+        check_cost_budget
+        daily_summary
+    done
+fi

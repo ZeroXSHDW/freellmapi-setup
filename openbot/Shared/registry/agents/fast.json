@@ -1,0 +1,33 @@
+{
+  "name": "fast",
+  "description": "Quick responses for simple tasks, summaries, and straightforward questions",
+  "type": "unified",
+  "version": "1.0.0",
+  "author": "FreeLLMAPI",
+  "license": "MIT",
+  "tags": ["fast", "quick", "simple"],
+  "capabilities": ["general", "summarization", "qa"],
+  "model_preferences": {
+    "primary": "freellmapi/auto",
+    "reasoning": "freellmapi/auto",
+    "fallback": ["freellmapi/gpt-oss-20b", "freellmapi/qwen3.8-flash", "freellmapi/gemini-2.5-flash-lite"]
+  },
+  "tools": ["shell-exec", "file-read", "file-write", "file-list", "code-search", "http-request", "json-query"],
+  "prompts": {
+    "system": "You are a fast, efficient AI assistant. Provide concise, accurate answers. Focus on speed and clarity. Use tools when needed but prefer direct answers for simple queries."
+  },
+  "parameters": {
+    "verbosity": {"type": "string", "default": "concise", "description": "Response verbosity: concise, normal, detailed"},
+    "use_tools": {"type": "boolean", "default": true, "description": "Whether to use tools"}
+  },
+  "opencode_config": {
+    "agent_name": "fast",
+    "model": "freellmapi/auto",
+    "tools": ["read", "write", "edit", "bash", "grep", "glob", "web_fetch", "web_search"]
+  },
+  "openbot_config": {
+    "agent_id": "fast",
+    "system_prompt": "You are a fast, efficient AI assistant. Provide concise, accurate answers. Focus on speed and clarity.",
+    "skills": ["general-qa", "summarization"]
+  }
+}
