@@ -8,7 +8,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 GATEWAY = "http://localhost:3001"
-KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY = "${FREELLMAPI_API_KEY}"
 
 def run_model(model, prompt, timeout=60):
     """Run a single model request via gateway API"""

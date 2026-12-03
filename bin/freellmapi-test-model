@@ -2,7 +2,7 @@
 # freellmapi-test-model - Test a specific model
 
 GATEWAY="http://localhost:3001"
-KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY="${FREELLMAPI_API_KEY}"
 
 MODEL=${1:-auto}
 PROMPT=${2:-"Say OK and nothing else"}

@@ -2,7 +2,7 @@
 # freellmapi-warm - Smart model warmup based on usage patterns
 
 GATEWAY="http://localhost:3001"
-KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY="${FREELLMAPI_API_KEY}"
 DB="/tmp/freeapi.db"
 STATE_FILE="/tmp/freellmapi-warm-state.json"
 

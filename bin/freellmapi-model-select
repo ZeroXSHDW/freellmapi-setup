@@ -7,7 +7,7 @@ import sys
 import os
 
 GATEWAY = "http://localhost:3001"
-KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY = "${FREELLMAPI_API_KEY}"
 
 def fetch_models():
     """Fetch available models from gateway"""

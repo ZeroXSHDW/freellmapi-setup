@@ -46,13 +46,16 @@ class Todo:
     completed: bool
     created_at: datetime
 
+
 # View - CLI interface (uses Click/Typer)
 @click.command()
 @click.argument("title")
 def add(title: str): ...
 
+
 # Controller - Business logic coordinator
 def add_todo_service(title: str, repo: Repository) -> Todo: ...
+
 
 # Repository - Data persistence
 class TodoRepository: ...
@@ -63,13 +66,14 @@ Abstracts data persistence, allowing easy switching between storage backends:
 ```python
 from abc import ABC, abstractmethod
 
+
 class TodoRepository(ABC):
     @abstractmethod
     def add(self, todo: Todo) -> Todo: ...
-    
+
     @abstractmethod
     def list(self) -> list[Todo]: ...
-    
+
     @abstractmethod
     def delete(self, todo_id: int) -> bool: ...
 ```
@@ -124,28 +128,31 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
+
 @dataclass
 class Todo:
     id: Optional[int]
     title: str
     completed: bool = False
     created_at: datetime = datetime.now()
-    
+
     def to_dict(self) -> dict:
         return {
-            'id': self.id,
-            'title': self.title,
-            'completed': self.completed,
-            'created_at': self.created_at.isoformat()
+            "id": self.id,
+            "title": self.title,
+            "completed": self.completed,
+            "created_at": self.created_at.isoformat(),
         }
-    
+
     @classmethod
-    def from_dict(cls, data: dict) -> 'Todo':
+    def from_dict(cls, data: dict) -> "Todo":
         return cls(
-            id=data.get('id'),
-            title=data['title'],
-            completed=data.get('completed', False),
-            created_at=datetime.fromisoformat(data.get('created_at', datetime.now().isoformat()))
+            id=data.get("id"),
+            title=data["title"],
+            completed=data.get("completed", False),
+            created_at=datetime.fromisoformat(
+                data.get("created_at", datetime.now().isoformat())
+            ),
         )
 ```
 
@@ -156,39 +163,45 @@ from pathlib import Path
 from typing import List
 from models import Todo
 
+
 class TodoRepository:
     def __init__(self, db_path: str = "todos.db"):
         self.db_path = db_path
         self._init_db()
-    
+
     def _init_db(self):
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute('''
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS todos (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
                     completed INTEGER DEFAULT 0,
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )
-            ''')
-    
+            """)
+
     def add(self, todo: Todo) -> Todo:
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.execute(
-                'INSERT INTO todos (title, completed, created_at) VALUES (?, ?, ?)',
-                (todo.title, int(todo.completed), todo.created_at.isoformat())
+                "INSERT INTO todos (title, completed, created_at) VALUES (?, ?, ?)",
+                (todo.title, int(todo.completed), todo.created_at.isoformat()),
             )
             todo.id = cursor.lastrowid
         return todo
-    
+
     def list(self) -> List[Todo]:
         with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute('SELECT id, title, completed, created_at FROM todos ORDER BY id DESC').fetchall()
-        return [Todo(id=r[0], title=r[1], completed=bool(r[2]), created_at=r[3]) for r in rows]
-    
+            rows = conn.execute(
+                "SELECT id, title, completed, created_at FROM todos ORDER BY id DESC"
+            ).fetchall()
+        return [
+            Todo(id=r[0], title=r[1], completed=bool(r[2]), created_at=r[3])
+            for r in rows
+        ]
+
     def delete(self, todo_id: int) -> bool:
         with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.execute('DELETE FROM todos WHERE id = ?', (todo_id,))
+            cursor = conn.execute("DELETE FROM todos WHERE id = ?", (todo_id,))
             return cursor.rowcount > 0
 ```
 
@@ -201,18 +214,21 @@ from datetime import datetime
 
 repo = TodoRepository()
 
+
 @click.group()
 def cli():
     """A simple todo list manager."""
     pass
 
+
 @cli.command()
-@click.argument('title')
+@click.argument("title")
 def add(title: str):
     """Add a new todo item."""
     todo = Todo(id=None, title=title, completed=False, created_at=datetime.now())
     todo = repo.add(todo)
     click.echo(f"✓ Added: '{todo.title}' (ID: {todo.id})")
+
 
 @cli.command()
 def list():
@@ -221,13 +237,14 @@ def list():
     if not todos:
         click.echo("No todos found. Add one with 'todo add <title>'")
         return
-    
+
     for todo in todos:
         status = "✓" if todo.completed else "○"
         click.echo(f"{todo.id}. {status} {todo.title}")
 
+
 @cli.command()
-@click.argument('todo_id', type=int)
+@click.argument("todo_id", type=int)
 def remove(todo_id: int):
     """Remove a todo item by ID."""
     if repo.delete(todo_id):
@@ -235,7 +252,8 @@ def remove(todo_id: int):
     else:
         click.echo(f"✗ Todo #{todo_id} not found", err=True)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     cli()
 ```
 
@@ -271,17 +289,18 @@ if __name__ == '__main__':
 ```python
 import json
 
+
 class JsonTodoRepository:
     def __init__(self, path: str = "todos.json"):
         self.path = Path(path)
         self.path.touch(exist_ok=True)
-    
+
     def _read(self) -> list[dict]:
         with open(self.path) as f:
             return json.load(f)
-    
+
     def _write(self, todos: list[dict]) -> None:
-        with open(self.path, 'w') as f:
+        with open(self.path, "w") as f:
             json.dump(todos, f, indent=2)
 ```
 
@@ -292,12 +311,15 @@ from pydantic import BaseModel
 
 app = FastAPI()
 
+
 class TodoCreate(BaseModel):
     title: str
+
 
 class Todo(TodoCreate):
     id: int
     completed: bool = False
+
 
 todos_db = {}
 ```
@@ -306,6 +328,7 @@ todos_db = {}
 ```python
 from textual.app import App
 from textual.widgets import List, ListView
+
 
 class TodoApp(App):
     def compose(self):
@@ -316,6 +339,7 @@ class TodoApp(App):
 ```python
 import tkinter as tk
 from tkinter import simpledialog
+
 
 class TodoGUI:
     def __init__(self, root):
@@ -336,17 +360,20 @@ from pathlib import Path
 from repository import TodoRepository
 from models import Todo
 
+
 @pytest.fixture
 def temp_repo():
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "test.db"
         yield TodoRepository(str(db_path))
 
+
 def test_add_todo(temp_repo):
     todo = Todo(id=None, title="Test todo")
     result = temp_repo.add(todo)
     assert result.id is not None
     assert result.title == "Test todo"
+
 
 def test_list_todos(temp_repo):
     temp_repo.add(Todo(id=None, title="Todo 1"))

@@ -11,7 +11,7 @@ from datetime import datetime
 from statistics import mean, stdev
 
 GATEWAY = "http://localhost:3001"
-KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY = "${FREELLMAPI_API_KEY}"
 
 def make_request(model, prompt, request_id):
     """Make a single request"""

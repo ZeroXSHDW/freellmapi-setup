@@ -7,7 +7,7 @@ set -e
 CONFIG_DIR=~/freellmapi-system/opencode
 OPENCODE_CONFIG=~/.config/opencode/opencode.json
 FREELLM_API="http://127.0.0.1:3001/v1"
-API_KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+API_KEY="${FREELLMAPI_API_KEY:-}"
 
 usage() {
     cat <<EOF
@@ -103,7 +103,7 @@ with open('/Users/user/freellmapi-system/opencode/opencode.json', 'r') as f:
 import urllib.request
 req = urllib.request.Request(
     'http://127.0.0.1:3001/v1/models',
-    headers={'Authorization': 'Bearer freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0'}
+    headers={'Authorization': 'Bearer ${FREELLMAPI_API_KEY}'}
 )
 with urllib.request.urlopen(req) as response:
     gateway_models = json.load(response)

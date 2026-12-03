@@ -83,11 +83,23 @@ freellmapi-system/
 | Interactive Dashboard | http://127.0.0.1:8081/interactive-dashboard.html | None |
 | GraphQL Playground | http://127.0.0.1:4000 | None |
 
-## API Key
+## API Authentication
 
+The gateway authenticates requests with a bearer token. Set the token as an
+environment variable before starting the system (never commit it to this repo):
+
+```bash
+export FREELLMAPI_API_KEY="your-secret-token-here"
 ```
-freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0
+
+Generate a strong token:
+
+```bash
+openssl rand -hex 32
 ```
+
+Then pass it to the gateway via `config/.env` (see `config/.env.example`) or export
+it in your shell. Scripts that call the gateway read `FREELLMAPI_API_KEY` at runtime.
 
 ## Opencode Usage
 

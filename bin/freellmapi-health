@@ -12,7 +12,7 @@ import time
 
 PORT = int(os.environ.get('HEALTH_PORT', '8080'))
 GATEWAY = "http://localhost:3001"
-KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY = "${FREELLMAPI_API_KEY}"
 DB = "/tmp/freeapi.db"
 
 class HealthHandler(http.server.BaseHTTPRequestHandler):

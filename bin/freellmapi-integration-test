@@ -13,7 +13,7 @@ METRICS_URL = "http://localhost:9090"
 HEALTH_URL = "http://localhost:8080"
 GRAPHQL_URL = "http://localhost:4000/graphql"
 
-API_KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+API_KEY = "${FREELLMAPI_API_KEY}"
 
 class IntegrationTest:
     def __init__(self):

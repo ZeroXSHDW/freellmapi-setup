@@ -2,7 +2,7 @@
 # freellmapi-metrics - Prometheus-compatible metrics endpoint
 
 GATEWAY="http://localhost:3001"
-KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY="${FREELLMAPI_API_KEY}"
 
 # Gateway up
 if curl -sf "$GATEWAY/health" >/dev/null 2>&1; then

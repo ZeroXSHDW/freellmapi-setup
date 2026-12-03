@@ -14,7 +14,7 @@ init_router() {
     echo "🔄 Initializing unified model router..."
     
     # Fetch models from gateway with auth
-    local api_key="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+    local api_key="${FREELLMAPI_API_KEY}"
     local models_json=$(curl -s -H "Authorization: Bearer $api_key" http://localhost:3001/v1/models)
     
     # Also get opencode config for detailed capabilities

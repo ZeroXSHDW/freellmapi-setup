@@ -3,7 +3,7 @@
 ## FreeLLMAPI Gateway
 - Endpoint: http://127.0.0.1:3001/v1
 - Models: 37 available via freellmapi provider
-- API Key: freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0
+- API Key: ${FREELLMAPI_API_KEY}
 
 ## Available Models (key ones)
 - auto: Router picks best

@@ -162,7 +162,7 @@ init_openbot() {
   "version": "2.0.0",
   "initialized_at": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'",
   "freellmapi_endpoint": "http://127.0.0.1:3001/v1",
-  "api_key": "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0",
+  "api_key": "${FREELLMAPI_API_KEY}",
   "default_model": "auto",
   "agent_models": {
     "researcher": "glm-5.3",

@@ -644,7 +644,7 @@ class DashboardAPI(http.server.BaseHTTPRequestHandler):
             try:
                 import requests
                 resp = requests.get('http://localhost:3001/v1/models', 
-                    headers={'Authorization': 'Bearer freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0'}, timeout=2)
+                    headers={'Authorization': 'Bearer ${FREELLMAPI_API_KEY}'}, timeout=2)
                 models = len(resp.json().get('data', []))
             except:
                 models = 0

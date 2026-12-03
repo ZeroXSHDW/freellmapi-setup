@@ -2,7 +2,7 @@
 # freellmapi-test - Comprehensive test suite for FreeLLMAPI + OpenCode
 
 GATEWAY="http://localhost:3001"
-KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY="${FREELLMAPI_API_KEY}"
 METRICS="http://localhost:9090"
 
 echo "╔══════════════════════════════════════════════════════════════════╗"

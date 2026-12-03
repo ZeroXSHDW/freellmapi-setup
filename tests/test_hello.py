@@ -1,6 +1,7 @@
 """Tests for the hello_world function."""
 
 import pytest
+
 from src.hello import hello_world
 
 

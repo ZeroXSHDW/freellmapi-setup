@@ -28,7 +28,7 @@ from mcp.types import Tool, TextContent, CallToolResult
 server = Server("freellmapi-gateway")
 
 GATEWAY_URL = "http://localhost:3001/v1"
-API_KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+API_KEY = "${FREELLMAPI_API_KEY}"
 DB_DIR = os.path.expanduser("~/.freellmapi")
 
 def get_headers():

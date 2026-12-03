@@ -105,7 +105,7 @@ for i in {1..15}; do
         echo "✅ Gateway responding"
         
         # Verify key counts
-        KEY="freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+        KEY="${FREELLMAPI_API_KEY}"
         MODELS=$(curl -sf -H "Authorization: Bearer $KEY" http://localhost:3001/v1/models 2>/dev/null | jq '.data | length')
         AVAILABLE=$(curl -sf -H "Authorization: Bearer $KEY" http://localhost:3001/v1/models 2>/dev/null | jq '[.data[] | select(.available==true)] | length')
         

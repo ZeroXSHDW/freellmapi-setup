@@ -58,7 +58,7 @@ Categories:
 
 ### Provider: freellmapi
 - Base URL: http://127.0.0.1:3001/v1
-- API Key: freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0
+- API Key: ${FREELLMAPI_API_KEY}
 - 37 models available (auto, fusion, glm-5.3, gemini-*, qwen-*, nemotron-*, etc.)
 
 ### Agents (5 specialized)

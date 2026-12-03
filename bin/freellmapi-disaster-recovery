@@ -13,7 +13,7 @@ from pathlib import Path
 BACKUP_DIR = Path.home() / 'freellmapi' / 'backups'
 DB = "/tmp/freeapi.db"
 GATEWAY = "http://localhost:3001"
-KEY = "freellmapi-d515b375e095973ed2fc259150d6858c7dccff944b5774d0"
+KEY = "${FREELLMAPI_API_KEY}"
 
 CRITICAL_FILES = [
     '~/freellmapi/docker-compose.yml',
