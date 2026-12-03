@@ -193,3 +193,14 @@ It ships 90+ `freellmapi-*` CLI tools (routing, analytics, cost tracking, circui
 2. Fill in `config/.env` (see `config/.env.example`).
 3. Run `scripts/start-all.sh`.
 4. Link OpenCode/OpenBot via `scripts/opencode-freellmapi.sh` / `scripts/openbot-freellmapi.sh`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Client[OpenCode / OpenBot / CLI] --> Gateway[FreeLLMAPI Gateway :3001]
+  Gateway --> Router[Model Router & Scorer]
+  Router --> Providers[(Free LLM Providers)]
+  Gateway --> Cache[Semantic Cache]
+  Gateway --> Obs[Metrics & Cost Tracking]
+```
