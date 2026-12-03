@@ -6,7 +6,7 @@
       "name": "oMLX",
       "options": {
         "baseURL": "http://127.0.0.1:8000/v1",
-        "apiKey": "REPLACE_ME"
+        "apiKey": "sk-omlx-EgECw4qiGSnzF1c6hQ5D5Gee"
       },
       "models": {
         "Devstral-Small-2-24B-Instruct-2512-4bit": {

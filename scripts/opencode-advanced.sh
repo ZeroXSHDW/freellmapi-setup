@@ -7,7 +7,7 @@ set -e
 CONFIG_DIR=~/freellmapi-system/opencode
 OPENCODE_CONFIG=~/.config/opencode/opencode.json
 FREELLM_API="http://127.0.0.1:3001/v1"
-API_KEY="${FREELLMAPI_API_KEY:-}"
+API_KEY="${FREELLMAPI_API_KEY}"
 
 usage() {
     cat <<EOF
