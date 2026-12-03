@@ -204,3 +204,36 @@ flowchart LR
   Gateway --> Cache[Semantic Cache]
   Gateway --> Obs[Metrics & Cost Tracking]
 ```
+
+## Features
+
+- Single OpenAI-compatible endpoint for 30+ free/open LLM providers
+- Intelligent model routing, scoring, and load balancing
+- Semantic caching and request deduplication
+- Cost tracking, quotas, budgets, and chargeback
+- Circuit breakers, smart retries, and resilience tests
+- Multi-tenant support and feature flags
+- Guardrails, policy enforcement, and audit logging
+- RAG, prompt workbench, and model benchmarking
+- Observability: Prometheus, Grafana dashboards, metrics server
+- Ready-made OpenCode and OpenBot agent integrations
+
+## CLI Tools
+
+90+ `freellmapi-*` commands under `bin/`, including:
+`freellmapi`, `freellmapi-router`, `freellmapi-model-select`, `freellmapi-cost`, `freellmapi-analytics`, `freellmapi-metrics`, `freellmapi-guardrails`, `freellmapi-tenant`, `freellmapi-rag`, `freellmapi-semantic-cache`, `freellmapi-circuit-breaker`, `freellmapi-load-test`, `freellmapi-doctor`.
+
+## Repository Layout
+
+- `bin/` — CLI tools
+- `config/` — environment, routing, docker-compose, observability
+- `scripts/` — service lifecycle and integration scripts
+- `openbot/` — OpenBot agents, workflows, MCP servers
+- `opencode/` — OpenCode configuration
+- `api/` — REST API service
+- `mcp/` — MCP integration
+- `docs/` — documentation
+
+## License
+
+MIT
