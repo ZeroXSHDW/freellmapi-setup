@@ -181,3 +181,15 @@ freellmapi-restore ~/freellmapi/backups/freeapi.db.20261202-163614.gz
 - Launch Agents: 5
 - Models: 338 (287 available, 125 with tools)
 - Provider Keys: 71 (54 healthy, 7 invalid, 10 unknown)
+## What this project does
+
+FreeLLMAPI is a local-first AI gateway and orchestration system that unifies access to dozens of free and open LLM providers behind a single OpenAI-compatible endpoint (`http://127.0.0.1:3001/v1`). It routes, scores, caches, and load-balances requests across providers, with budgeting, quotas, guardrails, and observability.
+
+It ships 90+ `freellmapi-*` CLI tools (routing, analytics, cost tracking, circuit breakers, model discovery, RAG, semantic cache, tenants, webhooks, etc.), an MCP server for tool-use, and ready-made integrations for OpenCode and OpenBot agent frameworks with shared agent registries, workflows, and dashboards.
+
+## Setup
+
+1. Copy this folder to `~/freellmapi-system`.
+2. Fill in `config/.env` (see `config/.env.example`).
+3. Run `scripts/start-all.sh`.
+4. Link OpenCode/OpenBot via `scripts/opencode-freellmapi.sh` / `scripts/openbot-freellmapi.sh`.
